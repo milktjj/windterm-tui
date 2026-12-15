@@ -197,13 +197,23 @@ pub fn create_test_user(name: &str) -> std::io::Result<()> {
 }
 
 /// 删除临时用户。
+///
+/// 先结束该用户残留的进程，再删账号，最后兜底删除家目录。
 pub fn remove_test_user(name: &str) {
+    // 结束残留进程，否则 userdel -r 可能失败。
+    let _ = Command::new("/usr/bin/pkill")
+        .args(["-u", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = Command::new("/usr/sbin/userdel")
         .arg("-r")
         .arg(name)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    // userdel -r 只删除 /home 下的家目录，这里是 /tmp/<name>，兜底清理。
+    let _ = std::fs::remove_dir_all(format!("/tmp/{name}"));
 }
 
 /// 把私钥转换成 OpenSSH 格式（供 `ssh-keygen -y` 验证）。

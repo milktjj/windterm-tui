@@ -44,7 +44,9 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
   * 写一份**临时 `sshd_config`**（`StrictModes no`、`UsePAM no`、`LogLevel ERROR`）；
   * 用 `/usr/sbin/sshd -D -f <临时配置>` 启动一个**独立实例**，监听 `127.0.0.1` 的**高位随机端口**（由内核分配空闲端口）；
   * 测试结束（`Drop`）时杀掉进程并删除整个临时目录。
-* 密码认证用例会**临时创建一个系统用户**（`useradd` + `chpasswd`），测试结束立刻 `userdel -r` 删除。
+* 密码认证用例会**临时创建一个系统用户**（`useradd` + `chpasswd`），测试结束立刻 `userdel -r` 删除；
+  清理逻辑会先结束该用户的残留进程再删账号，并兜底删除 `/tmp/<user>` 家目录
+  （已实测：跑完 `cargo test --test password_prompt` 后 `getent passwd` 与 `/tmp` 下均无残留）。
 * 测试口令是一次性字符串 `wtui-once-9f2b7c`，**不出现在任何日志、报错或 git 历史里**。
 
 ---
