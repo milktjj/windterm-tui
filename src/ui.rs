@@ -113,7 +113,7 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
 /// 绘制整个界面。
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let mut layout = compute_layout(area, app);
+    let layout = compute_layout(area, app);
 
     draw_terminal(frame, app, &layout);
     if let Some(sb) = layout.sidebar {
@@ -435,6 +435,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
                 Line::from("  Ctrl+空格 e    编辑当前主机"),
                 Line::from("  Ctrl+空格 d    删除当前主机"),
                 Line::from("  Ctrl+空格 i    导入 ~/.ssh/config"),
+                Line::from("  Ctrl+空格 f    切换焦点（终端/侧栏/SFTP）"),
                 Line::from("  Ctrl+空格 r    重连当前会话"),
                 Line::from("  Ctrl+空格 x    断开当前会话"),
                 Line::from("  Ctrl+空格 q    退出"),

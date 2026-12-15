@@ -16,8 +16,8 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use windterm_tui::app::{
-    Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, CredentialsModal,
-    HostDraft, HostEditorModal, Modal, SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
+    Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostDraft,
+    HostEditorModal, Modal, SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::config::{AppConfig, AuthKind};
 use windterm_tui::sftp::SftpClient;
@@ -172,7 +172,10 @@ async fn event_loop(
         // 2. 检测远端 shell 里的密码提示。
         if app.modal.is_none() && app.detect_password_prompt() {
             let session = app.active.unwrap_or(0);
-            open_credential_picker(app, CredentialTarget::ShellPrompt { session }, "选择密码（远端提示）");
+            app.open_credential_picker(
+                CredentialTarget::ShellPrompt { session },
+                "选择密码（远端提示）",
+            );
         }
 
         // 3. 同步终端尺寸。
@@ -221,8 +224,7 @@ fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
             Vec::new()
         }
         SshEvent::NeedCredential { host_id, reply } => {
-            open_credential_picker(
-                app,
+            app.open_credential_picker(
                 CredentialTarget::ProtocolAuth { host_id, reply: Some(reply) },
                 "选择密码（SSH 认证）",
             );
@@ -283,17 +285,6 @@ fn handle_sftp_event(app: &mut App, ev: SftpEvent) -> Vec<Action> {
             Vec::new()
         }
     }
-}
-
-/// 打开凭据选择弹窗。
-fn open_credential_picker(app: &mut App, target: CredentialTarget, title: &str) {
-    let items = app.credential_items();
-    app.modal = Some(Modal::Credentials(CredentialsModal {
-        title: title.to_string(),
-        items,
-        selected: 0,
-        target,
-    }));
 }
 
 /// 同步终端尺寸并通知远端。
@@ -460,7 +451,7 @@ async fn exec_action(
                 CredentialSource::Vault(id) => {
                     let password =
                         app.vault.as_ref().and_then(|v| v.password(&id)).map(|s| s.to_string());
-                    apply_credential(app, target, password).await;
+                    app.apply_credential(target, password).await;
                 }
             }
         }
@@ -563,27 +554,6 @@ fn current_dir(app: &App, session: usize) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-/// 使用选中的凭据。
-async fn apply_credential(app: &mut App, target: CredentialTarget, password: Option<String>) {
-    match target {
-        CredentialTarget::ProtocolAuth { reply, .. } => {
-            if let Some(tx) = reply {
-                let _ = tx.send(password);
-            }
-        }
-        CredentialTarget::ShellPrompt { session } => {
-            if let Some(pw) = password {
-                if let Some(s) = app.sessions.get(session) {
-                    let mut bytes = pw.into_bytes();
-                    bytes.push(b'\r');
-                    let _ = s.send(&bytes).await;
-                    app.set_status("已发送密码", StatusKind::Success);
-                }
-            }
-        }
-    }
-}
-
 /// 提交文本输入。
 async fn submit_text_input(
     app: &mut App,
@@ -594,7 +564,7 @@ async fn submit_text_input(
 ) {
     match target {
         TextTarget::ManualPassword { target } => {
-            apply_credential(app, *target, if input.is_empty() { None } else { Some(input) }).await;
+            app.apply_credential(*target, if input.is_empty() { None } else { Some(input) }).await;
         }
         TextTarget::SetHostPassword { host_id } => {
             let label = app

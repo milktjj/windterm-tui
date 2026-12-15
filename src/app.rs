@@ -294,6 +294,8 @@ pub struct App {
     pub term_size: (u16, u16),
     /// leader 键已按下，等待下一个按键。
     pub leader_pending: bool,
+    /// 当前会话有新输出（用于触发密码提示检测）。
+    pub dirty: bool,
 }
 
 impl App {
@@ -328,6 +330,7 @@ impl App {
             force_redraw: true,
             term_size: (80, 24),
             leader_pending: false,
+            dirty: false,
         }
     }
 
@@ -548,6 +551,27 @@ impl App {
             }
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 actions.push(Action::ImportSshConfig);
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                // 循环切换焦点：终端 → 侧栏 → SFTP → 终端。
+                self.focus = match self.focus {
+                    Focus::Terminal => {
+                        if self.sftp_visible {
+                            Focus::Sftp
+                        } else {
+                            Focus::Sidebar
+                        }
+                    }
+                    Focus::Sidebar => {
+                        if self.sftp_visible {
+                            Focus::Sftp
+                        } else {
+                            Focus::Terminal
+                        }
+                    }
+                    Focus::Sftp => Focus::Terminal,
+                };
+                self.force_redraw = true;
             }
             KeyCode::Tab => {
                 // 把真实的 Tab 发送给远端。
@@ -886,6 +910,42 @@ impl App {
     pub fn on_ssh_output(&mut self, session: usize, data: &[u8]) {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
             s.term.feed(data);
+            self.dirty = true;
+        }
+    }
+
+    /// 打开凭据选择弹窗。
+    pub fn open_credential_picker(&mut self, target: CredentialTarget, title: &str) {
+        let items = self.credential_items();
+        self.modal = Some(Modal::Credentials(CredentialsModal {
+            title: title.to_string(),
+            items,
+            selected: 0,
+            target,
+        }));
+    }
+
+    /// 使用选中的凭据。
+    ///
+    /// * 协议层认证：把密码回传给等待中的连接任务；
+    /// * 远端 shell 提示：把密码 + 回车发送到当前会话。
+    pub async fn apply_credential(&mut self, target: CredentialTarget, password: Option<String>) {
+        match target {
+            CredentialTarget::ProtocolAuth { reply, .. } => {
+                if let Some(tx) = reply {
+                    let _ = tx.send(password);
+                }
+            }
+            CredentialTarget::ShellPrompt { session } => {
+                if let Some(pw) = password {
+                    if let Some(s) = self.sessions.get(session) {
+                        let mut bytes = pw.into_bytes();
+                        bytes.push(b'\r');
+                        let _ = s.send(&bytes).await;
+                        self.set_status("已发送密码", StatusKind::Success);
+                    }
+                }
+            }
         }
     }
 
@@ -893,6 +953,10 @@ impl App {
     ///
     /// 返回 `true` 表示需要弹出凭据列表。
     pub fn detect_password_prompt(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
         let session = match self.active {
             Some(i) => i,
             None => return false,

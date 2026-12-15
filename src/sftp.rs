@@ -160,6 +160,16 @@ impl SftpClient {
         rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
     }
 
+    /// 写入一段文本（内部使用 upload 的等价实现）。
+    pub async fn write_text(&self, path: &str, content: &str) -> SftpResult<String> {
+        let mut tmp = tempfile::NamedTempFile::new().map_err(|e| format!("创建临时文件失败: {e}"))?;
+        use std::io::Write;
+        tmp.write_all(content.as_bytes())
+            .map_err(|e| format!("写临时文件失败: {e}"))?;
+        tmp.flush().ok();
+        self.upload(tmp.path(), path, None).await
+    }
+
     /// 新建目录。
     pub async fn mkdir(&self, path: &str) -> SftpResult<String> {
         let (tx, rx) = oneshot::channel();

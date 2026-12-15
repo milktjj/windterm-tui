@@ -229,21 +229,19 @@ pub async fn connect(
 
     let handler = ClientHandler::new(shared.clone());
     let addr = (host.host.clone(), host.port);
-    let mut handle: Handle<ClientHandler> =
-        client::connect(config, addr, handler)
-            .await
-            .map_err(|e| SshError::Network(format!("无法连接到 {}: {}", host.target(), e)))?;
+    let connect_result = client::connect(config, addr, handler).await;
 
-    // 主机密钥校验。
+    // 主机密钥校验：无论连接成功与否都要检查结论。
     {
         let state = shared.lock().unwrap();
-        match state.verdict.clone() {
-            Some(HostKeyVerdict::Mismatch { expected, actual }) => {
-                return Err(SshError::HostKeyMismatch { expected, actual });
-            }
-            _ => {}
+        if let Some(HostKeyVerdict::Mismatch { expected, actual }) = state.verdict.clone() {
+            return Err(SshError::HostKeyMismatch { expected, actual });
         }
     }
+
+    let mut handle: Handle<ClientHandler> = connect_result.map_err(|e| {
+        SshError::Network(format!("无法连接到 {}: {}", host.target(), e))
+    })?;
 
     // 认证：先尝试公钥，再尝试密码。
     let mut password = req.password.clone();
@@ -281,6 +279,13 @@ pub async fn connect(
     }
 
     if !authenticated {
+        // 只配置了私钥的主机：公钥失败就直接报错，不再索要密码。
+        if host.auth == AuthKind::Key && password.is_none() {
+            return Err(SshError::AuthFailed(format!(
+                "私钥认证失败：{}@{} 拒绝了该密钥",
+                host.username, host.host
+            )));
+        }
         if password.is_none() {
             // 协议层需要密码：让用户从已保存凭据中选择。
             let (tx, rx) = oneshot::channel();
@@ -290,7 +295,11 @@ pub async fn connect(
             {
                 return Err(SshError::Cancelled);
             }
-            password = rx.await.ok().flatten();
+            // 最多等待 5 分钟，避免任务永久挂起。
+            password = match tokio::time::timeout(Duration::from_secs(300), rx).await {
+                Ok(Ok(v)) => v,
+                _ => None,
+            };
             if password.is_none() {
                 return Err(SshError::Cancelled);
             }
