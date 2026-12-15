@@ -1,0 +1,492 @@
+//! 基于 `alacritty_terminal` 的终端模拟与渲染。
+//!
+//! 远端字节 → `vte::ansi::Processor` → `alacritty_terminal::Term` → 单元格/样式 →
+//! ratatui `Buffer`。
+//!
+//! 渲染使用 `Term::damage()` 做脏行优化：只有被标记为损坏的行才会重绘。
+
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+
+/// 简单的尺寸实现。
+#[derive(Debug, Clone, Copy)]
+pub struct TermSize {
+    pub columns: usize,
+    pub screen_lines: usize,
+}
+
+impl Dimensions for TermSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.screen_lines
+    }
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+/// 光标形状。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+    Hidden,
+}
+
+/// 渲染结果里需要交给 UI 的信息。
+#[derive(Debug, Clone, Copy)]
+pub struct RenderInfo {
+    /// 光标所在行（视口内，0 为顶部）。
+    pub cursor_row: usize,
+    /// 光标所在列。
+    pub cursor_col: usize,
+    /// 光标形状。
+    pub cursor_shape: CursorShape,
+    /// 是否处于备用屏幕（alt screen）。
+    pub alt_screen: bool,
+}
+
+/// 终端状态。
+pub struct TerminalState {
+    term: Term<VoidListener>,
+    processor: vte::ansi::Processor,
+    cols: u16,
+    rows: u16,
+}
+
+impl TerminalState {
+    /// 新建一个终端。
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let config = Config {
+            scrolling_history: 10000,
+            ..Config::default()
+        };
+        let term = Term::new(config, &TermSize { columns: cols as usize, screen_lines: rows as usize }, VoidListener);
+        Self { term, processor: vte::ansi::Processor::new(), cols, rows }
+    }
+
+    /// 当前终端模式。
+    pub fn mode(&self) -> TermMode {
+        *self.term.mode()
+    }
+
+    /// 当前尺寸。
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// 把远端字节喂进终端。
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.processor.advance(&mut self.term, bytes);
+    }
+
+    /// 调整终端尺寸。
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.term.resize(TermSize { columns: cols as usize, screen_lines: rows as usize });
+    }
+
+    /// 是否处于备用屏幕。
+    pub fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// 回滚 / 前滚显示。
+    pub fn scroll_display(&mut self, delta: i32) {
+        if delta > 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+        } else if delta < 0 {
+            self.term.scroll_display(Scroll::Delta(-delta));
+        }
+    }
+
+    /// 当前显示偏移（0 表示在最新位置）。
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// 是否处于回滚状态。
+    pub fn is_scrolled_back(&self) -> bool {
+        self.display_offset() > 0
+    }
+
+    /// 回到最新位置。
+    pub fn scroll_to_bottom(&mut self) {
+        if self.display_offset() > 0 {
+            self.term.scroll_display(Scroll::Bottom);
+        }
+    }
+
+    /// 可见区域每一行的文本（用于密码提示检测等）。
+    pub fn visible_lines(&self) -> Vec<String> {
+        let offset = self.display_offset() as i32;
+        let mut out = Vec::with_capacity(self.rows as usize);
+        for row in 0..self.rows as i32 {
+            out.push(self.row_text(row, offset));
+        }
+        out
+    }
+
+    /// 最后一行非空文本（从下往上找）。
+    pub fn last_non_empty_line(&self) -> Option<String> {
+        self.visible_lines().into_iter().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().to_string())
+    }
+
+    /// 指定视口行的文本。
+    fn row_text(&self, row: i32, offset: i32) -> String {
+        let line_idx = Line(row - offset);
+        let grid = self.term.grid();
+        let grid_line = line_idx.0;
+        if grid_line >= grid.total_lines() as i32 || grid_line < -(grid.history_size() as i32) {
+            return String::new();
+        }
+        let grid_row = &grid[line_idx];
+        let mut s = String::new();
+        for col in 0..self.cols as usize {
+            let cell = &grid_row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            s.push(cell.c);
+        }
+        s.trim_end().to_string()
+    }
+
+    /// 收集需要重绘的行。
+    ///
+    /// 返回 `None` 表示整屏都需要重绘。
+    pub fn damaged_rows(&mut self) -> Option<Vec<usize>> {
+        let damage = self.term.damage();
+        match damage {
+            TermDamage::Full => None,
+            TermDamage::Partial(iter) => {
+                let mut rows = Vec::new();
+                for bounds in iter {
+                    if bounds.is_damaged() {
+                        rows.push(bounds.line);
+                    }
+                }
+                Some(rows)
+            }
+        }
+    }
+
+    /// 标记伤害信息已处理。
+    pub fn reset_damage(&mut self) {
+        self.term.reset_damage();
+    }
+
+    /// 把终端内容画进 ratatui 的 buffer。
+    ///
+    /// `rows` 为 `None` 时整屏重绘；否则只重绘给定行（脏行优化）。
+    pub fn render(&self, buf: &mut Buffer, area: Rect, rows: Option<&[usize]>) -> RenderInfo {
+        let offset = self.display_offset() as i32;
+        let grid = self.term.grid();
+        let content = self.term.renderable_content();
+        let cursor = content.cursor;
+        let cursor_row = (cursor.point.line.0 + offset).max(0) as usize;
+        let cursor_col = cursor.point.column.0;
+
+        for row in 0..area.height as usize {
+            if let Some(rows) = rows {
+                if !rows.contains(&row) {
+                    continue;
+                }
+            }
+            let line_idx = Line(row as i32 - offset);
+            if line_idx.0 >= grid.total_lines() as i32
+                || line_idx.0 < -(grid.history_size() as i32)
+            {
+                continue;
+            }
+            let grid_row = &grid[line_idx];
+            for col in 0..area.width as usize {
+                let x = area.x + col as u16;
+                let y = area.y + row as u16;
+                let cell = &grid_row[Column(col)];
+
+                // 宽字符的占位格：留空，由前一个格子里的宽字符占据两列。
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    buf[(x, y)].reset();
+                    continue;
+                }
+
+                let mut style = Style::default().fg(color_to_ratatui(cell.fg)).bg(color_to_ratatui(cell.bg));
+                let flags = cell.flags;
+                if flags.contains(Flags::INVERSE) {
+                    let fg = color_to_ratatui(cell.fg);
+                    let bg = color_to_ratatui(cell.bg);
+                    style = style.fg(bg).bg(fg);
+                }
+                if flags.contains(Flags::BOLD) || flags.contains(Flags::BOLD_ITALIC) {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if flags.contains(Flags::ITALIC) || flags.contains(Flags::BOLD_ITALIC) {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if flags.contains(Flags::UNDERLINE)
+                    || flags.contains(Flags::DOUBLE_UNDERLINE)
+                    || flags.contains(Flags::UNDERCURL)
+                    || flags.contains(Flags::DOTTED_UNDERLINE)
+                    || flags.contains(Flags::DASHED_UNDERLINE)
+                {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                if flags.contains(Flags::DIM) || flags.contains(Flags::DIM_BOLD) {
+                    style = style.add_modifier(Modifier::DIM);
+                }
+                if flags.contains(Flags::HIDDEN) {
+                    style = style.add_modifier(Modifier::HIDDEN);
+                }
+                if flags.contains(Flags::STRIKEOUT) {
+                    style = style.add_modifier(Modifier::CROSSED_OUT);
+                }
+
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                buf[(x, y)].set_symbol(&ch.to_string());
+                buf[(x, y)].set_style(style);
+            }
+        }
+
+        let shape = match cursor.shape {
+            alacritty_terminal::vte::ansi::CursorShape::Block => CursorShape::Block,
+            alacritty_terminal::vte::ansi::CursorShape::Beam => CursorShape::Bar,
+            alacritty_terminal::vte::ansi::CursorShape::Underline => CursorShape::Underline,
+            alacritty_terminal::vte::ansi::CursorShape::Hidden => CursorShape::Hidden,
+            alacritty_terminal::vte::ansi::CursorShape::HollowBlock => CursorShape::Block,
+        };
+
+        RenderInfo {
+            cursor_row,
+            cursor_col,
+            cursor_shape: shape,
+            alt_screen: content.mode.contains(TermMode::ALT_SCREEN),
+        }
+    }
+}
+
+/// alacritty 颜色 → ratatui 颜色。
+pub fn color_to_ratatui(color: alacritty_terminal::vte::ansi::Color) -> Color {
+    use alacritty_terminal::vte::ansi::Color as AColor;
+    match color {
+        AColor::Named(nc) => named_to_ratatui(nc),
+        AColor::Indexed(i) => {
+            if i < 16 {
+                named_to_ratatui(named_from_index(i))
+            } else {
+                Color::Indexed(i)
+            }
+        }
+        AColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+fn named_from_index(i: u8) -> alacritty_terminal::vte::ansi::NamedColor {
+    use alacritty_terminal::vte::ansi::NamedColor;
+    match i {
+        0 => NamedColor::Black,
+        1 => NamedColor::Red,
+        2 => NamedColor::Green,
+        3 => NamedColor::Yellow,
+        4 => NamedColor::Blue,
+        5 => NamedColor::Magenta,
+        6 => NamedColor::Cyan,
+        7 => NamedColor::White,
+        8 => NamedColor::BrightBlack,
+        9 => NamedColor::BrightRed,
+        10 => NamedColor::BrightGreen,
+        11 => NamedColor::BrightYellow,
+        12 => NamedColor::BrightBlue,
+        13 => NamedColor::BrightMagenta,
+        14 => NamedColor::BrightCyan,
+        _ => NamedColor::BrightWhite,
+    }
+}
+
+fn named_to_ratatui(nc: alacritty_terminal::vte::ansi::NamedColor) -> Color {
+    use alacritty_terminal::vte::ansi::NamedColor;
+    match nc {
+        NamedColor::Black => Color::Black,
+        NamedColor::Red => Color::Red,
+        NamedColor::Green => Color::Green,
+        NamedColor::Yellow => Color::Yellow,
+        NamedColor::Blue => Color::Blue,
+        NamedColor::Magenta => Color::Magenta,
+        NamedColor::Cyan => Color::Cyan,
+        NamedColor::White => Color::Gray,
+        NamedColor::BrightBlack => Color::DarkGray,
+        NamedColor::BrightRed => Color::LightRed,
+        NamedColor::BrightGreen => Color::LightGreen,
+        NamedColor::BrightYellow => Color::LightYellow,
+        NamedColor::BrightBlue => Color::LightBlue,
+        NamedColor::BrightMagenta => Color::LightMagenta,
+        NamedColor::BrightCyan => Color::LightCyan,
+        NamedColor::BrightWhite => Color::White,
+        // 前景/背景/光标以及 dim 变体：使用最接近的常规颜色。
+        NamedColor::Foreground | NamedColor::Background | NamedColor::Cursor => Color::Reset,
+        NamedColor::DimBlack => Color::Black,
+        NamedColor::DimRed => Color::Red,
+        NamedColor::DimGreen => Color::Green,
+        NamedColor::DimYellow => Color::Yellow,
+        NamedColor::DimBlue => Color::Blue,
+        NamedColor::DimMagenta => Color::Magenta,
+        NamedColor::DimCyan => Color::Cyan,
+        NamedColor::DimWhite => Color::Gray,
+        NamedColor::BrightForeground | NamedColor::DimForeground => Color::Reset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_plain_text() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"hello world");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        let info = t.render(&mut buf, Rect::new(0, 0, 20, 3), None);
+        assert_eq!(buf[(0, 0)].symbol(), "h");
+        assert_eq!(buf[(4, 0)].symbol(), "o");
+        assert_eq!(info.cursor_row, 0);
+        assert_eq!(info.cursor_col, 11);
+    }
+
+    #[test]
+    fn renders_utf8_and_wide_chars() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed("中文abc".as_bytes());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        t.render(&mut buf, Rect::new(0, 0, 20, 3), None);
+        assert_eq!(buf[(0, 0)].symbol(), "中");
+        // 宽字符占位格必须为空。
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        // 宽字符后面紧跟的 ASCII 应落在第 4 列。
+        assert_eq!(buf[(4, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn applies_bold_and_colors() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"\x1b[1;31mX\x1b[0m");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        t.render(&mut buf, Rect::new(0, 0, 20, 3), None);
+        let cell = &buf[(0, 0)];
+        assert_eq!(cell.symbol(), "X");
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        assert_eq!(cell.fg, Color::Red);
+    }
+
+    #[test]
+    fn inverse_swaps_colors() {
+        let mut t = TerminalState::new(10, 2);
+        t.feed(b"\x1b[31;44;7mA");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
+        t.render(&mut buf, Rect::new(0, 0, 10, 2), None);
+        let cell = &buf[(0, 0)];
+        // 反色：前景与背景互换。
+        assert_eq!(cell.fg, Color::Blue);
+        assert_eq!(cell.bg, Color::Red);
+    }
+
+    #[test]
+    fn truecolor_is_preserved() {
+        let mut t = TerminalState::new(10, 2);
+        t.feed(b"\x1b[38;2;10;20;30mX");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
+        t.render(&mut buf, Rect::new(0, 0, 10, 2), None);
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn alt_screen_is_tracked() {
+        let mut t = TerminalState::new(10, 2);
+        assert!(!t.alt_screen());
+        t.feed(b"\x1b[?1049h");
+        assert!(t.alt_screen());
+        t.feed(b"\x1b[?1049l");
+        assert!(!t.alt_screen());
+    }
+
+    #[test]
+    fn application_cursor_mode_is_visible() {
+        let mut t = TerminalState::new(10, 2);
+        t.feed(b"\x1b[?1h");
+        assert!(t.mode().contains(TermMode::APP_CURSOR));
+        t.feed(b"\x1b[?1l");
+        assert!(!t.mode().contains(TermMode::APP_CURSOR));
+    }
+
+    #[test]
+    fn resize_changes_geometry() {
+        let mut t = TerminalState::new(20, 5);
+        t.resize(40, 10);
+        assert_eq!(t.size(), (40, 10));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
+        t.render(&mut buf, Rect::new(0, 0, 40, 10), None);
+    }
+
+    #[test]
+    fn visible_lines_reflect_content() {
+        let mut t = TerminalState::new(30, 4);
+        t.feed(b"first\r\nsecond\r\n");
+        let lines = t.visible_lines();
+        assert_eq!(lines[0], "first");
+        assert_eq!(lines[1], "second");
+    }
+
+    #[test]
+    fn last_non_empty_line_finds_prompt() {
+        let mut t = TerminalState::new(40, 4);
+        t.feed(b"login\r\nPassword: ");
+        assert_eq!(t.last_non_empty_line().unwrap(), "Password:");
+    }
+
+    #[test]
+    fn damage_tracks_dirty_rows() {
+        let mut t = TerminalState::new(20, 5);
+        t.feed(b"hello");
+        // 首帧全量损坏。
+        assert!(t.damaged_rows().is_none());
+        t.reset_damage();
+        // 在第 1 行写入内容 → 只有第 1 行（以及光标所在行）被标记为脏行。
+        t.feed(b"\r\nworld");
+        let rows = t.damaged_rows().unwrap();
+        assert!(rows.contains(&1), "rows={rows:?}");
+        assert!(!rows.contains(&4), "rows={rows:?}");
+    }
+
+    #[test]
+    fn scroll_display_moves_viewport() {
+        let mut t = TerminalState::new(20, 3);
+        for i in 0..10 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        assert_eq!(t.display_offset(), 0);
+        t.scroll_display(3);
+        assert!(t.is_scrolled_back());
+        assert!(t.visible_lines().iter().any(|l| l.contains("line5")));
+        t.scroll_to_bottom();
+        assert!(!t.is_scrolled_back());
+    }
+}

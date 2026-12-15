@@ -1,0 +1,259 @@
+//! 主机与通用配置。
+//!
+//! 配置与凭据分开存放：
+//! * `config.toml` —— 主机列表、通用设置、已知主机密钥指纹（**不含任何密码**）
+//! * `vault.bin`  —— 加密后的凭据（见 [`crate::vault`])
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// 默认的“远端提示密码”匹配正则。
+pub const DEFAULT_PROMPT_PATTERN: &str = r"(?i)(password|passphrase|密码|口令).*[:：]\s*$";
+
+/// 默认下载目录（相对 `~`）。
+pub const DEFAULT_DOWNLOAD_DIR: &str = "~/Downloads";
+
+/// 认证方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    /// 仅密码认证。
+    Password,
+    /// 仅公钥认证。
+    Key,
+    /// 公钥优先，失败后回退到密码。
+    KeyOrPassword,
+}
+
+impl Default for AuthKind {
+    fn default() -> Self {
+        Self::Password
+    }
+}
+
+impl AuthKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AuthKind::Password => "密码",
+            AuthKind::Key => "私钥",
+            AuthKind::KeyOrPassword => "私钥/密码",
+        }
+    }
+}
+
+/// 单个 SSH 主机条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostConfig {
+    /// 稳定唯一 id，用于关联凭据与已知主机密钥。
+    pub id: String,
+    /// 显示名称。
+    pub name: String,
+    /// 主机地址或 IP。
+    pub host: String,
+    /// SSH 端口。
+    pub port: u16,
+    /// 登录用户名。
+    pub username: String,
+    /// 认证方式。
+    #[serde(default)]
+    pub auth: AuthKind,
+    /// 私钥路径（可为 `~` 开头）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<String>,
+    /// 私钥口令在凭据库中的条目 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_passphrase_ref: Option<String>,
+    /// 登录密码在凭据库中的条目 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+    /// 备注。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl HostConfig {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, host: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            host: host.into(),
+            port: 22,
+            username: String::new(),
+            auth: AuthKind::Password,
+            private_key_path: None,
+            key_passphrase_ref: None,
+            credential_ref: None,
+            note: None,
+        }
+    }
+
+    /// 侧栏展示的 `user@host:port`。
+    pub fn target(&self) -> String {
+        format!("{}@{}:{}", self.username, self.host, self.port)
+    }
+
+    /// 已知主机密钥使用的键名。
+    pub fn known_hosts_key(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// 通用设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    /// 右侧主机列表侧栏是否展开。
+    pub sidebar_visible: bool,
+    /// 侧栏宽度（列）。
+    pub sidebar_width: u16,
+    /// 下载目录。
+    pub download_dir: String,
+    /// 远端密码提示的匹配正则。
+    pub password_prompt_pattern: String,
+    /// SFTP 浏览器是否默认显示隐藏文件。
+    pub show_hidden_files: bool,
+    /// 终端滚动历史行数。
+    pub scrolling_history: usize,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            sidebar_visible: true,
+            sidebar_width: 34,
+            download_dir: DEFAULT_DOWNLOAD_DIR.to_string(),
+            password_prompt_pattern: DEFAULT_PROMPT_PATTERN.to_string(),
+            show_hidden_files: false,
+            scrolling_history: 10000,
+        }
+    }
+}
+
+/// 整个应用配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub general: GeneralConfig,
+    #[serde(default)]
+    pub hosts: Vec<HostConfig>,
+    /// `host:port` → 主机密钥指纹（SHA256）。
+    #[serde(default)]
+    pub known_hosts: BTreeMap<String, String>,
+}
+
+impl AppConfig {
+    /// 从 TOML 文件读取；文件不存在时返回默认配置。
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("读取配置失败: {}", path.display()))?;
+        let cfg: AppConfig = toml::from_str(&text)
+            .with_context(|| format!("解析配置失败: {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// 原子写入 TOML 文件（权限 0600）。
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self).context("序列化配置失败")?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
+        set_secure_permissions(&tmp)?;
+        std::fs::rename(&tmp, path).with_context(|| format!("保存配置失败: {}", path.display()))?;
+        Ok(())
+    }
+
+    /// 按 id 查找主机。
+    pub fn host(&self, id: &str) -> Option<&HostConfig> {
+        self.hosts.iter().find(|h| h.id == id)
+    }
+
+    /// 按 id 查找主机（可变）。
+    pub fn host_mut(&mut self, id: &str) -> Option<&mut HostConfig> {
+        self.hosts.iter_mut().find(|h| h.id == id)
+    }
+}
+
+/// 把文件权限设为 0600（POSIX）。
+pub fn set_secure_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_through_toml() {
+        let cfg = AppConfig::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn host_target_contains_user_host_port() {
+        let mut h = HostConfig::new("id1", "web", "10.0.0.1");
+        h.username = "root".into();
+        h.port = 2222;
+        assert_eq!(h.target(), "root@10.0.0.1:2222");
+        assert_eq!(h.known_hosts_key(), "10.0.0.1:2222");
+    }
+
+    #[test]
+    fn load_missing_file_returns_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig::load(&dir.path().join("nope.toml")).unwrap();
+        assert_eq!(cfg, AppConfig::default());
+    }
+
+    #[test]
+    fn save_and_load_preserves_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        let mut h = HostConfig::new("a", "alpha", "1.1.1.1");
+        h.username = "u".into();
+        cfg.hosts.push(h);
+        cfg.known_hosts.insert("1.1.1.1:22".into(), "SHA256:xxx".into());
+        cfg.save(&path).unwrap();
+        let back = AppConfig::load(&path).unwrap();
+        assert_eq!(back.hosts.len(), 1);
+        assert_eq!(back.hosts[0].username, "u");
+        assert_eq!(back.known_hosts.get("1.1.1.1:22").unwrap(), "SHA256:xxx");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        AppConfig::default().save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn default_pattern_matches_common_prompts() {
+        let re = regex::Regex::new(&DEFAULT_PROMPT_PATTERN).unwrap();
+        assert!(re.is_match("user@host's password:"));
+        assert!(re.is_match("Password:"));
+        assert!(re.is_match("请输入密码："));
+        assert!(!re.is_match("hello world"));
+    }
+}
