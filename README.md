@@ -1,0 +1,324 @@
+# windterm-tui
+
+一个用 Rust 写的、类 [WindTerm](https://github.com/kingtoolbox/WindTerm) 的 **TUI SSH 客户端**。
+
+* 左侧是当前 SSH 会话的**终端**（基于 `alacritty_terminal` 的完整 VT 模拟）；
+* 右侧是可折叠的**主机列表侧栏**（`user@host:port`），**鼠标双击即可连接**；
+* 内置 **SFTP 文件浏览器**（复用同一条 SSH 连接）；
+* 凭据（密码 / 私钥口令）用 **Argon2id + ChaCha20-Poly1305** 加密后落盘，主密码保护。
+
+```
+┌────────────────────────────────────────────────┬──────────────────────┐
+│                                                │ 主机                 │
+│   终端（当前 SSH 会话）                         │ ○ alpha root@1.2.3.4 │
+│                                                │ ● beta  admin@5.6.7.8│
+│                                                │                      │
+├────────────────────────────────────────────────┤                      │
+│ SFTP /home/user                                │                      │
+├────────────────────────────────────────────────┴──────────────────────┤
+│ 主机 alpha (root@1.2.3.4)  状态 已连接  目录 /home/user  焦点 终端    │
+└───────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 1. 安装与构建
+
+### 依赖
+
+| 依赖 | 版本 | 说明 |
+| --- | --- | --- |
+| Rust | >= 1.85 | `alacritty_terminal 0.26` 使用 edition 2024 |
+| C 编译器 | gcc / clang | `ring` / `aws-lc-rs` 等原生依赖需要 |
+| OpenSSH | 可选 | 集成测试需要本机的 `/usr/sbin/sshd` 与 `/usr/bin/ssh-keygen` |
+
+Debian / Ubuntu：
+
+```bash
+apt-get update && apt-get install -y build-essential pkg-config
+```
+
+安装 Rust（国内网络可用镜像）：
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# 或者离线/镜像环境：
+# curl -A 'Mozilla/5.0' -o rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
+# chmod +x rustup-init && ./rustup-init -y
+```
+
+### 构建
+
+```bash
+cd /root/windterm-tui
+cargo build --release        # 产物：target/release/wtui
+cargo build                 # 调试版：target/debug/wtui
+```
+
+**二进制名：`wtui`**（`cargo install --path .` 后可直接 `wtui` 调用）。
+
+### 运行
+
+```bash
+./target/release/wtui
+```
+
+命令行参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--config <PATH>` | 指定配置文件，默认 `~/.config/windterm-tui/config.toml` |
+| `--vault <PATH>` | 指定凭据库，默认 `~/.config/windterm-tui/vault.bin` |
+| `--no-vault` | 不使用凭据库，也不提示主密码（只能私钥认证或手动输入密码） |
+| `--verbose` | 打开日志（输出到 stderr） |
+
+---
+
+## 2. 配置位置
+
+| 文件 | 内容 | 权限 |
+| --- | --- | --- |
+| `~/.config/windterm-tui/config.toml` | 主机列表、通用设置、**已知主机密钥指纹**（**不含任何密码**） | 0600 |
+| `~/.config/windterm-tui/vault.bin` | 加密后的凭据（密码 / 私钥口令） | 0600 |
+
+**配置与凭据分开存放**：配置文件里只有主机元数据与一个凭据条目 id（`credential_ref` /
+`key_passphrase_ref`），真正的秘密只在加密后的 `vault.bin` 里。
+
+### config.toml 示例
+
+```toml
+[general]
+sidebar_visible = true
+sidebar_width = 34
+download_dir = "~/Downloads"
+password_prompt_pattern = "(?i)(password|passphrase|密码|口令).*[:：]\\s*$"
+show_hidden_files = false
+scrolling_history = 10000
+
+[known_hosts]
+"10.0.0.1:22" = "SHA256:xxxxxx"
+
+[[hosts]]
+id = "alpha"
+name = "alpha"
+host = "10.0.0.1"
+port = 22
+username = "root"
+auth = "key_or_password"          # password | key | key_or_password
+private_key_path = "~/.ssh/id_ed25519"
+credential_ref = "alpha"          # 凭据库中的条目 id
+key_passphrase_ref = "alpha"
+note = "生产机"
+```
+
+### 凭据库
+
+* 首次启动会提示 **设置主密码**（直接回车 = 不启用凭据库）。
+* 之后每次启动都会提示 **主密码** 解锁；主密码错误会明确报错，不会崩溃。
+* 文件格式：`magic("WTV1") | 版本 | Argon2id 参数 | salt(16B) | nonce(12B) | ChaCha20-Poly1305 密文`。
+* KDF：**Argon2id**（m=19 MiB, t=2, p=1）→ 32 字节密钥；AEAD：**ChaCha20-Poly1305**。
+* 密钥与明文凭据在内存里 `zeroize`，**任何日志、报错、git 历史里都不会出现密码**。
+
+---
+
+## 3. 界面说明
+
+| 区域 | 说明 |
+| --- | --- |
+| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状） |
+| 右侧侧栏 | 主机列表。`●` 表示该主机已有活动会话。`Ctrl+空格 h` 折叠/展开 |
+| SFTP 面板 | 位于终端区下方，`Ctrl+空格 s` 开关。与终端**复用同一条 SSH 连接**（另开 `sftp` 子系统通道） |
+| 状态栏 | 当前主机 / 连接状态 / 当前目录 / 焦点 / 最近一条消息 / 快捷键提示 |
+| 模态框 | 主密码、凭据列表、主机编辑、确认框、文本输入、帮助 |
+
+---
+
+## 4. 按键说明
+
+### 4.1 leader 键
+
+全局快捷键统一挂在 **leader 键 = `Ctrl+空格`** 之后。
+leader 键本身**不会**被转发到远端；按下 leader 后如果紧跟的键不是有效命令，该键会被丢弃（不会误发给远端）。
+
+| 组合 | 功能 |
+| --- | --- |
+| `Ctrl+空格 h` | 显示 / 隐藏主机侧栏 |
+| `Ctrl+空格 s` | 显示 / 隐藏 SFTP 浏览器 |
+| `Ctrl+空格 f` | 切换焦点（终端 → 侧栏 → SFTP → 终端） |
+| `Ctrl+空格 n` | 新建主机 |
+| `Ctrl+空格 e` | 编辑当前选中的主机 |
+| `Ctrl+空格 d` | 删除当前选中的主机（带确认框） |
+| `Ctrl+空格 i` | 导入 `~/.ssh/config` |
+| `Ctrl+空格 p` | 设置当前主机的**登录密码**（加密存入凭据库） |
+| `Ctrl+空格 k` | 设置当前主机的**私钥口令**（加密存入凭据库） |
+| `Ctrl+空格 r` | 重连当前会话 |
+| `Ctrl+空格 x` | 断开当前会话 |
+| `Ctrl+空格 q` | 退出程序 |
+| `Ctrl+空格 ?` | 显示帮助 |
+| `Ctrl+空格 Tab` | 把**真实的 Tab** 发送给远端 |
+| `Ctrl+空格 PgUp/PgDn` | 把**真实的 PgUp/PgDn** 发送给远端 |
+
+### 4.2 终端焦点（默认）
+
+| 按键 | 功能 |
+| --- | --- |
+| 普通字符 / `Ctrl+字母` / `Alt+键` | 按 VT 规则编码后发送给远端（方向键会遵循远端的 application cursor mode） |
+| `Enter` `Tab` `Backspace` `Esc` `Home` `End` `Insert` `Delete` `F1`–`F12` `PgUp` `PgDn` | 编码后发送给远端（`PgUp`/`PgDn`/`Home` 见下方说明） |
+| `PgUp` / `PgDn` | **本地回滚查看**（10 行 / 页），不发给远端 |
+| `Home` | 回滚到最早（100000 行） |
+| `Tab` / `Shift+Tab` | 切换到下一个 / 上一个会话（**不会**发给远端；需要发送真实 Tab 用 `Ctrl+空格 Tab`） |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制 / 粘贴（粘贴使用 bracketed paste 标记） |
+| 鼠标滚轮 | 本地回滚查看 |
+| 鼠标双击主机 | 连接该主机（500 ms 内两次按下算双击） |
+
+> **取舍说明**：`PgUp` / `PgDn` / `Home` 被占用为本地回滚键，这是为了满足“回滚查看”的需求。
+> 如果远端程序（如 `less`）需要这些键，请用 `Ctrl+空格 PgUp/PgDn` 发送真实按键。
+
+### 4.3 侧栏焦点
+
+`↑`/`↓` 或 `j`/`k` 选择，`Enter` 连接，`a` 新增，`e` 编辑，`d` 删除，`Esc`/`Tab` 回到终端。
+
+### 4.4 SFTP 面板焦点
+
+| 按键 | 功能 |
+| --- | --- |
+| `Enter` | 进入目录 / 下载选中文件 |
+| `u` | 上传（输入本地文件路径） |
+| `d` | 下载到下载目录 |
+| `n` | 新建目录 |
+| `r` | 重命名 |
+| `x` | 删除（带确认框） |
+| `h` | 显示 / 隐藏隐藏文件 |
+| `f` | 刷新 |
+| `.` / `Backspace` | 上一级目录 |
+| `Esc` | 回到终端 |
+
+### 4.5 模态框
+
+* 凭据列表：`↑`/`↓` 选择，`Enter` 确认，`Esc` 取消。
+* 主机编辑：`↑`/`↓` 选字段，`Enter` 编辑（认证方式字段按 `Enter` 循环切换），`Ctrl+S` 保存，`Esc` 取消。
+* 文本输入：直接输入，`Enter` 提交，`Esc` 取消。
+
+---
+
+## 5. 密码提示弹窗
+
+windterm-tui 在两种情况下会弹出**已保存凭据列表**：
+
+1. **SSH 协议层认证**：服务器要求密码认证时弹出；
+2. **远端 shell 内部提示**：解析终端屏幕最后一行，命中可配置正则
+   （默认 `(?i)(password|passphrase|密码|口令).*[:：]\s*$`）时弹出 —— 覆盖 `sudo`、`su`、嵌套 `ssh` 等场景。
+
+行为约定：
+
+* **绝不自动发送**密码：必须由用户用 `↑`/`↓` + `Enter`（或鼠标）显式选择。
+* 列表最后一项是 **“手动输入密码…”**（现场输入，不落盘）。
+* `Esc` 取消本次选择。
+* **同一个提示不会重复弹出**（提示文本不变时不再弹）。
+* 选中的密码会连同回车一起发往当前会话（shell 提示场景）。
+
+---
+
+## 6. 主机密钥策略（TOFU）
+
+* 第一次连接某台主机时记录其 **SHA256 指纹**（写入 `config.toml` 的 `[known_hosts]`）。
+* 之后每次连接都会比对：**不一致则拒绝连接**并在状态栏给出清晰提示（含期望值与实际值）。
+* 不会静默降级，也不会在失败时崩溃。
+
+---
+
+## 7. 功能列表
+
+- [x] 左侧终端 + 右侧可折叠主机列表侧栏
+- [x] 主机增 / 删 / 改（名称、地址、端口、用户名、认证方式、私钥路径、备注）
+- [x] 导入 `~/.ssh/config`
+- [x] 鼠标**双击连接**（500 ms 判定窗口）、单击选中、键盘 `Enter` 连接
+- [x] 断开 / 重连 / 多会话切换（`Tab` / `Shift+Tab`）
+- [x] 凭据加密保存（Argon2id + ChaCha20-Poly1305，主密码解锁，文件 0600）
+- [x] 密码弹窗（协议层 + 远端 shell 提示），绝不自动发送，同一提示不重复弹
+- [x] 完整 VT 模拟：16/256/truecolor、粗体/斜体/下划线/反色/删除线、宽字符、alt screen、光标形状
+- [x] 脏行优化（`Term::damage()`），滚动历史 10000 行
+- [x] 本地回滚查看（滚轮 / `PgUp` / `PgDn` / `Home`）
+- [x] 窗口尺寸变化时 `term.resize` + 向远端发送 `window-change`
+- [x] 独立可单测的按键编码器（遵循 `TermMode` 的 application cursor / keypad 模式）
+- [x] bracketed paste、复制粘贴快捷键
+- [x] SFTP 浏览器：列目录（含隐藏文件开关）、进入/返回目录、上传、下载、新建目录、重命名、删除（带确认）、刷新、进度显示
+- [x] 状态栏：主机、连接状态、当前目录、焦点、快捷键提示、错误提示
+
+---
+
+## 8. 安全说明
+
+* 主密码只用于派生密钥，**从不落盘、不进日志**。
+* 凭据以 AEAD 加密存放，文件权限 0600；配置与凭据分文件存放。
+* 所有错误信息都不包含密码内容；测试里使用的都是一次性字符串。
+* 主机密钥采用 TOFU 并在不一致时**拒绝连接**。
+* 程序不会把密码写进 shell 历史、日志或崩溃信息。
+* 已知不足：TOFU 只在**首次**连接时无人值守，之后需要人工确认（当前实现是自动比对并拒绝，
+  不提供“更新指纹”的交互入口，更新需手工编辑 `config.toml` 的 `[known_hosts]`）。
+
+---
+
+## 9. 已知限制
+
+* 只支持 SSH-2（本项目未实现 SSH-1）。
+* 主机密钥的“更新/信任新指纹”没有图形化入口，需要手动编辑配置文件。
+* SFTP 的本地文件选择是**输入路径**（TUI 下没有文件选择器），下载默认落到 `~/Downloads`。
+* 复制粘贴依赖终端自身的 bracketed paste 支持；`Ctrl+Shift+C` 目前只给出提示，
+  实际复制请使用终端自带的快捷键。
+* 不支持串口 / 串口转发 / 端口转发 UI / 密钥代理（ssh-agent）。
+* 窗口尺寸变化后需要一帧才同步到远端（最多 60 ms）。
+* `PgUp`/`PgDn` 被本地回滚占用（见 4.2）。
+
+---
+
+## 10. 测试
+
+完整的功能点测试报告见 **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**。
+
+常用命令：
+
+```bash
+cargo test                    # 全部单元测试 + 集成测试（75 个）
+cargo test --lib              # 仅单元测试（55 个）
+cargo test --test ssh_integration     # SSH 连接 / 渲染 / resize / 主机密钥
+cargo test --test sftp_integration    # SFTP 上传 / 下载 / 目录操作
+cargo test --test password_prompt     # 密码认证 + 远端提示弹窗
+cargo test --test ui_tests            # ratatui TestBackend 界面断言 + 双击
+cargo clippy --all-targets     # 静态检查（0 warning）
+cargo fmt --check              # 格式检查
+python3 scripts/pty_smoke.py   # 真实二进制的 PTY 冒烟测试
+```
+
+集成测试会在**临时目录**里启动一个独立的 `/usr/sbin/sshd`（临时主机密钥、临时
+`authorized_keys`、临时配置、`127.0.0.1` 高位随机端口），**不会修改系统 sshd 配置**，
+测试结束后进程与临时文件全部清理。密码认证用例会临时创建一个系统用户，测完立即删除。
+
+---
+
+## 11. 项目结构
+
+```
+src/
+  main.rs        入口：命令行、终端初始化、事件循环、动作执行
+  lib.rs         模块导出
+  app.rs         应用状态机、事件 → 动作、鼠标命中测试
+  ui.rs          ratatui 绘制（终端 / 侧栏 / SFTP / 状态栏 / 模态框）
+  config.rs      配置（TOML）
+  vault.rs       凭据保险库（Argon2id + ChaCha20-Poly1305）
+  ssh.rs         SSH 连接、认证、主机密钥 TOFU
+  sftp.rs        SFTP 后台任务与文件操作
+  term.rs        alacritty_terminal 集成、脏行渲染、颜色/样式映射
+  keys.rs        按键 → 远端字节序列编码器
+  ssh_config.rs  ~/.ssh/config 解析与导入
+  prompt.rs      终端外的主密码输入（不回显）
+tests/
+  common/mod.rs  临时 sshd 测试夹具
+  ssh_integration.rs / sftp_integration.rs / password_prompt.rs / ui_tests.rs
+scripts/
+  pty_smoke.py   真实二进制的 PTY 冒烟测试
+```
+
+## 12. 许可
+
+MIT

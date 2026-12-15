@@ -56,6 +56,93 @@ def run(cmd, **kw):
                           stderr=subprocess.DEVNULL, **kw)
 
 
+
+def vault_phase(binary, tmp):
+    """阶段 A：凭据库的创建与解锁（真实二进制 + PTY）。"""
+    import re as _re
+
+    vault_file = os.path.join(tmp, "vault.bin")
+    env = dict(os.environ)
+    env["TERM"] = "xterm-256color"
+
+    def spawn():
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.update(env)
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            os.execv(binary, [binary, "--vault", vault_file])
+            os._exit(127)
+        return pid, fd
+
+    def pump(fd, sec, out):
+        end = time.time() + sec
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if fd in r:
+                try:
+                    d = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not d:
+                    return
+                out.extend(d)
+
+    # 第一次：创建凭据库
+    pid, fd = spawn()
+    out = bytearray()
+    pump(fd, 1.5, out)
+    if "主密码" not in strip_ansi(bytes(out)):
+        log("失败：没有出现主密码提示")
+        return False
+    os.write(fd, b"smoke-master-pass\r")
+    pump(fd, 2.0, out)
+    if not os.path.exists(vault_file):
+        log("失败：凭据库文件没有被创建")
+        return False
+    mode = os.stat(vault_file).st_mode & 0o777
+    if mode != 0o600:
+        log(f"失败：凭据库权限应为 0600，实际 {oct(mode)}")
+        return False
+    with open(vault_file, "rb") as f:
+        if b"smoke-master-pass" in f.read():
+            log("失败：凭据库文件里出现了明文主密码")
+            return False
+    log("PASS-0a 凭据库已创建（0600，文件内无明文主密码）")
+    os.write(fd, b"\x00")
+    time.sleep(0.2)
+    os.write(fd, b"q")
+    pump(fd, 0.8, out)
+    try:
+        os.kill(pid, 9)
+    except Exception:
+        pass
+
+    # 第二次：错误主密码应被拒绝
+    pid, fd = spawn()
+    out = bytearray()
+    pump(fd, 1.5, out)
+    if "主密码" not in strip_ansi(bytes(out)):
+        log("失败：解锁时没有出现主密码提示")
+        return False
+    os.write(fd, b"wrong-master\r")
+    pump(fd, 1.5, out)
+    if "主密码错误" not in strip_ansi(bytes(out)):
+        log("失败：错误主密码没有给出明确提示")
+        return False
+    log("PASS-0b 错误主密码被明确拒绝")
+    os.write(fd, b"smoke-master-pass\r")
+    pump(fd, 1.5, out)
+    os.write(fd, b"\x00")
+    time.sleep(0.2)
+    os.write(fd, b"q")
+    pump(fd, 0.8, out)
+    try:
+        os.kill(pid, 9)
+    except Exception:
+        pass
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default="target/debug/wtui")
@@ -208,6 +295,9 @@ def main():
         return False
 
     try:
+        if not vault_phase(binary, tmp):
+            return 1
+
         pump(2.0)
         screen = strip_ansi(bytes(captured))
         if "smokehost" not in screen:

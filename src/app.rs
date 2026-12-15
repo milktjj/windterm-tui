@@ -975,14 +975,16 @@ impl App {
 
 impl HostEditorModal {
     /// 当前字段的可变值。
+    ///
+    /// 字段 4（认证方式）不可直接编辑，按 `Enter` 循环切换，所以这里不提供可变引用。
     pub fn field_value_mut(&mut self) -> &mut String {
         match self.field {
             0 => &mut self.draft.name,
             1 => &mut self.draft.host,
             2 => &mut self.draft.port,
             3 => &mut self.draft.username,
-            4 => &mut self.draft.private_key_path,
-            5 => &mut self.draft.note,
+            5 => &mut self.draft.private_key_path,
+            6 => &mut self.draft.note,
             _ => &mut self.draft.name,
         }
     }
@@ -1269,6 +1271,35 @@ mod tests {
         let mut a = app();
         // 没有会话时不会触发。
         assert!(!a.detect_password_prompt());
+    }
+
+    #[test]
+    fn editor_field_mapping_is_consistent() {
+        let mut h = HostConfig::new("id", "name", "host");
+        h.port = 2222;
+        h.username = "u".into();
+        h.private_key_path = Some("/k".into());
+        h.note = Some("n".into());
+        let mut m = HostEditorModal {
+            draft: HostDraft::from_host(&h),
+            field: 0,
+            editing: false,
+            is_new: false,
+            error: None,
+        };
+        // 字段 5 = 私钥路径，字段 6 = 备注。
+        m.field = 5;
+        m.field_value_mut().push_str("-new");
+        assert_eq!(m.draft.private_key_path, "/k-new");
+        assert_eq!(m.draft.note, "n");
+        m.field = 6;
+        m.field_value_mut().push('!');
+        assert_eq!(m.draft.note, "n!");
+        // 只读视图与可变视图必须指向同一个字段。
+        for f in 0..HOST_FIELDS.len() {
+            m.field = f;
+            assert_eq!(m.field_value(), m.field_value_at(f));
+        }
     }
 
     #[test]
