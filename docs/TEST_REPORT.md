@@ -57,16 +57,20 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
 | 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 2m 17s`，产物 `target/release/wtui`（12.6 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 74 passed / 0 failed（见 §5 汇总） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 75 passed / 0 failed（见 §5 汇总） |
 | 1.4 | 静态检查 | `cargo clippy --all-targets` | ✅ 通过 | **0 warning**（修复了 `collapsible_if`、`matches!`、`derivable_impls`、`unnecessary_map_or`、`while_let_on_iterator`、`manual_checked_div`、未使用导入等 17 处） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
 | 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4 |
 
 ---
 
-## 2. 单元测试（55 个，`cargo test --lib`）
+## 2. 单元测试（55 个测试，`cargo test --lib`）
 
-### 2.1 凭据保险库 `src/vault.rs`（8 个）
+> 与 §3 一样，下表编号是**验证点**。少数验证点不是独立的 `#[test]`，而是靠代码结构
+> 或人工检查确认的（例如 2.1.8 的内存 `zeroize`、2.3.12 的模块解耦）。
+> 各小节标题里的“测试 / 验证点”两个数字分别对应 `cargo test` 的用例数与下方的验证点行数。
+
+### 2.1 凭据保险库 `src/vault.rs`（7 个测试 / 8 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -79,7 +83,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.1.7 | 损坏文件不 panic | `vault::tests::corrupt_file_is_rejected_without_panic` | ✅ | 写入 `not a vault` → 返回 `Err`，无 panic |
 | 2.1.8 | 内存清理 | `Drop for Vault`（`zeroize`） | ✅ | 密钥与明文凭据在 `Drop` 中被 `zeroize`；`Debug` 实现只输出条目数，不输出内容 |
 
-### 2.2 配置 `src/config.rs`（6 个）
+### 2.2 配置 `src/config.rs`（6 个测试 / 6 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -90,7 +94,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.2.5 | `user@host:port` 展示 | `config::tests::host_target_contains_user_host_port` | ✅ | `root@10.0.0.1:2222` |
 | 2.2.6 | 默认密码提示正则 | `config::tests::default_pattern_matches_common_prompts` | ✅ | 命中 `user@host's password:` / `Password:` / `请输入密码：`，不命中 `hello world` |
 
-### 2.3 按键编码器 `src/keys.rs`（12 个）
+### 2.3 按键编码器 `src/keys.rs`（11 个测试 / 12 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -107,7 +111,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.3.11 | bracketed paste | `bracketed_paste_wraps_text` | ✅ | `hi` → `1B[200~ hi 1B[201~` |
 | 2.3.12 | 编码器与 SSH / TUI 完全解耦 | 模块结构 | ✅ | `src/keys.rs` 只依赖 `crossterm` + `alacritty_terminal::term::TermMode`，可独立单测 |
 
-### 2.4 终端模拟与渲染 `src/term.rs`（12 个）
+### 2.4 终端模拟与渲染 `src/term.rs`（12 个测试 / 12 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -124,7 +128,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.4.11 | **脏行优化（`Term::damage()`）** | `damage_tracks_dirty_rows` | ✅ | 首帧为全量损坏（`None`）；写入第 1 行后脏行集合含 `1`、不含 `4` |
 | 2.4.12 | 回滚查看 | `scroll_display_moves_viewport` | ✅ | `scroll_display(3)` 后 `display_offset>0`，视口出现 `line5`；`scroll_to_bottom()` 复位 |
 
-### 2.5 应用状态机 `src/app.rs`（10 个）
+### 2.5 应用状态机 `src/app.rs`（11 个测试 / 11 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -138,8 +142,9 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.5.8 | `Tab` 切换会话 | `tab_switches_session_in_terminal_focus` | ✅ | 产生 `Action::NextSession` |
 | 2.5.9 | 主机草稿往返 | `host_draft_roundtrip` | ✅ | `HostConfig → HostDraft → HostConfig` 字段完全一致（含端口/认证方式/私钥路径） |
 | 2.5.10 | **主机编辑框字段映射** | `editor_field_mapping_is_consistent` | ✅ | 字段 5（私钥路径）编辑不会写进备注字段；只读视图 `field_value()` 与 `field_value_at(i)` 在全部 7 个字段上一致（回归测试，修复过一个下标错位缺陷） |
+| 2.5.11 | **密码提示不重复触发** | `password_prompt_is_not_repeated` | ✅ | 没有活动会话时 `detect_password_prompt()` 恒返回 `false`（不误弹窗） |
 
-### 2.6 SSH 与 SFTP 工具函数（7 个）
+### 2.6 SSH 与 SFTP 工具函数（8 个测试 / 7 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -153,11 +158,15 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 
 ---
 
-## 3. 集成测试（20 个）
+## 3. 集成测试（20 个测试）
 
 > 全部基于**本机临时 sshd**（见 §0 夹具说明）。
+>
+> 下表的编号是**验证点**，一个测试用例可能覆盖多个验证点（例如 3.1.2–3.1.4 都来自
+> `public_key_auth_and_output_rendering` 这一个用例）；各小节标题里的“测试 / 验证点”
+> 两个数字分别对应 `cargo test` 的用例数与下方的验证点行数。
 
-### 3.1 SSH 连接与渲染 `tests/ssh_integration.rs`（5 个）
+### 3.1 SSH 连接与渲染 `tests/ssh_integration.rs`（5 个测试 / 9 个验证点）
 
 | # | 功能点 | 测试方法 / 命令 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -171,7 +180,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.1.8 | 主机密钥结论文案 | `host_key_verdict_variants_are_described` | ✅ | 首次连接 / 校验通过 / 不一致 三种文案 |
 | 3.1.9 | **错误私钥被拒** | `wrong_key_is_rejected` | ✅ | 使用不在 `authorized_keys` 中的密钥 → 报错含“认证失败”，且**不会**退化成索要密码（无挂起） |
 
-### 3.2 SFTP `tests/sftp_integration.rs`（2 个）
+### 3.2 SFTP `tests/sftp_integration.rs`（2 个测试 / 9 个验证点）
 
 | # | 功能点 | 测试方法 / 命令 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -185,7 +194,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.2.8 | **删除（文件）** | 同上 | ✅ | `remove` 后列表里不再出现 |
 | 3.2.9 | **删除（目录）** | 同上 | ✅ | `remove` 目录成功 |
 
-### 3.3 密码认证与密码弹窗 `tests/password_prompt.rs`（4 个）
+### 3.3 密码认证与密码弹窗 `tests/password_prompt.rs`（4 个测试 / 6 个验证点）
 
 | # | 功能点 | 测试方法 / 命令 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -196,7 +205,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.3.5 | **选中后发送正确密码** | 同上 | ✅ | 选中凭据后远端收到 `GOT:wtui-once-9f2b7c` |
 | 3.3.6 | 提示正则行为 | `prompt_regex_matches_expected_lines` | ✅ | 命中 `Password:` / `user@host's password: ` / `请输入密码：` / `[sudo] password for root:`；不命中普通输出行与 `password is not asked here` |
 
-### 3.4 界面 `tests/ui_tests.rs`（9 个，ratatui `TestBackend`）
+### 3.4 界面 `tests/ui_tests.rs`（9 个测试 / 9 个验证点，ratatui `TestBackend`）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
