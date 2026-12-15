@@ -25,13 +25,8 @@ async fn sftp_upload_download_mkdir_rename_remove() {
     let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
     let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
 
-    let req = ConnectRequest {
-        host: host_for(&sshd),
-        password: None,
-        key_passphrase: None,
-        cols: 80,
-        rows: 24,
-    };
+    let req =
+        ConnectRequest { host: host_for(&sshd), password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     // 复用同一条 SSH 连接打开 SFTP 子系统。
@@ -98,13 +93,8 @@ async fn sftp_hidden_files_toggle() {
     let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
     let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
 
-    let req = ConnectRequest {
-        host: host_for(&sshd),
-        password: None,
-        key_passphrase: None,
-        cols: 80,
-        rows: 24,
-    };
+    let req =
+        ConnectRequest { host: host_for(&sshd), password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
     let sftp_session = ssh::open_sftp(&session.handle).await.expect("打开 SFTP 失败");
     let client = SftpClient::start(sftp_session);

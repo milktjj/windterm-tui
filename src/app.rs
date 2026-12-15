@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use regex::Regex;
 
 use crate::config::{AppConfig, AuthKind, HostConfig};
@@ -420,42 +422,29 @@ impl App {
                 if let Some(idx) = self.hit_test_host(m.column, m.row) {
                     self.selected_host = idx;
                     let now = Instant::now();
-                    let double = match self.last_click {
+                    let double = matches!(
+                        self.last_click,
                         Some((prev_idx, prev_at))
-                            if prev_idx == idx && now.duration_since(prev_at) <= self.double_click_window =>
-                        {
-                            true
-                        }
-                        _ => false,
-                    };
+                            if prev_idx == idx
+                                && now.duration_since(prev_at) <= self.double_click_window
+                    );
                     self.last_click = Some((idx, now));
                     if double {
                         self.last_click = None;
                         self.focus = Focus::Terminal;
-                        actions.push(Action::Connect {
-                            host_id: self.hosts[idx].id.clone(),
-                            password: None,
-                        });
+                        actions.push(Action::Connect { host_id: self.hosts[idx].id.clone(), password: None });
                     }
                 } else if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
                     if let Some(panel) = self.sftp.as_mut() {
                         panel.selected = idx;
                     }
                     self.focus = Focus::Sftp;
-                } else if self
-                    .layout
-                    .terminal
-                    .contains(ratatui::layout::Position::new(m.column, m.row))
-                {
+                } else if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
                     self.focus = Focus::Terminal;
                 }
             }
             MouseEventKind::ScrollUp => {
-                if self
-                    .layout
-                    .terminal
-                    .contains(ratatui::layout::Position::new(m.column, m.row))
-                {
+                if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
                     if let Some(s) = self.active_session_mut() {
                         s.term.scroll_display(3);
                     }
@@ -463,17 +452,14 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self
-                    .layout
-                    .terminal
-                    .contains(ratatui::layout::Position::new(m.column, m.row))
-                {
+                if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
                     if let Some(s) = self.active_session_mut() {
                         s.term.scroll_display(-3);
                     }
                     actions.push(Action::None);
                 }
             }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {}
             _ => {}
         }
         actions
@@ -741,60 +727,54 @@ impl App {
             return actions;
         };
         match modal {
-            Modal::MasterPassword(mut m) => {
-                match key.code {
-                    KeyCode::Esc => {}
-                    KeyCode::Enter => {
-                        if m.confirm {
-                            actions.push(Action::SubmitMasterPassword {
-                                password: m.input.clone(),
-                                confirm: true,
-                            });
-                        } else {
-                            m.confirm = true;
-                            m.input.clear();
-                            m.error = None;
-                            self.modal = Some(Modal::MasterPassword(m));
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        m.input.pop();
-                        self.modal = Some(Modal::MasterPassword(m));
-                    }
-                    KeyCode::Char(c) => {
-                        m.input.push(c);
-                        self.modal = Some(Modal::MasterPassword(m));
-                    }
-                    _ => {
+            Modal::MasterPassword(mut m) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    if m.confirm {
+                        actions
+                            .push(Action::SubmitMasterPassword { password: m.input.clone(), confirm: true });
+                    } else {
+                        m.confirm = true;
+                        m.input.clear();
+                        m.error = None;
                         self.modal = Some(Modal::MasterPassword(m));
                     }
                 }
-            }
-            Modal::Credentials(mut c) => {
-                match key.code {
-                    KeyCode::Esc => {
-                        actions.push(Action::CancelCredential { target: c.target });
+                KeyCode::Backspace => {
+                    m.input.pop();
+                    self.modal = Some(Modal::MasterPassword(m));
+                }
+                KeyCode::Char(c) => {
+                    m.input.push(c);
+                    self.modal = Some(Modal::MasterPassword(m));
+                }
+                _ => {
+                    self.modal = Some(Modal::MasterPassword(m));
+                }
+            },
+            Modal::Credentials(mut c) => match key.code {
+                KeyCode::Esc => {
+                    actions.push(Action::CancelCredential { target: c.target });
+                }
+                KeyCode::Up => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::Credentials(c));
+                }
+                KeyCode::Down => {
+                    if c.selected + 1 < c.items.len() {
+                        c.selected += 1;
                     }
-                    KeyCode::Up => {
-                        c.selected = c.selected.saturating_sub(1);
-                        self.modal = Some(Modal::Credentials(c));
-                    }
-                    KeyCode::Down => {
-                        if c.selected + 1 < c.items.len() {
-                            c.selected += 1;
-                        }
-                        self.modal = Some(Modal::Credentials(c));
-                    }
-                    KeyCode::Enter => {
-                        if let Some(item) = c.items.get(c.selected).cloned() {
-                            actions.push(Action::PickCredential { item, target: c.target });
-                        }
-                    }
-                    _ => {
-                        self.modal = Some(Modal::Credentials(c));
+                    self.modal = Some(Modal::Credentials(c));
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = c.items.get(c.selected).cloned() {
+                        actions.push(Action::PickCredential { item, target: c.target });
                     }
                 }
-            }
+                _ => {
+                    self.modal = Some(Modal::Credentials(c));
+                }
+            },
             Modal::HostEditor(mut h) => {
                 if h.editing {
                     match key.code {
@@ -851,36 +831,32 @@ impl App {
                     }
                 }
             }
-            Modal::Confirm(c) => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('n') => {}
-                    KeyCode::Enter | KeyCode::Char('y') => {
-                        actions.push(Action::ConfirmAction(c.action));
-                    }
-                    _ => {
-                        self.modal = Some(Modal::Confirm(c));
-                    }
+            Modal::Confirm(c) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => {}
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    actions.push(Action::ConfirmAction(c.action));
                 }
-            }
-            Modal::TextInput(mut t) => {
-                match key.code {
-                    KeyCode::Esc => {}
-                    KeyCode::Enter => {
-                        actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
-                    }
-                    KeyCode::Backspace => {
-                        t.input.pop();
-                        self.modal = Some(Modal::TextInput(t));
-                    }
-                    KeyCode::Char(c) => {
-                        t.input.push(c);
-                        self.modal = Some(Modal::TextInput(t));
-                    }
-                    _ => {
-                        self.modal = Some(Modal::TextInput(t));
-                    }
+                _ => {
+                    self.modal = Some(Modal::Confirm(c));
                 }
-            }
+            },
+            Modal::TextInput(mut t) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
+                }
+                KeyCode::Backspace => {
+                    t.input.pop();
+                    self.modal = Some(Modal::TextInput(t));
+                }
+                KeyCode::Char(c) => {
+                    t.input.push(c);
+                    self.modal = Some(Modal::TextInput(t));
+                }
+                _ => {
+                    self.modal = Some(Modal::TextInput(t));
+                }
+            },
             Modal::Help => {
                 if !matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                     self.modal = Some(Modal::Help);
@@ -1046,11 +1022,21 @@ pub enum Action {
     /// 什么都不做（占位）。
     None,
     /// 向会话发送输入。
-    SendInput { session: usize, bytes: Vec<u8> },
+    SendInput {
+        session: usize,
+        bytes: Vec<u8>,
+    },
     /// 通知所有会话窗口尺寸变化。
-    ResizeAll { session: usize, cols: u16, rows: u16 },
+    ResizeAll {
+        session: usize,
+        cols: u16,
+        rows: u16,
+    },
     /// 连接到主机。
-    Connect { host_id: String, password: Option<String> },
+    Connect {
+        host_id: String,
+        password: Option<String>,
+    },
     /// 断开当前会话。
     Disconnect,
     /// 重连当前会话。
@@ -1067,7 +1053,10 @@ pub enum Action {
     /// 删除当前主机。
     DeleteHost,
     /// 保存主机草稿。
-    SaveHost { draft: HostDraft, is_new: bool },
+    SaveHost {
+        draft: HostDraft,
+        is_new: bool,
+    },
     /// 导入 `~/.ssh/config`。
     ImportSshConfig,
     /// 为当前主机设置登录密码（写入凭据库）。
@@ -1075,29 +1064,56 @@ pub enum Action {
     /// 为当前主机设置私钥口令（写入凭据库）。
     SetHostKeyPassphrase,
     /// 提交主密码。
-    SubmitMasterPassword { password: String, confirm: bool },
+    SubmitMasterPassword {
+        password: String,
+        confirm: bool,
+    },
     /// 选择凭据。
-    PickCredential { item: CredentialItem, target: CredentialTarget },
+    PickCredential {
+        item: CredentialItem,
+        target: CredentialTarget,
+    },
     /// 取消凭据选择。
-    CancelCredential { target: CredentialTarget },
+    CancelCredential {
+        target: CredentialTarget,
+    },
     /// 提交文本输入。
-    SubmitTextInput { input: String, target: TextTarget },
+    SubmitTextInput {
+        input: String,
+        target: TextTarget,
+    },
     /// 确认执行动作。
     ConfirmAction(ConfirmAction),
     /// SFTP：进入目录。
-    SftpEnterDir { session: usize, path: String },
+    SftpEnterDir {
+        session: usize,
+        path: String,
+    },
     /// SFTP：刷新。
-    SftpRefresh { session: usize },
+    SftpRefresh {
+        session: usize,
+    },
     /// SFTP：上传（由 UI 弹出本地路径选择）。
-    SftpUpload { session: usize },
+    SftpUpload {
+        session: usize,
+    },
     /// SFTP：下载。
-    SftpDownload { session: usize, remote: String },
+    SftpDownload {
+        session: usize,
+        remote: String,
+    },
     /// SFTP：新建目录。
-    SftpMkdir { session: usize },
+    SftpMkdir {
+        session: usize,
+    },
     /// Sftp：重命名。
-    SftpRename { session: usize },
+    SftpRename {
+        session: usize,
+    },
     /// SFTP：删除。
-    SftpRemove { session: usize },
+    SftpRemove {
+        session: usize,
+    },
     /// 复制选中内容。
     CopySelection,
     /// 粘贴剪贴板内容。
@@ -1161,7 +1177,12 @@ mod tests {
     }
 
     fn mouse(col: u16, row: u16) -> MouseEvent {
-        MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: col, row, modifiers: KeyModifiers::NONE }
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
     }
 
     #[test]

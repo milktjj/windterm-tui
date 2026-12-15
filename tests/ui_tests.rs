@@ -7,7 +7,6 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 use windterm_tui::app::{Action, App, Focus, Modal};
@@ -164,16 +163,10 @@ async fn remote_output_is_drawn_on_screen() {
     host.auth = AuthKind::Key;
     host.private_key_path = Some(sshd.client_key.display().to_string());
 
-    let req = ConnectRequest {
-        host,
-        password: None,
-        key_passphrase: None,
-        cols: 80,
-        rows: 24,
-    };
+    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
-    let mut cfg = AppConfig::default();
+    let cfg = AppConfig::default();
     let mut app = App::new(cfg, None);
     let session_id = session.id;
     app.sessions.push(session);

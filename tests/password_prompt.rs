@@ -79,13 +79,8 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
     let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
 
-    let req = ConnectRequest {
-        host: host_for(&sshd),
-        password: None,
-        key_passphrase: None,
-        cols: 80,
-        rows: 24,
-    };
+    let req =
+        ConnectRequest { host: host_for(&sshd), password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     // 准备一个带凭据的保险库。
@@ -112,10 +107,7 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     app.active = Some(0);
 
     // 让远端打印 "Password: " 并读一行。
-    app.sessions[0]
-        .send(b"printf 'Password: '; read -r x; echo GOT:$x\n")
-        .await
-        .unwrap();
+    app.sessions[0].send(b"printf 'Password: '; read -r x; echo GOT:$x\n").await.unwrap();
 
     // 等待并检测密码提示。
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -133,10 +125,7 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     assert!(detected, "未能检测到远端的密码提示");
 
     // 打开已保存凭据列表。
-    app.open_credential_picker(
-        CredentialTarget::ShellPrompt { session: 0 },
-        "选择密码（远端提示）",
-    );
+    app.open_credential_picker(CredentialTarget::ShellPrompt { session: 0 }, "选择密码（远端提示）");
     match &app.modal {
         Some(Modal::Credentials(c)) => {
             assert!(!c.items.is_empty(), "凭据列表为空");
@@ -151,20 +140,12 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
 
     // 同一个提示不应重复弹窗。
     app.dirty = true;
-    assert!(
-        !app.detect_password_prompt(),
-        "同一个密码提示不应重复弹出"
-    );
+    assert!(!app.detect_password_prompt(), "同一个密码提示不应重复弹出");
 
     // 选中凭据 → 发送密码。
-    let password = app
-        .vault
-        .as_ref()
-        .and_then(|v| v.password("cred-1"))
-        .map(|s| s.to_string());
+    let password = app.vault.as_ref().and_then(|v| v.password("cred-1")).map(|s| s.to_string());
     assert_eq!(password.as_deref(), Some(TEST_PASSWORD));
-    app.apply_credential(CredentialTarget::ShellPrompt { session: 0 }, password)
-        .await;
+    app.apply_credential(CredentialTarget::ShellPrompt { session: 0 }, password).await;
 
     // 远端应收到正确的密码。
     let deadline = Instant::now() + Duration::from_secs(15);

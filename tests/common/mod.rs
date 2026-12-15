@@ -84,10 +84,7 @@ impl TestSshd {
         );
         let cfg_path = path.join("sshd_config");
         std::fs::write(&cfg_path, config)?;
-        let _ = std::fs::set_permissions(
-            &cfg_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        );
+        let _ = std::fs::set_permissions(&cfg_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
 
         let child = Command::new("/usr/sbin/sshd")
             .arg("-D")
@@ -101,14 +98,7 @@ impl TestSshd {
             .spawn()?;
 
         let client_key = path.join("client_key");
-        let mut sshd = TestSshd {
-            dir,
-            port,
-            client_key,
-            client_pubkey,
-            user,
-            child: Some(child),
-        };
+        let mut sshd = TestSshd { dir, port, client_key, client_pubkey, user, child: Some(child) };
         sshd.wait_ready()?;
         Ok(sshd)
     }
@@ -119,9 +109,7 @@ impl TestSshd {
         while Instant::now() < deadline {
             if let Some(status) = self.child.as_mut().unwrap().try_wait()? {
                 let log = std::fs::read_to_string(self.dir.path().join("sshd.log")).unwrap_or_default();
-                return Err(std::io::Error::other(format!(
-                    "sshd 提前退出（{status}）：{log}"
-                )));
+                return Err(std::io::Error::other(format!("sshd 提前退出（{status}）：{log}")));
             }
             if std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
                 return Ok(());

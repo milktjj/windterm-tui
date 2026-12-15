@@ -45,36 +45,24 @@ pub fn encode_key(event: &KeyEvent, mode: &TermMode) -> Option<Vec<u8>> {
         KeyCode::BackTab => Some(b"\x1b[Z".to_vec()),
         KeyCode::Backspace => Some(vec![0x7f]),
         KeyCode::Esc => Some(vec![0x1b]),
-        KeyCode::Up => Some(if mode.contains(TermMode::APP_CURSOR) {
-            b"\x1bOA".to_vec()
-        } else {
-            b"\x1b[A".to_vec()
-        }),
-        KeyCode::Down => Some(if mode.contains(TermMode::APP_CURSOR) {
-            b"\x1bOB".to_vec()
-        } else {
-            b"\x1b[B".to_vec()
-        }),
-        KeyCode::Right => Some(if mode.contains(TermMode::APP_CURSOR) {
-            b"\x1bOC".to_vec()
-        } else {
-            b"\x1b[C".to_vec()
-        }),
-        KeyCode::Left => Some(if mode.contains(TermMode::APP_CURSOR) {
-            b"\x1bOD".to_vec()
-        } else {
-            b"\x1b[D".to_vec()
-        }),
-        KeyCode::Home => Some(if mode.contains(TermMode::APP_KEYPAD) {
-            b"\x1bOH".to_vec()
-        } else {
-            b"\x1b[H".to_vec()
-        }),
-        KeyCode::End => Some(if mode.contains(TermMode::APP_KEYPAD) {
-            b"\x1bOF".to_vec()
-        } else {
-            b"\x1b[F".to_vec()
-        }),
+        KeyCode::Up => {
+            Some(if mode.contains(TermMode::APP_CURSOR) { b"\x1bOA".to_vec() } else { b"\x1b[A".to_vec() })
+        }
+        KeyCode::Down => {
+            Some(if mode.contains(TermMode::APP_CURSOR) { b"\x1bOB".to_vec() } else { b"\x1b[B".to_vec() })
+        }
+        KeyCode::Right => {
+            Some(if mode.contains(TermMode::APP_CURSOR) { b"\x1bOC".to_vec() } else { b"\x1b[C".to_vec() })
+        }
+        KeyCode::Left => {
+            Some(if mode.contains(TermMode::APP_CURSOR) { b"\x1bOD".to_vec() } else { b"\x1b[D".to_vec() })
+        }
+        KeyCode::Home => {
+            Some(if mode.contains(TermMode::APP_KEYPAD) { b"\x1bOH".to_vec() } else { b"\x1b[H".to_vec() })
+        }
+        KeyCode::End => {
+            Some(if mode.contains(TermMode::APP_KEYPAD) { b"\x1bOF".to_vec() } else { b"\x1b[F".to_vec() })
+        }
         KeyCode::Insert => Some(b"\x1b[2~".to_vec()),
         KeyCode::Delete => Some(b"\x1b[3~".to_vec()),
         KeyCode::PageUp => Some(b"\x1b[5~".to_vec()),
@@ -124,20 +112,12 @@ pub fn bracketed_paste(text: &str) -> Vec<u8> {
 }
 
 /// 应用光标模式下方向键的字节序列（供测试与文档引用）。
-pub const ARROW_NORMAL: [(&str, &[u8]); 4] = [
-    ("Up", b"\x1b[A"),
-    ("Down", b"\x1b[B"),
-    ("Right", b"\x1b[C"),
-    ("Left", b"\x1b[D"),
-];
+pub const ARROW_NORMAL: [(&str, &[u8]); 4] =
+    [("Up", b"\x1b[A"), ("Down", b"\x1b[B"), ("Right", b"\x1b[C"), ("Left", b"\x1b[D")];
 
 /// 应用光标模式下方向键的字节序列。
-pub const ARROW_APP_CURSOR: [(&str, &[u8]); 4] = [
-    ("Up", b"\x1bOA"),
-    ("Down", b"\x1bOB"),
-    ("Right", b"\x1bOC"),
-    ("Left", b"\x1bOD"),
-];
+pub const ARROW_APP_CURSOR: [(&str, &[u8]); 4] =
+    [("Up", b"\x1bOA"), ("Down", b"\x1bOB"), ("Right", b"\x1bOC"), ("Left", b"\x1bOD")];
 
 #[cfg(test)]
 mod tests {

@@ -150,11 +150,7 @@ async fn host_key_tofu_records_then_rejects_mismatch() {
     // 第一次连接：TOFU，应当成功。
     let session = ssh::connect(req, None, tx.clone(), 1).await.expect("首次连接应成功");
     // 从已知指纹里取回真实指纹：重新连一次并观察 handler 记录的指纹。
-    let known = sshd
-        .log()
-        .lines()
-        .find(|l| l.contains("Server host key"))
-        .map(|l| l.to_string());
+    let known = sshd.log().lines().find(|l| l.contains("Server host key")).map(|l| l.to_string());
     drop(session);
 
     // 用一个明显不同的指纹再连一次 → 必须被拒绝。
@@ -203,13 +199,7 @@ async fn wrong_key_is_rejected() {
     let mut host = host_for(&sshd, AuthKind::Key);
     host.private_key_path = Some(bogus.display().to_string());
 
-    let req = ConnectRequest {
-        host,
-        password: None,
-        key_passphrase: None,
-        cols: 80,
-        rows: 24,
-    };
+    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
     let err = ssh::connect(req, None, tx, 1).await.expect_err("错误的密钥必须失败");
     let msg = err.to_string();
     assert!(msg.contains("认证失败"), "错误信息不清晰：{msg}");

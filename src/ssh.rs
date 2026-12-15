@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use russh::client::Msg;
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::client::Msg;
 use russh::Channel;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -78,9 +78,7 @@ pub struct HostKeyState {
 /// 计算主机密钥指纹（SHA256）。
 pub fn fingerprint(key: &PublicKeyOrCertificate) -> String {
     match key {
-        PublicKeyOrCertificate::PublicKey { key, .. } => {
-            key.fingerprint(HashAlg::Sha256).to_string()
-        }
+        PublicKeyOrCertificate::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256).to_string(),
         PublicKeyOrCertificate::Certificate(cert) => {
             cert.public_key().fingerprint(HashAlg::Sha256).to_string()
         }
@@ -110,10 +108,7 @@ impl client::Handler for ClientHandler {
         state.presented = Some(fp.clone());
         let verdict = match state.expected.as_ref() {
             Some(expected) if *expected == fp => HostKeyVerdict::Matched { fingerprint: fp },
-            Some(expected) => HostKeyVerdict::Mismatch {
-                expected: expected.clone(),
-                actual: fp,
-            },
+            Some(expected) => HostKeyVerdict::Mismatch { expected: expected.clone(), actual: fp },
             None => HostKeyVerdict::Accepted { fingerprint: fp },
         };
         let accept = !matches!(verdict, HostKeyVerdict::Mismatch { .. });
@@ -216,16 +211,11 @@ pub async fn connect(
     session_id: usize,
 ) -> Result<SshSession, SshError> {
     let host = req.host.clone();
-    let shared = Arc::new(StdMutex::new(HostKeyState {
-        expected: known_fingerprint,
-        presented: None,
-        verdict: None,
-    }));
+    let shared =
+        Arc::new(StdMutex::new(HostKeyState { expected: known_fingerprint, presented: None, verdict: None }));
 
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(600)),
-        ..Default::default()
-    });
+    let config =
+        Arc::new(client::Config { inactivity_timeout: Some(Duration::from_secs(600)), ..Default::default() });
 
     let handler = ClientHandler::new(shared.clone());
     let addr = (host.host.clone(), host.port);
@@ -239,9 +229,8 @@ pub async fn connect(
         }
     }
 
-    let mut handle: Handle<ClientHandler> = connect_result.map_err(|e| {
-        SshError::Network(format!("无法连接到 {}: {}", host.target(), e))
-    })?;
+    let mut handle: Handle<ClientHandler> =
+        connect_result.map_err(|e| SshError::Network(format!("无法连接到 {}: {}", host.target(), e)))?;
 
     // 认证：先尝试公钥，再尝试密码。
     let mut password = req.password.clone();
@@ -264,11 +253,7 @@ pub async fn connect(
                 }
                 Err(e) => {
                     if host.auth == AuthKind::Key {
-                        return Err(SshError::Other(format!(
-                            "无法读取私钥 {}: {}",
-                            path.display(),
-                            e
-                        )));
+                        return Err(SshError::Other(format!("无法读取私钥 {}: {}", path.display(), e)));
                     }
                     // KeyOrPassword：私钥读不了就退回密码。
                 }
@@ -289,10 +274,7 @@ pub async fn connect(
         if password.is_none() {
             // 协议层需要密码：让用户从已保存凭据中选择。
             let (tx, rx) = oneshot::channel();
-            if events
-                .send(SshEvent::NeedCredential { host_id: host.id.clone(), reply: tx })
-                .is_err()
-            {
+            if events.send(SshEvent::NeedCredential { host_id: host.id.clone(), reply: tx }).is_err() {
                 return Err(SshError::Cancelled);
             }
             // 最多等待 5 分钟，避免任务永久挂起。
@@ -309,10 +291,7 @@ pub async fn connect(
             .await
             .map_err(|e| SshError::Network(format!("密码认证失败: {e}")))?;
         if !auth.success() {
-            return Err(SshError::AuthFailed(format!(
-                "用户 {} 的密码被 {} 拒绝",
-                host.username, host.host
-            )));
+            return Err(SshError::AuthFailed(format!("用户 {} 的密码被 {} 拒绝", host.username, host.host)));
         }
     }
 
@@ -327,10 +306,7 @@ pub async fn connect(
         .await
         .map_err(|e| SshError::Network(format!("申请 PTY 失败: {e}")))?;
 
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| SshError::Network(format!("启动 shell 失败: {e}")))?;
+    channel.request_shell(true).await.map_err(|e| SshError::Network(format!("启动 shell 失败: {e}")))?;
 
     let (mut read_half, writer) = channel.split();
 
@@ -351,9 +327,7 @@ pub async fn connect(
                     break;
                 }
             };
-            if reader_events
-                .send(SshEvent::Output { session: session_id, data: buf[..n].to_vec() })
-                .is_err()
+            if reader_events.send(SshEvent::Output { session: session_id, data: buf[..n].to_vec() }).is_err()
             {
                 break;
             }
@@ -423,10 +397,7 @@ mod tests {
 
     #[test]
     fn verdict_descriptions_are_readable() {
-        let v = HostKeyVerdict::Mismatch {
-            expected: "SHA256:a".into(),
-            actual: "SHA256:b".into(),
-        };
+        let v = HostKeyVerdict::Mismatch { expected: "SHA256:a".into(), actual: "SHA256:b".into() };
         let s = describe_verdict(&v);
         assert!(s.contains("主机密钥不一致"));
         assert!(!s.contains("secret"));

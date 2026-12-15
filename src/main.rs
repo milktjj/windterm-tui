@@ -16,8 +16,8 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use windterm_tui::app::{
-    Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostDraft,
-    HostEditorModal, Modal, SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
+    Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostDraft, HostEditorModal,
+    Modal, SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::config::{AppConfig, AuthKind};
 use windterm_tui::sftp::SftpClient;
@@ -114,14 +114,11 @@ async fn run(config: AppConfig, vault: Option<Vault>, cfg_path: PathBuf) -> Resu
     // 读取终端输入的独立线程。
     {
         let tx = app_tx.clone();
-        std::thread::spawn(move || loop {
-            match crossterm::event::read() {
-                Ok(ev) => {
-                    if tx.send(AppEvent::Input(ev)).is_err() {
-                        break;
-                    }
+        std::thread::spawn(move || {
+            while let Ok(ev) = crossterm::event::read() {
+                if tx.send(AppEvent::Input(ev)).is_err() {
+                    break;
                 }
-                Err(_) => break,
             }
         });
     }
@@ -176,10 +173,7 @@ async fn event_loop(
         // 2. 检测远端 shell 里的密码提示。
         if app.modal.is_none() && app.detect_password_prompt() {
             let session = app.active.unwrap_or(0);
-            app.open_credential_picker(
-                CredentialTarget::ShellPrompt { session },
-                "选择密码（远端提示）",
-            );
+            app.open_credential_picker(CredentialTarget::ShellPrompt { session }, "选择密码（远端提示）");
         }
 
         // 3. 同步终端尺寸。
@@ -262,7 +256,7 @@ fn handle_sftp_event(app: &mut App, ev: SftpEvent) -> Vec<Action> {
         SftpEvent::Progress { session, done, total } => {
             if let Some(p) = app.sftp.as_mut() {
                 if p.session == session {
-                    let pct = if total > 0 { done * 100 / total } else { 0 };
+                    let pct = done.checked_mul(100).and_then(|d| d.checked_div(total)).unwrap_or(0);
                     p.message = Some(format!("进度 {done}/{total} 字节（{pct}%）"));
                 }
             }
@@ -346,11 +340,8 @@ async fn exec_action(
                     s.close().await;
                 }
                 app.sessions.remove(idx);
-                app.active = if app.sessions.is_empty() {
-                    None
-                } else {
-                    Some(idx.min(app.sessions.len() - 1))
-                };
+                app.active =
+                    if app.sessions.is_empty() { None } else { Some(idx.min(app.sessions.len() - 1)) };
                 app.force_redraw = true;
                 app.set_status("已断开连接", StatusKind::Info);
             }
@@ -359,11 +350,8 @@ async fn exec_action(
             if let Some(idx) = app.active {
                 let host_id = app.sessions[idx].host.id.clone();
                 app.sessions.remove(idx);
-                app.active = if app.sessions.is_empty() {
-                    None
-                } else {
-                    Some(idx.min(app.sessions.len() - 1))
-                };
+                app.active =
+                    if app.sessions.is_empty() { None } else { Some(idx.min(app.sessions.len() - 1)) };
                 app.force_redraw = true;
                 do_connect(app, &host_id, None, ssh_tx);
             }
@@ -467,29 +455,24 @@ async fn exec_action(
         Action::SubmitMasterPassword { .. } => {
             app.set_status("主密码只能在启动时输入", StatusKind::Error);
         }
-        Action::PickCredential { item, target } => {
-            match item.source {
-                CredentialSource::Manual => {
-                    app.modal = Some(Modal::TextInput(TextInputModal {
-                        title: "手动输入密码".into(),
-                        hint: "输入密码后回车".into(),
-                        input: String::new(),
-                        target: TextTarget::ManualPassword { target: Box::new(target) },
-                        error: None,
-                    }));
-                }
-                CredentialSource::Vault(id) => {
-                    let password =
-                        app.vault.as_ref().and_then(|v| v.password(&id)).map(|s| s.to_string());
-                    app.apply_credential(target, password).await;
-                }
+        Action::PickCredential { item, target } => match item.source {
+            CredentialSource::Manual => {
+                app.modal = Some(Modal::TextInput(TextInputModal {
+                    title: "手动输入密码".into(),
+                    hint: "输入密码后回车".into(),
+                    input: String::new(),
+                    target: TextTarget::ManualPassword { target: Box::new(target) },
+                    error: None,
+                }));
             }
-        }
+            CredentialSource::Vault(id) => {
+                let password = app.vault.as_ref().and_then(|v| v.password(&id)).map(|s| s.to_string());
+                app.apply_credential(target, password).await;
+            }
+        },
         Action::CancelCredential { target } => {
-            if let CredentialTarget::ProtocolAuth { reply, .. } = target {
-                if let Some(tx) = reply {
-                    let _ = tx.send(None);
-                }
+            if let CredentialTarget::ProtocolAuth { reply: Some(tx), .. } = target {
+                let _ = tx.send(None);
             }
             app.set_status("已取消凭据选择", StatusKind::Info);
         }
@@ -674,11 +657,7 @@ async fn submit_text_input(
 }
 
 /// 执行确认动作。
-fn confirm_action(
-    app: &mut App,
-    action: ConfirmAction,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-) {
+fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::UnboundedSender<AppEvent>) {
     match action {
         ConfirmAction::DeleteHost(id) => {
             app.hosts.retain(|h| h.id != id);
@@ -714,13 +693,7 @@ fn do_connect(
         .map(|s| s.to_string());
     let known = app.config.known_hosts.get(&host.known_hosts_key()).cloned();
     let (cols, rows) = app.term_size;
-    let req = ConnectRequest {
-        host,
-        password,
-        key_passphrase,
-        cols: cols.max(20),
-        rows: rows.max(5),
-    };
+    let req = ConnectRequest { host, password, key_passphrase, cols: cols.max(20), rows: rows.max(5) };
     let session_id = app.next_session_id;
     app.next_session_id += 1;
     app.set_status(format!("正在连接 {} ...", req.host.target()), StatusKind::Info);
@@ -732,10 +705,7 @@ fn do_connect(
                 let _ = tx.send(SshEvent::Ready { session: Box::new(session) });
             }
             Err(e) => {
-                let _ = tx.send(SshEvent::ConnectFailed {
-                    session: session_id,
-                    message: e.to_string(),
-                });
+                let _ = tx.send(SshEvent::ConnectFailed { session: session_id, message: e.to_string() });
             }
         }
     });
@@ -778,12 +748,7 @@ async fn toggle_sftp(app: &mut App) {
 }
 
 /// 列出远程目录。
-fn sftp_list(
-    app: &mut App,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: usize,
-    path: String,
-) {
+fn sftp_list(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: usize, path: String) {
     let Some(client) = app.sftp_client.clone() else { return };
     let show_hidden = app.sftp.as_ref().map(|p| p.show_hidden).unwrap_or(false);
     let tx = app_tx.clone();
@@ -851,12 +816,7 @@ fn sftp_download(
 }
 
 /// 新建目录。
-fn sftp_mkdir(
-    app: &mut App,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: usize,
-    path: String,
-) {
+fn sftp_mkdir(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: usize, path: String) {
     let Some(client) = app.sftp_client.clone() else { return };
     let tx = app_tx.clone();
     tokio::spawn(async move {
@@ -888,12 +848,7 @@ fn sftp_rename(
 }
 
 /// 删除。
-fn sftp_remove(
-    app: &mut App,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: usize,
-    path: String,
-) {
+fn sftp_remove(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: usize, path: String) {
     let Some(client) = app.sftp_client.clone() else { return };
     let tx = app_tx.clone();
     tokio::spawn(async move {
@@ -920,10 +875,7 @@ fn import_ssh_config(app: &mut App) {
             }
             let mut added = 0;
             for h in hosts {
-                if app
-                    .hosts
-                    .iter()
-                    .any(|e| e.host == h.host && e.port == h.port && e.username == h.username)
+                if app.hosts.iter().any(|e| e.host == h.host && e.port == h.port && e.username == h.username)
                 {
                     continue;
                 }
@@ -938,16 +890,11 @@ fn import_ssh_config(app: &mut App) {
 
 /// 当前用户名。
 fn whoami() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "root".to_string())
+    std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "root".to_string())
 }
 
 /// 生成一个简单唯一 id。
 fn unique_id() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }

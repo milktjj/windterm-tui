@@ -91,11 +91,8 @@ pub fn to_host_configs(entries: &[SshConfigEntry]) -> Vec<HostConfig> {
         .iter()
         .filter(|e| !e.is_wildcard() && !e.hostname.is_empty())
         .map(|e| {
-            let mut host = HostConfig::new(
-                format!("sshcfg-{}", e.pattern),
-                e.pattern.clone(),
-                e.hostname.clone(),
-            );
+            let mut host =
+                HostConfig::new(format!("sshcfg-{}", e.pattern), e.pattern.clone(), e.hostname.clone());
             host.port = e.port;
             host.username = e.user.clone();
             if let Some(key) = &e.identity_file {

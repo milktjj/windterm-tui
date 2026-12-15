@@ -57,10 +57,7 @@ pub struct RenderInfo {
 
 impl std::fmt::Debug for TerminalState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TerminalState")
-            .field("cols", &self.cols)
-            .field("rows", &self.rows)
-            .finish()
+        f.debug_struct("TerminalState").field("cols", &self.cols).field("rows", &self.rows).finish()
     }
 }
 
@@ -77,11 +74,12 @@ impl TerminalState {
     pub fn new(cols: u16, rows: u16) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
-        let config = Config {
-            scrolling_history: 10000,
-            ..Config::default()
-        };
-        let term = Term::new(config, &TermSize { columns: cols as usize, screen_lines: rows as usize }, VoidListener);
+        let config = Config { scrolling_history: 10000, ..Config::default() };
+        let term = Term::new(
+            config,
+            &TermSize { columns: cols as usize, screen_lines: rows as usize },
+            VoidListener,
+        );
         Self { term, processor: vte::ansi::Processor::new(), cols, rows }
     }
 
@@ -158,7 +156,11 @@ impl TerminalState {
 
     /// 最后一行非空文本（从下往上找）。
     pub fn last_non_empty_line(&self) -> Option<String> {
-        self.visible_lines().into_iter().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().to_string())
+        self.visible_lines()
+            .into_iter()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim_end().to_string())
     }
 
     /// 指定视口行的文本。
@@ -239,9 +241,7 @@ impl TerminalState {
                 }
             }
             let line_idx = Line(row as i32 - offset);
-            if line_idx.0 >= grid.total_lines() as i32
-                || line_idx.0 < -(grid.history_size() as i32)
-            {
+            if line_idx.0 >= grid.total_lines() as i32 || line_idx.0 < -(grid.history_size() as i32) {
                 continue;
             }
             let grid_row = &grid[line_idx];

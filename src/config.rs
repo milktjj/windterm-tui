@@ -17,21 +17,16 @@ pub const DEFAULT_PROMPT_PATTERN: &str = r"(?i)(password|passphrase|密码|口�
 pub const DEFAULT_DOWNLOAD_DIR: &str = "~/Downloads";
 
 /// 认证方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
     /// 仅密码认证。
+    #[default]
     Password,
     /// 仅公钥认证。
     Key,
     /// 公钥优先，失败后回退到密码。
     KeyOrPassword,
-}
-
-impl Default for AuthKind {
-    fn default() -> Self {
-        Self::Password
-    }
 }
 
 impl AuthKind {
@@ -157,10 +152,10 @@ impl AppConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("读取配置失败: {}", path.display()))?;
-        let cfg: AppConfig = toml::from_str(&text)
-            .with_context(|| format!("解析配置失败: {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("读取配置失败: {}", path.display()))?;
+        let cfg: AppConfig =
+            toml::from_str(&text).with_context(|| format!("解析配置失败: {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -258,7 +253,7 @@ mod tests {
 
     #[test]
     fn default_pattern_matches_common_prompts() {
-        let re = regex::Regex::new(&DEFAULT_PROMPT_PATTERN).unwrap();
+        let re = regex::Regex::new(DEFAULT_PROMPT_PATTERN).unwrap();
         assert!(re.is_match("user@host's password:"));
         assert!(re.is_match("Password:"));
         assert!(re.is_match("请输入密码："));

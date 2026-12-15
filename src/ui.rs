@@ -32,12 +32,8 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     }
 
     let status_height = 1u16;
-    let body = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: area.height.saturating_sub(status_height),
-    };
+    let body =
+        Rect { x: area.x, y: area.y, width: area.width, height: area.height.saturating_sub(status_height) };
     layout.status = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(status_height),
@@ -64,12 +60,8 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     let (terminal_area, sftp_area) = if app.sftp_visible && main.height > 10 {
         let sftp_height = (main.height / 3).clamp(6, 16);
         let term = Rect { x: main.x, y: main.y, width: main.width, height: main.height - sftp_height };
-        let sp = Rect {
-            x: main.x,
-            y: main.y + main.height - sftp_height,
-            width: main.width,
-            height: sftp_height,
-        };
+        let sp =
+            Rect { x: main.x, y: main.y + main.height - sftp_height, width: main.width, height: sftp_height };
         (term, Some(sp))
     } else {
         (main, None)
@@ -154,7 +146,10 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
     let Some(session_idx) = app.active else {
         // 没有会话：显示欢迎信息。
         let text = vec![
-            Line::from(Span::styled("windterm-tui", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(
+                "windterm-tui",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
             Line::from(""),
             Line::from("右侧是主机列表：双击或选中后按 Enter 连接。"),
             Line::from("按 Ctrl+空格 然后按 ? 查看完整快捷键。"),
@@ -191,11 +186,10 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
 
 /// 绘制主机列表侧栏。
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
-    let title = if app.sidebar_visible { " 主机 " } else { " 主机 " };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+        .title(Span::styled(" 主机 ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -211,10 +205,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                 h.name.clone(),
                 Style::default().fg(if connected { Color::Green } else { Color::White }),
             ));
-            spans.push(Span::styled(
-                format!("  {}", h.target()),
-                Style::default().fg(Color::DarkGray),
-            ));
+            spans.push(Span::styled(format!("  {}", h.target()), Style::default().fg(Color::DarkGray)));
             let mut item = ListItem::new(Line::from(spans));
             if i == app.selected_host {
                 item = item.style(Style::default().bg(Color::DarkGray).fg(Color::White));
@@ -251,18 +242,12 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(block, area);
 
     if let Some(msg) = &panel.message {
-        frame.render_widget(
-            Paragraph::new(msg.clone()).style(Style::default().fg(Color::Yellow)),
-            inner,
-        );
+        frame.render_widget(Paragraph::new(msg.clone()).style(Style::default().fg(Color::Yellow)), inner);
         return;
     }
 
     if panel.entries.is_empty() {
-        frame.render_widget(
-            Paragraph::new("（空目录）").style(Style::default().fg(Color::DarkGray)),
-            inner,
-        );
+        frame.render_widget(Paragraph::new("（空目录）").style(Style::default().fg(Color::DarkGray)), inner);
         return;
     }
 
@@ -298,11 +283,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Some(_) => "已断开".to_string(),
         None => "离线".to_string(),
     };
-    let cwd = app
-        .sftp
-        .as_ref()
-        .map(|p| p.cwd.clone())
-        .unwrap_or_else(|| "-".to_string());
+    let cwd = app.sftp.as_ref().map(|p| p.cwd.clone()).unwrap_or_else(|| "-".to_string());
     let focus = match app.focus {
         Focus::Terminal => "终端",
         Focus::Sidebar => "侧栏",
@@ -347,10 +328,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             height: 1,
         };
         if hint_area.x > area.x {
-            frame.render_widget(
-                Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-                hint_area,
-            );
+            frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), hint_area);
         }
     }
 }
@@ -361,10 +339,18 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
         Modal::MasterPassword(m) => (
             " 主密码 ".to_string(),
             vec![
-                Line::from(if m.confirm { "请再次输入主密码：" } else { "请输入主密码（留空表示不使用凭据库）：" }),
+                Line::from(if m.confirm {
+                    "请再次输入主密码："
+                } else {
+                    "请输入主密码（留空表示不使用凭据库）："
+                }),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!("{}{}", "*".repeat(m.input.chars().count()), if m.input.is_empty() { "（空）" } else { "" }),
+                    format!(
+                        "{}{}",
+                        "*".repeat(m.input.chars().count()),
+                        if m.input.is_empty() { "（空）" } else { "" }
+                    ),
                     Style::default().fg(Color::Yellow),
                 )),
             ],
@@ -428,7 +414,10 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
         ),
         Modal::Help => {
             let lines = vec![
-                Line::from(Span::styled("全局快捷键（Ctrl+空格 为 leader 键）", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    "全局快捷键（Ctrl+空格 为 leader 键）",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
                 Line::from("  Ctrl+空格 h    显示/隐藏主机侧栏"),
                 Line::from("  Ctrl+空格 s    显示/隐藏 SFTP 浏览器"),
                 Line::from("  Ctrl+空格 n    新建主机"),
@@ -444,7 +433,10 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
                 Line::from("  Ctrl+空格 ?    显示本帮助"),
                 Line::from("  Ctrl+空格 Tab  把 Tab 发送给远端"),
                 Line::from(""),
-                Line::from(Span::styled("会话与终端", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    "会话与终端",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
                 Line::from("  Tab / Shift+Tab  切换会话"),
                 Line::from("  PgUp / PgDn      本地回滚查看"),
                 Line::from("  Home             回滚到最早"),
@@ -452,21 +444,23 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
                 Line::from("  鼠标滚轮         回滚查看"),
                 Line::from("  鼠标双击主机     连接"),
                 Line::from(""),
-                Line::from(Span::styled("侧栏（焦点在侧栏时）", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    "侧栏（焦点在侧栏时）",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
                 Line::from("  ↑/↓ 或 j/k 选择，Enter 连接，a 新增，e 编辑，d 删除"),
                 Line::from(""),
-                Line::from(Span::styled("SFTP（焦点在 SFTP 时）", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    "SFTP（焦点在 SFTP 时）",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
                 Line::from("  Enter 进入目录/下载  u 上传  d 下载  n 新建目录"),
                 Line::from("  r 重命名  x 删除  h 显示隐藏文件  f 刷新"),
                 Line::from("  . 或 Backspace 上一级"),
             ];
             (" 帮助 ".to_string(), lines, 30)
         }
-        Modal::Message { title, body } => (
-            format!(" {title} "),
-            vec![Line::from(body.clone())],
-            5,
-        ),
+        Modal::Message { title, body } => (format!(" {title} "), vec![Line::from(body.clone())], 5),
     };
 
     let width = 76.min(area.width.saturating_sub(4)).max(20);
@@ -492,15 +486,18 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
 pub fn buffer_to_lines(buf: &ratatui::buffer::Buffer) -> Vec<String> {
     let area = buf.area();
     (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buf[(x, y)].symbol().to_string())
-                .collect::<String>()
-        })
+        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
         .collect()
 }
 
 /// 便捷函数：生成一个纵向切分。
 pub fn split_vertical(area: Rect, constraints: &[Constraint]) -> std::vec::IntoIter<Rect> {
-    RLayout::default().direction(Direction::Vertical).constraints(constraints.to_vec()).split(area).iter().copied().collect::<Vec<_>>().into_iter()
+    RLayout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints.to_vec())
+        .split(area)
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
 }

@@ -28,11 +28,7 @@ pub type SftpResult<T> = Result<T, String>;
 #[derive(Debug)]
 pub enum SftpCommand {
     /// 列出目录。
-    List {
-        path: String,
-        show_hidden: bool,
-        reply: oneshot::Sender<SftpResult<Vec<SftpEntry>>>,
-    },
+    List { path: String, show_hidden: bool, reply: oneshot::Sender<SftpResult<Vec<SftpEntry>>> },
     /// 查询家目录。
     Home { reply: oneshot::Sender<SftpResult<String>> },
     /// 上传本地文件。
@@ -52,11 +48,7 @@ pub enum SftpCommand {
     /// 新建目录。
     Mkdir { path: String, reply: oneshot::Sender<SftpResult<String>> },
     /// 重命名。
-    Rename {
-        old: String,
-        new: String,
-        reply: oneshot::Sender<SftpResult<String>>,
-    },
+    Rename { old: String, new: String, reply: oneshot::Sender<SftpResult<String>> },
     /// 删除（文件或目录）。
     Remove { path: String, reply: oneshot::Sender<SftpResult<String>> },
     /// 退出后台任务。
@@ -116,9 +108,7 @@ impl SftpClient {
     /// 查询家目录。
     pub async fn home(&self) -> SftpResult<String> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::Home { reply: tx })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
+        self.tx.send(SftpCommand::Home { reply: tx }).map_err(|_| "SFTP 后台任务已退出".to_string())?;
         rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
     }
 
@@ -164,8 +154,7 @@ impl SftpClient {
     pub async fn write_text(&self, path: &str, content: &str) -> SftpResult<String> {
         let mut tmp = tempfile::NamedTempFile::new().map_err(|e| format!("创建临时文件失败: {e}"))?;
         use std::io::Write;
-        tmp.write_all(content.as_bytes())
-            .map_err(|e| format!("写临时文件失败: {e}"))?;
+        tmp.write_all(content.as_bytes()).map_err(|e| format!("写临时文件失败: {e}"))?;
         tmp.flush().ok();
         self.upload(tmp.path(), path, None).await
     }
@@ -211,7 +200,7 @@ pub fn normalize_remote(path: &str) -> String {
         match part {
             "" | "." => {}
             ".." => {
-                if parts.last().map_or(false, |p| *p != "..") {
+                if parts.last().is_some_and(|p| *p != "..") {
                     parts.pop();
                 } else if !absolute {
                     parts.push("..");
@@ -261,9 +250,9 @@ async fn home_dir(session: &SftpSession) -> SftpResult<String> {
 }
 
 async fn list_dir(session: &SftpSession, path: &str, show_hidden: bool) -> SftpResult<Vec<SftpEntry>> {
-    let mut rd = session.read_dir(path).await.map_err(|e| format!("列目录失败: {e}"))?;
+    let rd = session.read_dir(path).await.map_err(|e| format!("列目录失败: {e}"))?;
     let mut entries: Vec<SftpEntry> = Vec::new();
-    while let Some(item) = rd.next() {
+    for item in rd {
         let name = item.file_name().to_string();
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -287,17 +276,12 @@ async fn upload(
     remote: &str,
     progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
 ) -> SftpResult<String> {
-    let data = tokio::fs::read(local)
-        .await
-        .map_err(|e| format!("读取本地文件失败: {e}"))?;
+    let data = tokio::fs::read(local).await.map_err(|e| format!("读取本地文件失败: {e}"))?;
     let total = data.len() as u64;
     if let Some(p) = &progress {
         let _ = p.send((0, total));
     }
-    session
-        .write(remote, &data)
-        .await
-        .map_err(|e| format!("上传失败: {e}"))?;
+    session.write(remote, &data).await.map_err(|e| format!("上传失败: {e}"))?;
     if let Some(p) = &progress {
         let _ = p.send((total, total));
     }
@@ -310,22 +294,15 @@ async fn download(
     local: &Path,
     progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
 ) -> SftpResult<String> {
-    let data = session
-        .read(remote)
-        .await
-        .map_err(|e| format!("下载失败: {e}"))?;
+    let data = session.read(remote).await.map_err(|e| format!("下载失败: {e}"))?;
     let total = data.len() as u64;
     if let Some(p) = &progress {
         let _ = p.send((0, total));
     }
     if let Some(parent) = local.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("创建本地目录失败: {e}"))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建本地目录失败: {e}"))?;
     }
-    tokio::fs::write(local, &data)
-        .await
-        .map_err(|e| format!("写入本地文件失败: {e}"))?;
+    tokio::fs::write(local, &data).await.map_err(|e| format!("写入本地文件失败: {e}"))?;
     if let Some(p) = &progress {
         let _ = p.send((total, total));
     }
@@ -333,18 +310,12 @@ async fn download(
 }
 
 async fn mkdir(session: &SftpSession, path: &str) -> SftpResult<String> {
-    session
-        .create_dir(path)
-        .await
-        .map_err(|e| format!("新建目录失败: {e}"))?;
+    session.create_dir(path).await.map_err(|e| format!("新建目录失败: {e}"))?;
     Ok(format!("已创建目录 {path}"))
 }
 
 async fn rename(session: &SftpSession, old: &str, new: &str) -> SftpResult<String> {
-    session
-        .rename(old, new)
-        .await
-        .map_err(|e| format!("重命名失败: {e}"))?;
+    session.rename(old, new).await.map_err(|e| format!("重命名失败: {e}"))?;
     Ok(format!("已重命名为 {new}"))
 }
 
@@ -353,10 +324,7 @@ async fn remove(session: &SftpSession, path: &str) -> SftpResult<String> {
     if session.remove_file(path).await.is_ok() {
         return Ok(format!("已删除 {path}"));
     }
-    session
-        .remove_dir(path)
-        .await
-        .map_err(|e| format!("删除失败: {e}"))?;
+    session.remove_dir(path).await.map_err(|e| format!("删除失败: {e}"))?;
     Ok(format!("已删除目录 {path}"))
 }
 

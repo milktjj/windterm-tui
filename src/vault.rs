@@ -88,10 +88,7 @@ impl Drop for Vault {
 impl std::fmt::Debug for Vault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // 绝不打印密钥或明文凭据。
-        f.debug_struct("Vault")
-            .field("path", &self.path)
-            .field("entries", &self.entries.len())
-            .finish()
+        f.debug_struct("Vault").field("path", &self.path).field("entries", &self.entries.len()).finish()
     }
 }
 
@@ -150,8 +147,8 @@ pub fn derive_key(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<[u8; KEY_LEN]> {
-    let params = Params::new(m_cost, t_cost, p_cost, Some(KEY_LEN))
-        .map_err(|e| anyhow!("Argon2 参数非法: {e}"))?;
+    let params =
+        Params::new(m_cost, t_cost, p_cost, Some(KEY_LEN)).map_err(|e| anyhow!("Argon2 参数非法: {e}"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = [0u8; KEY_LEN];
     argon
@@ -183,13 +180,8 @@ impl Vault {
             key: [0u8; KEY_LEN],
             entries: BTreeMap::new(),
         };
-        vault.key = derive_key(
-            master_password.as_bytes(),
-            &vault.salt,
-            vault.m_cost,
-            vault.t_cost,
-            vault.p_cost,
-        )?;
+        vault.key =
+            derive_key(master_password.as_bytes(), &vault.salt, vault.m_cost, vault.t_cost, vault.p_cost)?;
         vault.save()?;
         Ok(vault)
     }
@@ -211,8 +203,8 @@ impl Vault {
             // 不泄露任何与明文相关的信息。
             anyhow!("主密码错误，无法解密凭据库")
         })?;
-        let vault_plain: VaultPlain = serde_json::from_slice(&plain)
-            .map_err(|_| anyhow!("凭据库内容解析失败"))?;
+        let vault_plain: VaultPlain =
+            serde_json::from_slice(&plain).map_err(|_| anyhow!("凭据库内容解析失败"))?;
         Ok(Vault {
             path: path.to_path_buf(),
             m_cost: header.m_cost,
@@ -319,11 +311,7 @@ mod tests {
         let mut v = Vault::create(&path, "master-pw").unwrap();
         v.set(
             "cred-1",
-            Credential {
-                label: "root@host".into(),
-                password: Some("s3cret".into()),
-                key_passphrase: None,
-            },
+            Credential { label: "root@host".into(), password: Some("s3cret".into()), key_passphrase: None },
         );
         v.save().unwrap();
 
