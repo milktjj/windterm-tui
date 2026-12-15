@@ -1,6 +1,12 @@
+pub mod app;
 pub mod config;
+pub mod prompt;
 pub mod keys;
+pub mod sftp;
+pub mod ssh;
+pub mod ssh_config;
 pub mod term;
+pub mod ui;
 pub mod vault;
 
 pub fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/tmp") }

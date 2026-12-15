@@ -55,6 +55,15 @@ pub struct RenderInfo {
     pub alt_screen: bool,
 }
 
+impl std::fmt::Debug for TerminalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalState")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
 /// 终端状态。
 pub struct TerminalState {
     term: Term<VoidListener>,
@@ -170,6 +179,22 @@ impl TerminalState {
             s.push(cell.c);
         }
         s.trim_end().to_string()
+    }
+
+    /// 光标信息（视口内坐标 + 形状）。
+    pub fn cursor_info(&self) -> (usize, usize, CursorShape) {
+        let content = self.term.renderable_content();
+        let offset = self.display_offset() as i32;
+        let row = (content.cursor.point.line.0 + offset).max(0) as usize;
+        let col = content.cursor.point.column.0;
+        let shape = match content.cursor.shape {
+            alacritty_terminal::vte::ansi::CursorShape::Block => CursorShape::Block,
+            alacritty_terminal::vte::ansi::CursorShape::Beam => CursorShape::Bar,
+            alacritty_terminal::vte::ansi::CursorShape::Underline => CursorShape::Underline,
+            alacritty_terminal::vte::ansi::CursorShape::Hidden => CursorShape::Hidden,
+            alacritty_terminal::vte::ansi::CursorShape::HollowBlock => CursorShape::Block,
+        };
+        (row, col, shape)
     }
 
     /// 收集需要重绘的行。
