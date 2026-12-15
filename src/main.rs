@@ -133,6 +133,10 @@ async fn run(config: AppConfig, vault: Option<Vault>, cfg_path: PathBuf) -> Resu
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.hide_cursor()?;
+    // 用真实终端尺寸初始化，避免第一帧尺寸不同步。
+    if let Ok((w, h)) = crossterm::terminal::size() {
+        app.term_size = (w, h);
+    }
 
     let result = event_loop(&mut terminal, &mut app, &mut app_rx, &ssh_tx, &app_tx, &cfg_path).await;
 
@@ -289,6 +293,10 @@ fn handle_sftp_event(app: &mut App, ev: SftpEvent) -> Vec<Action> {
 
 /// 同步终端尺寸并通知远端。
 async fn sync_terminal_size(app: &mut App) {
+    // 以真实终端尺寸为准（PTY / 终端窗口变化都会反映在这里）。
+    if let Ok((w, h)) = crossterm::terminal::size() {
+        app.term_size = (w, h);
+    }
     let (w, h) = app.term_size;
     if w == 0 || h == 0 {
         return;
@@ -433,6 +441,28 @@ async fn exec_action(
         }
         Action::ImportSshConfig => {
             import_ssh_config(app);
+        }
+        Action::SetHostPassword => {
+            if let Some(h) = app.hosts.get(app.selected_host).cloned() {
+                app.modal = Some(Modal::TextInput(TextInputModal {
+                    title: "设置登录密码".into(),
+                    hint: "输入该主机的 SSH 登录密码（加密保存到凭据库）".into(),
+                    input: String::new(),
+                    target: TextTarget::SetHostPassword { host_id: h.id },
+                    error: None,
+                }));
+            }
+        }
+        Action::SetHostKeyPassphrase => {
+            if let Some(h) = app.hosts.get(app.selected_host).cloned() {
+                app.modal = Some(Modal::TextInput(TextInputModal {
+                    title: "设置私钥口令".into(),
+                    hint: "输入该主机私钥的口令（加密保存到凭据库）".into(),
+                    input: String::new(),
+                    target: TextTarget::SetHostKeyPassphrase { host_id: h.id },
+                    error: None,
+                }));
+            }
         }
         Action::SubmitMasterPassword { .. } => {
             app.set_status("主密码只能在启动时输入", StatusKind::Error);
@@ -588,6 +618,32 @@ async fn submit_text_input(
                     }
                     let _ = app.save_config(cfg_path);
                     app.set_status("密码已保存到凭据库", StatusKind::Success);
+                }
+                Err(e) => app.set_status(format!("保存凭据失败: {e}"), StatusKind::Error),
+            }
+        }
+        TextTarget::SetHostKeyPassphrase { host_id } => {
+            let label = app
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .map(|h| format!("{} 私钥口令", h.target()))
+                .unwrap_or_else(|| host_id.clone());
+            let Some(vault) = app.vault.as_mut() else {
+                app.set_status("未启用凭据库，无法保存私钥口令", StatusKind::Error);
+                return;
+            };
+            let mut cred = vault.get(&host_id).cloned().unwrap_or_else(|| Credential::new(label.clone()));
+            cred.label = label;
+            cred.key_passphrase = Some(input);
+            vault.set(&host_id, cred);
+            match vault.save() {
+                Ok(()) => {
+                    if let Some(h) = app.hosts.iter_mut().find(|h| h.id == host_id) {
+                        h.key_passphrase_ref = Some(host_id.clone());
+                    }
+                    let _ = app.save_config(cfg_path);
+                    app.set_status("私钥口令已保存到凭据库", StatusKind::Success);
                 }
                 Err(e) => app.set_status(format!("保存凭据失败: {e}"), StatusKind::Error),
             }
@@ -751,8 +807,15 @@ fn sftp_upload(
     let Some(client) = app.sftp_client.clone() else { return };
     let local_path = windterm_tui::ssh::expand_tilde(&local);
     let tx = app_tx.clone();
+    let (ptx, mut prx) = mpsc::unbounded_channel::<(u64, u64)>();
+    let ptx2 = tx.clone();
     tokio::spawn(async move {
-        let res = client.upload(&local_path, &remote, None).await;
+        while let Some((done, total)) = prx.recv().await {
+            let _ = ptx2.send(AppEvent::Sftp(SftpEvent::Progress { session, done, total }));
+        }
+    });
+    tokio::spawn(async move {
+        let res = client.upload(&local_path, &remote, Some(ptx)).await;
         let _ = tx.send(AppEvent::Sftp(match res {
             Ok(msg) => SftpEvent::Done { session, message: msg },
             Err(e) => SftpEvent::Failed { session, message: e },
@@ -771,8 +834,15 @@ fn sftp_download(
     let Some(client) = app.sftp_client.clone() else { return };
     let local_path = windterm_tui::ssh::expand_tilde(&local);
     let tx = app_tx.clone();
+    let (ptx, mut prx) = mpsc::unbounded_channel::<(u64, u64)>();
+    let ptx2 = tx.clone();
     tokio::spawn(async move {
-        let res = client.download(&remote, &local_path, None).await;
+        while let Some((done, total)) = prx.recv().await {
+            let _ = ptx2.send(AppEvent::Sftp(SftpEvent::Progress { session, done, total }));
+        }
+    });
+    tokio::spawn(async move {
+        let res = client.download(&remote, &local_path, Some(ptx)).await;
         let _ = tx.send(AppEvent::Sftp(match res {
             Ok(msg) => SftpEvent::Done { session, message: msg },
             Err(e) => SftpEvent::Failed { session, message: e },

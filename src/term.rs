@@ -171,7 +171,7 @@ impl TerminalState {
         }
         let grid_row = &grid[line_idx];
         let mut s = String::new();
-        for col in 0..self.cols as usize {
+        for col in 0..(self.cols as usize).min(grid.columns()) {
             let cell = &grid_row[Column(col)];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
@@ -245,7 +245,9 @@ impl TerminalState {
                 continue;
             }
             let grid_row = &grid[line_idx];
-            for col in 0..area.width as usize {
+            // 以网格的实际列数为上限，避免尺寸不同步时越界。
+            let grid_cols = grid.columns();
+            for col in 0..(area.width as usize).min(grid_cols) {
                 let x = area.x + col as u16;
                 let y = area.y + row as u16;
                 let cell = &grid_row[Column(col)];

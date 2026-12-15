@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""真实二进制 PTY 冒烟测试。
+
+流程：
+ 1. 在临时目录起一个独立的 sshd（临时主机密钥 / 临时 authorized_keys / 高位端口）；
+ 2. 生成一份指向该 sshd 的 windterm-tui 配置；
+ 3. 用 PTY 启动 `wtui`（真实二进制），抓取屏幕输出；
+ 4. 发送按键：Ctrl+空格 → f（切换焦点到侧栏）→ Enter（连接）；
+ 5. 在会话里执行 `echo PTY_SMOKE_OK`，断言屏幕上出现了该标记；
+ 6. 清理：结束进程、杀掉 sshd、删除临时目录。
+
+用法： python3 scripts/pty_smoke.py [--binary target/debug/wtui]
+退出码 0 表示通过。
+"""
+
+import argparse
+import atexit
+import errno
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
+SSHD = "/usr/sbin/sshd"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]|\r")
+
+
+def log(msg):
+    print(f"[pty-smoke] {msg}", flush=True)
+
+
+def free_port():
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def strip_ansi(data: bytes) -> str:
+    return ANSI_RE.sub("", data.decode("utf-8", "replace"))
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, **kw)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default="target/debug/wtui")
+    ap.add_argument("--timeout", type=float, default=45.0)
+    args = ap.parse_args()
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    binary = args.binary
+    if not os.path.isabs(binary):
+        binary = os.path.join(repo, binary)
+    if not os.path.exists(binary):
+        log(f"找不到二进制 {binary}，请先 cargo build")
+        return 2
+
+    tmp = tempfile.mkdtemp(prefix="wtui-pty-")
+    sshd_proc = None
+    child = None
+
+    def cleanup():
+        if child is not None:
+            try:
+                os.killpg(os.getpgid(child), signal.SIGKILL)
+            except Exception:
+                pass
+        if sshd_proc is not None:
+            try:
+                sshd_proc.terminate()
+                sshd_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    sshd_proc.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    atexit.register(cleanup)
+
+    # ---- 1. 临时 sshd ----
+    hostkey = os.path.join(tmp, "hostkey")
+    clientkey = os.path.join(tmp, "client_key")
+    run([SSH_KEYGEN, "-t", "ed25519", "-N", "", "-q", "-f", hostkey])
+    run([SSH_KEYGEN, "-t", "ed25519", "-N", "", "-q", "-f", clientkey])
+    shutil.copyfile(clientkey + ".pub", os.path.join(tmp, "authorized_keys"))
+    os.chmod(os.path.join(tmp, "authorized_keys"), 0o600)
+
+    port = free_port()
+    cfg = os.path.join(tmp, "sshd_config")
+    with open(cfg, "w") as f:
+        f.write(
+            f"Port {port}\n"
+            "ListenAddress 127.0.0.1\n"
+            f"HostKey {hostkey}\n"
+            f"AuthorizedKeysFile {os.path.join(tmp, 'authorized_keys')}\n"
+            f"PidFile {os.path.join(tmp, 'sshd.pid')}\n"
+            "PasswordAuthentication no\n"
+            "PubkeyAuthentication yes\n"
+            "PermitRootLogin yes\n"
+            "UsePAM no\n"
+            "StrictModes no\n"
+            "PrintMotd no\n"
+            "LogLevel ERROR\n"
+            "Subsystem sftp /usr/lib/openssh/sftp-server\n"
+        )
+    os.chmod(cfg, 0o600)
+    sshd_proc = subprocess.Popen(
+        [SSHD, "-D", "-f", cfg, "-E", os.path.join(tmp, "sshd.log")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    import socket
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                break
+        except OSError:
+            if sshd_proc.poll() is not None:
+                log("sshd 启动失败")
+                return 2
+            time.sleep(0.05)
+    else:
+        log("sshd 启动超时")
+        return 2
+    log(f"临时 sshd 已启动：127.0.0.1:{port}")
+
+    # ---- 2. windterm-tui 配置 ----
+    app_cfg = os.path.join(tmp, "config.toml")
+    with open(app_cfg, "w") as f:
+        f.write(
+            "[general]\n"
+            "sidebar_visible = true\n"
+            "sidebar_width = 34\n"
+            "\n"
+            "[[hosts]]\n"
+            'id = "smoke-host"\n'
+            'name = "smokehost"\n'
+            'host = "127.0.0.1"\n'
+            f"port = {port}\n"
+            'username = "root"\n'
+            'auth = "key"\n'
+            f'private_key_path = "{clientkey}"\n'
+        )
+
+    # ---- 3. PTY 启动 ----
+    env = dict(os.environ)
+    env["TERM"] = "xterm-256color"
+    env["COLUMNS"] = "120"
+    env["LINES"] = "40"
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(repo)
+        os.environ.update(env)
+        os.execv(binary, [binary, "--no-vault", "--config", app_cfg])
+        os._exit(127)
+
+    child = pid
+    try:
+        import fcntl
+        import struct
+        import termios
+
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    except Exception:
+        pass
+
+    captured = bytearray()
+
+    def pump(seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if fd in r:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError as e:
+                    if e.errno in (errno.EIO,):
+                        return
+                    raise
+                if not data:
+                    return
+                captured.extend(data)
+
+    def wait_for(text, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            pump(0.2)
+            if text in strip_ansi(bytes(captured)):
+                return True
+        return False
+
+    try:
+        pump(2.0)
+        screen = strip_ansi(bytes(captured))
+        if "smokehost" not in screen:
+            log("失败：屏幕上没有出现主机名 smokehost")
+            log(repr(screen[-2000:]))
+            return 1
+        log("PASS-1 主机列表已渲染（能看到 smokehost）")
+
+        # Ctrl+空格 → f：切换焦点到侧栏
+        os.write(fd, b"\x00")
+        time.sleep(0.3)
+        os.write(fd, b"f")
+        time.sleep(0.5)
+
+        # Enter：连接
+        os.write(fd, b"\r")
+        time.sleep(2.0)
+        pump(1.0)
+        log("PASS-2 已发送连接按键")
+
+        # 在会话里执行命令
+        os.write(fd, b"echo PTY_SMOKE_OK\r")
+        ok = wait_for("PTY_SMOKE_OK", 20)
+        pump(1.0)
+        screen = strip_ansi(bytes(captured))
+        if not ok:
+            log("失败：屏幕上没有出现 PTY_SMOKE_OK")
+            log(repr(screen[-3000:]))
+            return 1
+        log("PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）")
+
+        # 退出
+        os.write(fd, b"\x00")
+        time.sleep(0.2)
+        os.write(fd, b"q")
+        time.sleep(0.5)
+        log("全部通过")
+        return 0
+    finally:
+        cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

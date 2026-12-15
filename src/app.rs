@@ -155,6 +155,8 @@ pub const HOST_FIELDS: [&str; 7] = ["名称", "主机", "端口", "用户名", "
 pub enum TextTarget {
     /// 为某个主机设置登录密码（写入凭据库）。
     SetHostPassword { host_id: String },
+    /// 为某个主机设置私钥口令（写入凭据库）。
+    SetHostKeyPassphrase { host_id: String },
     /// 手动输入密码（用于协议层认证）。
     ManualPassword { target: Box<CredentialTarget> },
     /// SFTP 新建目录。
@@ -552,6 +554,12 @@ impl App {
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 actions.push(Action::ImportSshConfig);
             }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                actions.push(Action::SetHostPassword);
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                actions.push(Action::SetHostKeyPassphrase);
+            }
             KeyCode::Char('f') | KeyCode::Char('F') => {
                 // 循环切换焦点：终端 → 侧栏 → SFTP → 终端。
                 self.focus = match self.focus {
@@ -712,6 +720,9 @@ impl App {
                 if let Some(p) = self.sftp.as_mut() {
                     p.show_hidden = !p.show_hidden;
                 }
+                actions.push(Action::SftpRefresh { session });
+            }
+            KeyCode::Char('f') => {
                 actions.push(Action::SftpRefresh { session });
             }
             KeyCode::Char('.') | KeyCode::Backspace => {
@@ -1059,6 +1070,10 @@ pub enum Action {
     SaveHost { draft: HostDraft, is_new: bool },
     /// 导入 `~/.ssh/config`。
     ImportSshConfig,
+    /// 为当前主机设置登录密码（写入凭据库）。
+    SetHostPassword,
+    /// 为当前主机设置私钥口令（写入凭据库）。
+    SetHostKeyPassphrase,
     /// 提交主密码。
     SubmitMasterPassword { password: String, confirm: bool },
     /// 选择凭据。

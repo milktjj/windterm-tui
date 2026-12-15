@@ -44,14 +44,21 @@ impl AuthKind {
     }
 }
 
+/// 默认端口。
+pub fn default_port() -> u16 {
+    22
+}
+
 /// 单个 SSH 主机条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     /// 稳定唯一 id，用于关联凭据与已知主机密钥。
     pub id: String,
     /// 显示名称。
+    #[serde(default)]
     pub name: String,
     /// 主机地址或 IP。
+    #[serde(default)]
     pub host: String,
     /// SSH 端口。
     pub port: u16,
@@ -103,6 +110,7 @@ impl HostConfig {
 
 /// 通用设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralConfig {
     /// 右侧主机列表侧栏是否展开。
     pub sidebar_visible: bool,

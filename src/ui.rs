@@ -436,6 +436,8 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
                 Line::from("  Ctrl+空格 d    删除当前主机"),
                 Line::from("  Ctrl+空格 i    导入 ~/.ssh/config"),
                 Line::from("  Ctrl+空格 f    切换焦点（终端/侧栏/SFTP）"),
+                Line::from("  Ctrl+空格 p    设置当前主机的登录密码"),
+                Line::from("  Ctrl+空格 k    设置当前主机的私钥口令"),
                 Line::from("  Ctrl+空格 r    重连当前会话"),
                 Line::from("  Ctrl+空格 x    断开当前会话"),
                 Line::from("  Ctrl+空格 q    退出"),
@@ -455,7 +457,8 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
                 Line::from(""),
                 Line::from(Span::styled("SFTP（焦点在 SFTP 时）", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
                 Line::from("  Enter 进入目录/下载  u 上传  d 下载  n 新建目录"),
-                Line::from("  r 重命名  x 删除  h 显示隐藏文件  . 上一级"),
+                Line::from("  r 重命名  x 删除  h 显示隐藏文件  f 刷新"),
+                Line::from("  . 或 Backspace 上一级"),
             ];
             (" 帮助 ".to_string(), lines, 30)
         }
