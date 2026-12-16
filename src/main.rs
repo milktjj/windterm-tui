@@ -3,7 +3,7 @@
 //! 负责：命令行参数 → 配置/凭据加载 → 终端初始化 → 事件循环 → 动作执行。
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -169,6 +169,9 @@ async fn event_loop(
             }
             _ = tokio::time::sleep(Duration::from_millis(60)) => {}
         }
+
+        // 1.5 清理过期的临时状态消息（无需输入也会自动消失并重绘）。
+        app.expire_status(Instant::now());
 
         // 2. 检测远端 shell 里的密码提示。
         if app.modal.is_none() && app.detect_password_prompt() {
@@ -705,7 +708,7 @@ async fn toggle_sftp(app: &mut App) {
         return;
     }
     let Some(idx) = app.active else {
-        app.set_status("请先连接到一个主机", StatusKind::Info);
+        app.set_sftp_needs_connection();
         return;
     };
     let handle = app.sessions[idx].handle.clone();

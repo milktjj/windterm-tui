@@ -328,6 +328,11 @@ pub enum Modal {
     Message { title: String, body: String },
 }
 
+/// 普通状态消息（Info / Success）的显示时长。
+pub const STATUS_TTL: Duration = Duration::from_secs(4);
+/// 错误状态消息的显示时长（稍长，便于看清）。
+pub const STATUS_ERROR_TTL: Duration = Duration::from_secs(8);
+
 /// 状态栏消息。
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -341,6 +346,16 @@ pub enum StatusKind {
     Info,
     Success,
     Error,
+}
+
+impl StatusKind {
+    /// 该类型状态消息的存活时长。
+    pub fn ttl(self) -> Duration {
+        match self {
+            StatusKind::Info | StatusKind::Success => STATUS_TTL,
+            StatusKind::Error => STATUS_ERROR_TTL,
+        }
+    }
 }
 
 /// SFTP 后台事件。
@@ -501,9 +516,25 @@ impl App {
         self.active.and_then(|i| self.sessions.get_mut(i))
     }
 
-    /// 设置状态栏消息。
+    /// 设置状态栏消息（重新计时，刷新过期时间）。
     pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
         self.status = Some(Status { text: text.into(), kind, at: Instant::now() });
+    }
+
+    /// 未连接主机时尝试打开 SFTP 的提示（临时消息，到时会自动过期）。
+    pub fn set_sftp_needs_connection(&mut self) {
+        self.set_status("请先连接到一个主机", StatusKind::Info);
+    }
+
+    /// 若状态栏消息已超过其存活时长则清空并请求重绘；返回是否发生清空。
+    pub fn expire_status(&mut self, now: Instant) -> bool {
+        let expired =
+            self.status.as_ref().is_some_and(|s| now.saturating_duration_since(s.at) >= s.kind.ttl());
+        if expired {
+            self.status = None;
+            self.force_redraw = true;
+        }
+        expired
     }
 
     /// 保存配置到磁盘。
@@ -2955,5 +2986,73 @@ mod tests {
         let actions =
             a.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
         assert!(matches!(actions.as_slice(), [Action::CopySelection]));
+    }
+
+    #[test]
+    fn status_is_kept_within_ttl_and_cleared_after_it() {
+        let mut a = app();
+        a.set_status("正在连接", StatusKind::Info);
+        a.force_redraw = false;
+        let at = a.status.as_ref().unwrap().at;
+
+        // 存活期内保留，不触发重绘。
+        assert!(!a.expire_status(at + STATUS_TTL - Duration::from_millis(1)));
+        assert!(a.status.is_some());
+        assert!(!a.force_redraw);
+
+        // 到点后清空并强制重绘。
+        assert!(a.expire_status(at + STATUS_TTL));
+        assert!(a.status.is_none());
+        assert!(a.force_redraw);
+    }
+
+    #[test]
+    fn error_status_lasts_longer_than_info_and_success() {
+        assert_eq!(StatusKind::Info.ttl(), STATUS_TTL);
+        assert_eq!(StatusKind::Success.ttl(), STATUS_TTL);
+        assert_eq!(StatusKind::Error.ttl(), STATUS_ERROR_TTL);
+        assert!(STATUS_ERROR_TTL > STATUS_TTL);
+
+        let mut a = app();
+        a.set_status("出错了", StatusKind::Error);
+        let at = a.status.as_ref().unwrap().at;
+        // Info 的存活时长已过，但 Error 仍保留。
+        assert!(!a.expire_status(at + STATUS_TTL));
+        assert!(a.status.is_some());
+        assert!(a.expire_status(at + STATUS_ERROR_TTL));
+        assert!(a.status.is_none());
+    }
+
+    #[test]
+    fn expire_status_without_status_does_nothing() {
+        let mut a = app();
+        a.force_redraw = false;
+        assert!(!a.expire_status(Instant::now()));
+        assert!(a.status.is_none());
+        assert!(!a.force_redraw);
+    }
+
+    #[test]
+    fn repeated_sftp_hint_refreshes_timer() {
+        let mut a = app();
+        a.set_sftp_needs_connection();
+        let old_at = a.status.as_ref().unwrap().at;
+        // 把时间回拨到临近过期，再按一次 s 对应的提示，应重新计时。
+        a.status.as_mut().unwrap().at = old_at - (STATUS_TTL - Duration::from_millis(100));
+        a.set_sftp_needs_connection();
+        let refreshed = a.status.as_ref().unwrap().at;
+        assert!(refreshed > old_at - (STATUS_TTL - Duration::from_millis(100)));
+        assert!(!a.expire_status(Instant::now()));
+        assert!(a.status.is_some());
+    }
+
+    #[test]
+    fn unconnected_s_key_emits_toggle_sftp_and_does_not_open_panel() {
+        let mut a = app();
+        a.active = None;
+        let actions = a.handle_key(ch('s'));
+        assert!(matches!(actions.as_slice(), [Action::ToggleSftp]));
+        assert!(!a.sftp_visible);
+        assert!(a.sftp.is_none());
     }
 }

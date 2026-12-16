@@ -9,7 +9,7 @@
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（163 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（172 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 163 个测试
+cargo test                        # 172 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -57,7 +57,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
 | 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 34.24s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 163 passed / 0 failed（见 §5 汇总） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 172 passed / 0 failed（见 §5 汇总） |
 | 1.4 | 静态检查 | `cargo clippy --all-targets` | ✅ 通过 | **0 warning**（修复了 `collapsible_if`、`matches!`、`derivable_impls`、`unnecessary_map_or`、`while_let_on_iterator`、`manual_checked_div`、未使用导入等 17 处） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
 | 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`/`q`、新建主机保存、命令/终端模式切换与远端输出） |
@@ -65,7 +65,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 
 ---
 
-## 2. 单元测试（111 个测试，`cargo test --lib`）
+## 2. 单元测试（116 个测试，`cargo test --lib`）
 
 > 与 §3 一样，下表编号是**验证点**。少数验证点不是独立的 `#[test]`，而是靠代码结构
 > 或人工检查确认的（例如 2.1.8 的内存 `zeroize`、2.3.12 的模块解耦）。
@@ -138,7 +138,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.4.17 | 清除选区 | `clearing_selection_removes_highlight` | ✅ | `clear_selection()` 后 `selection_text()` 为 `None`，高亮消失 |
 | 2.4.18 | **远端 bracketed paste 模式可见** | `bracketed_paste_mode_is_tracked` | ✅ | `ESC[?2004h` → `TermMode::BRACKETED_PASTE` 置位（决定粘贴是否加标记） |
 
-### 2.5 应用状态机 `src/app.rs`（41 个测试 / 41 个验证点）
+### 2.5 应用状态机 `src/app.rs`（46 个测试 / 46 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -183,6 +183,11 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.5.39 | **命令模式 SFTP 导航与原快捷键保留** | `command_mode_sftp_navigation_and_shortcuts_preserved` | ✅ | `j/k/g/G` 移动选中；`h` 仍切换隐藏文件并刷新（不移焦点）；`u/d/n/r/x/f/.` 产生对应 `Sftp*` 动作；`l`/`←` 移动焦点；`Enter` 进入目录 |
 | 2.5.40 | **终端模式 `Ctrl+O` 不拦截、单键不触发全局命令、剪贴板可用** | `terminal_mode_ctrl_o_and_clipboard_work` | ✅ | 终端模式 `Ctrl+O` 不切换侧栏、不改模式；`q`/`b` 不退出/不切侧栏；`Ctrl+Shift+C` 产生 `Action::CopySelection` |
 | 2.5.41 | **主机管理单键不抢占其它焦点 / SFTP 原键位** | `host_management_keys_do_not_hijack_other_focuses_or_sftp_keys` | ✅ | 终端焦点 `a/e/d/p/P` 无动作；SFTP 焦点 `d`→`SftpDownload`、`x`→`SftpRemove`、`r`→`SftpRename`、`h` 仍切换隐藏文件且不移焦、`p/P` 不触发密码设置；全局 `R/X/I` 在 SFTP 下仍可用 |
+| 2.5.42 | **状态消息存活期内保留、超时清空并强制重绘** | `status_is_kept_within_ttl_and_cleared_after_it` | ✅ | `Info` 在 `STATUS_TTL - 1ms` 时仍保留且不置 `force_redraw`；到 `at + STATUS_TTL` 时清空且 `force_redraw = true` |
+| 2.5.43 | **Error 状态比 Info/Success 存活更久** | `error_status_lasts_longer_than_info_and_success` | ✅ | `STATUS_ERROR_TTL(8s) > STATUS_TTL(4s)`；Error 在 4s 时保留、8s 时清空 |
+| 2.5.44 | 无状态消息时过期检查无副作用 | `expire_status_without_status_does_nothing` | ✅ | 返回 `false`、不置 `force_redraw` |
+| 2.5.45 | **重复触发提示刷新计时** | `repeated_sftp_hint_refreshes_timer` | ✅ | 将旧提示时间回拨到临近过期后再调用 `set_sftp_needs_connection`，新时间刷新且立即过期检查不通过 |
+| 2.5.46 | 未连接时按 `s` 产生 ToggleSftp 且不打开面板 | `unconnected_s_key_emits_toggle_sftp_and_does_not_open_panel` | ✅ | 无活动会话按 `s` → `Action::ToggleSftp`，`sftp_visible` 仍为 `false`、`sftp` 仍为 `None` |
 
 ### 2.6 SSH 与 SFTP 工具函数（8 个测试 / 7 个验证点）
 
@@ -278,7 +283,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.3.5 | **选中后发送正确密码** | 同上 | ✅ | 选中凭据后远端收到 `GOT:wtui-once-9f2b7c` |
 | 3.3.6 | 提示正则行为 | `prompt_regex_matches_expected_lines` | ✅ | 命中 `Password:` / `user@host's password: ` / `请输入密码：` / `[sudo] password for root:`；不命中普通输出行与 `password is not asked here` |
 
-### 3.4 界面 `tests/ui_tests.rs`（14 个测试 / 14 个验证点，ratatui `TestBackend`）
+### 3.4 界面 `tests/ui_tests.rs`（18 个测试 / 18 个验证点，ratatui `TestBackend`）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -296,6 +301,11 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.4.12 | **帮助弹窗包含模式 / 原始 ESC / 会话切换说明** | `help_modal_documents_vim_modes_and_raw_esc` | ✅ | 帮助文本含“命令”“终端”“0x1b”“[ / ]”“Tab / Shift+Tab”“上一级”“确认框”，内容未被裁切 |
 | 3.4.13 | **主机编辑错误行渲染** | `host_editor_error_is_rendered` | ✅ | `error = Some("主机地址不能为空")` 时弹窗显示“错误”与具体中文错误 |
 | 3.4.14 | **真实会话下的模式编码、ESC、单键与 PgUp/PgDn** | `vim_modes_with_live_session_send_expected_bytes` | ✅ | 真实临时 sshd：命令模式 `Esc` 产生 `SendInput{bytes:[0x1b]}`；终端模式 `Esc` 不发送并回命令模式；`x` → `b"x"`、`Tab` → `b"\t"` 且焦点不变、`[` → `b"["`；终端模式 `Ctrl+O` → `b"\x0f"` 且侧栏不变；命令模式 `Ctrl+O` 无动作；命令模式 `b` 折叠/恢复侧栏；命令模式终端焦点 `PgUp`/`PgDn` → `ESC[5~`/`ESC[6~` 且不触发本地回滚；终端模式 `PgUp` 留在本地回滚（无动作、`display_offset` 增加）；命令模式 `k/j/g/G` 本地回滚并验证 `display_offset` |
+
+| 3.4.15 | **超长状态消息截断，固定字段与右侧提示保留** | `status_bar_keeps_fixed_fields_and_hint_with_long_status` | ✅ | 120 列下长状态消息：固定字段均保留、右侧退化为紧凑提示 `?=帮助`，状态文本以 `…` 截断且不完整溢出；240 列下完整状态与 `?=帮助`/`q=退出` 完整显示 |
+| 3.4.16 | **状态过期后界面恢复右侧提示** | `status_bar_restores_hint_after_status_expires` | ✅ | 有“已保存”时仍保留 `q=退出`；过期后状态消失，`?=帮助`/`q=退出` 仍在 |
+| 3.4.17 | **未连接触发 SFTP 提示，过期后恢复** | `sftp_hint_when_unconnected_expires_and_restores_bar` | ✅ | 按 `s` → `ToggleSftp`、面板未开；显示“请先连接到一个主机”且固定字段/提示保留；存活期内仍在；过期后提示消失、右提示完整 |
+| 3.4.18 | 窄窗口按原逻辑省略右提示不崩溃 | `narrow_status_bar_omits_hint_without_panicking` | ✅ | 80 列有状态消息时固定字段仍在、不显示 `q=退出` |
 
 > 说明：界面文本断言使用“按显示宽度跳过宽字符占位格”的提取函数（`tests/ui_tests.rs::lines`），
 > 因此中文不会被误拆成 `主 机`。
@@ -367,8 +377,8 @@ python3 scripts/pty_smoke.py --binary target/release/wtui   # 发布版（同样
 
 ```text
      Running unittests src/lib.rs
-running 111 tests
-test result: ok. 111 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+running 116 tests
+test result: ok. 116 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
 
      Running unittests src/main.rs
 running 0 tests
@@ -391,15 +401,15 @@ running 5 tests
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
 
      Running tests/ui_tests.rs
-running 14 tests
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+running 18 tests
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
 
    Doc-tests windterm_tui
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-**合计：163 个测试，163 通过，0 失败。**
+**合计：172 个测试，172 通过，0 失败。**
 
 静态检查：
 
@@ -468,7 +478,7 @@ $ cargo fmt --check
 在 Debian 12 / rustc 1.100.1 环境下：
 
 * `cargo build --release` ✅
-* `cargo test` → **163 passed / 0 failed** ✅
+* `cargo test` → **172 passed / 0 failed** ✅
 * `cargo clippy --all-targets` → **0 warning** ✅
 * `cargo fmt --check` → **通过** ✅
 * `python3 scripts/pty_smoke.py`（调试版与发布版）→ **通过** ✅
@@ -491,6 +501,13 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 （`--lib` 111 个 + 集成 52 个），`cargo clippy --all-targets -- -D warnings` 0 warning，
 `cargo fmt --check` 通过，`cargo build --release` 成功，`scripts/pty_smoke.py` 调试版与发布版均通过。
 详细映射与变更计数见 §9。
+
+**本轮（item 7）** 修复未连接主机时 SFTP 提示永久占用状态栏的问题：状态消息按类型自动过期
+（Info/Success 4 秒、Error 8 秒），事件循环每轮调用 `expire_status` 自动清空并重绘；
+状态栏右侧快捷键提示不再被状态消息挤掉，超宽的状态文本按 Unicode 显示宽度截断并加省略号；
+未连接按 `s` 仍不打开 SFTP 面板，只显示可过期的临时提示。`cargo test` 共 **172 个测试全部通过**
+（`--lib` 116 个 + 集成 56 个），`cargo clippy --all-targets -- -D warnings` 0 warning，
+`cargo fmt --check` 通过，`cargo build --release` 成功。详细说明见 §10。
 
 ---
 
@@ -568,3 +585,33 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
   * `cargo fmt --check`：通过；
   * `cargo build --release`：成功；
   * `python3 scripts/pty_smoke.py`（debug 与 `target/release/wtui`）：全部通过（4.0a–4.9）。
+
+---
+
+## 10. 本轮变更（item 7：状态消息自动过期与状态栏布局修复）
+
+### 10.1 改动摘要
+
+* **状态消息自动过期**：`StatusKind::ttl()` 定义存活时长（`Info`/`Success` = 4 秒 `STATUS_TTL`，
+  `Error` = 8 秒 `STATUS_ERROR_TTL`）；新增 `App::expire_status(now: Instant)`，超出存活期时清空
+  `status` 并置 `force_redraw = true`。`main.rs` 事件循环在 60ms `select!` 之后每轮调用
+  `app.expire_status(Instant::now())`，无需输入即可自动消失并重绘。
+* **所有状态消息统一过期**：连接中、已保存、复制/粘贴、错误提示等所有 `set_status` 写入的消息都走同一
+  过期逻辑；重复触发同一提示只更新时间（重新计时），不改变业务行为。
+* **状态栏布局**：右侧快捷键提示只按左侧固定字段（主机/状态/目录/焦点/模式）计算可用宽度，
+  不再被状态消息挤掉。无状态消息时保持原逻辑（放得下则完整提示，否则紧凑提示，<=90 列省略）；
+  有状态消息时若完整状态+完整提示放得下则两者都完整显示，否则退化为紧凑提示 `?=帮助` 并保留右提示，
+  状态文本按 Unicode 显示宽度截断并追加 `…`；绘制区域限制在右提示左侧，不覆盖固定字段或提示；
+  窄窗口沿用原逻辑省略右提示。
+* **未连接按 `s`**：`main.rs::toggle_sftp` 在无活动会话时不打开 SFTP、不切换 `sftp_visible`，
+  调用 `App::set_sftp_needs_connection()` 写入临时 Info 提示“请先连接到一个主机”；菜单
+  `MenuCommand::ToggleSftp` 与鼠标路径最终同样走 `Action::ToggleSftp → toggle_sftp`，行为一致。
+
+### 10.2 新增测试
+
+* 单元测试（`src/app.rs`，+5）：2.5.42–2.5.46（存活期保留/超时清空与重绘、Info/Success 与 Error 时长差异、
+  无状态无副作用、重复触发刷新计时、未连接 `s` 产生 ToggleSftp 且不开面板）。
+* 界面测试（`tests/ui_tests.rs`，+4）：3.4.15–3.4.18（长状态截断且固定字段/右提示保留、
+  过期后提示恢复、未连接 SFTP 提示出现与过期消失、窄窗口省略提示不崩溃）。
+* 计数：`cargo test` 实跑 **172 passed / 0 failed**（`--lib` 116、`mouse_menu.rs` 27、`ui_tests.rs` 18、
+  `password_prompt.rs` 4、`ssh_integration.rs` 5、`sftp_integration.rs` 2）。

@@ -18,7 +18,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout};
 use crate::menu::{self, BAR_MENUS};
@@ -430,39 +430,94 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(app.mode.label()),
     ];
 
+    // 固定字段宽度：右侧快捷键提示只为固定字段让路，不会被状态消息挤掉；
+    // 状态消息超宽时截断自己。有状态消息且完整提示放不下时先退化为紧凑提示，
+    // 既保留右提示又给状态文本留出空间；窄窗口（<=90 列）沿用原逻辑省略右提示。
+    let fixed_used: u16 = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16).sum();
+    let full_hint = " ?=帮助  b=侧栏  s=SFTP  q=退出 ";
+    let compact_hint = " ?=帮助 ";
+    let full_w = UnicodeWidthStr::width(full_hint) as u16;
+    let compact_w = UnicodeWidthStr::width(compact_hint) as u16;
+    let full_fits = area.width > 90 && fixed_used + full_w + 2 <= area.width;
+    let compact_fits = area.width > 90 && fixed_used + compact_w + 2 <= area.width;
+    let hint = match &app.status {
+        None => {
+            if full_fits {
+                Some(full_hint)
+            } else if compact_fits {
+                Some(compact_hint)
+            } else {
+                None
+            }
+        }
+        Some(status) => {
+            let status_w = UnicodeWidthStr::width(status.text.as_str()) as u16 + 2;
+            if full_fits && fixed_used + status_w + full_w < area.width {
+                Some(full_hint)
+            } else if compact_fits {
+                Some(compact_hint)
+            } else {
+                None
+            }
+        }
+    };
+    let hint_reserved = hint.map(|h| UnicodeWidthStr::width(h) as u16 + 1).unwrap_or(0);
+    let left_width = area.width.saturating_sub(hint_reserved);
+
     if let Some(status) = &app.status {
         let color = match status.kind {
             crate::app::StatusKind::Info => Color::Gray,
             crate::app::StatusKind::Success => Color::Green,
             crate::app::StatusKind::Error => Color::Red,
         };
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(status.text.clone(), Style::default().fg(color)));
+        // 为状态消息预留 "  " 分隔符，剩余宽度不足时截断并加省略号。
+        let max_text = left_width.saturating_sub(fixed_used).saturating_sub(2) as usize;
+        if max_text > 0 {
+            let text = truncate_to_width(&status.text, max_text);
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(text, Style::default().fg(color)));
+        }
     }
-
-    let used: u16 = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16).sum();
-    let full_hint = " ?=帮助  b=侧栏  s=SFTP  q=退出 ";
-    let compact_hint = " ?=帮助 ";
-    let hint = if area.width > 90 && used + UnicodeWidthStr::width(full_hint) as u16 + 2 <= area.width {
-        Some(full_hint)
-    } else if area.width > 90 && used + UnicodeWidthStr::width(compact_hint) as u16 + 2 <= area.width {
-        Some(compact_hint)
-    } else {
-        None
-    };
 
     let line = Line::from(spans);
     let p = Paragraph::new(line).style(Style::default().bg(Color::Rgb(24, 24, 24)));
-    frame.render_widget(p, area);
+    let left_area = Rect { width: left_width.max(1).min(area.width), ..area };
+    frame.render_widget(p, left_area);
 
     // 右侧提示（只有在不与左侧状态内容重叠、且空间足够时才绘制）。
     if let Some(hint) = hint {
         let hint_w = UnicodeWidthStr::width(hint) as u16;
         let hint_area = Rect { x: area.x + area.width - hint_w - 1, y: area.y, width: hint_w + 1, height: 1 };
-        if hint_area.x > area.x {
+        if hint_area.x > area.x && hint_area.x >= area.x + left_area.width {
             frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), hint_area);
         }
     }
+}
+
+/// 按显示宽度截断字符串；被截断时末尾追加 `…`。
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1; // 给省略号留 1 列
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// 绘制模态框，并返回按钮 / 行等可点击区域的命中矩形。

@@ -431,3 +431,91 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
 
     app.sessions[0].close().await;
 }
+
+#[test]
+fn status_bar_keeps_fixed_fields_and_hint_with_long_status() {
+    let mut app = app_with_hosts();
+    app.set_status(
+        "这是一条非常非常长的状态消息，用来验证状态文本会按宽度截断而不会挤掉右侧的快捷键提示或覆盖左侧字段",
+        windterm_tui::app::StatusKind::Info,
+    );
+    // 120 列：状态消息太长，右提示退化为紧凑 `?=帮助`，状态文本截断。
+    let buf = render(&mut app, 120, 24);
+    let status_line = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(status_line.contains("主机"), "固定字段主机被覆盖：{status_line}");
+    assert!(status_line.contains("状态"), "固定字段状态被覆盖：{status_line}");
+    assert!(status_line.contains("目录"), "固定字段目录被覆盖：{status_line}");
+    assert!(status_line.contains("焦点"), "固定字段焦点被覆盖：{status_line}");
+    assert!(status_line.contains("模式"), "固定字段模式被覆盖：{status_line}");
+    assert!(status_line.contains("?=帮助"), "右侧快捷键提示被挤掉：{status_line}");
+    assert!(status_line.contains("这是一条"), "状态消息应显示开头：{status_line}");
+    assert!(status_line.contains('…'), "超长状态消息应被截断并带省略号：{status_line}");
+    assert!(!status_line.contains("覆盖左侧字段"), "状态文本不应完整溢出覆盖提示：{status_line}");
+
+    // 宽度足够放下完整状态与完整提示时：两者都完整显示。
+    let buf = render(&mut app, 240, 24);
+    let wide = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(wide.contains("主机") && wide.contains("模式"), "宽窗口固定字段应保留：{wide}");
+    assert!(wide.contains("?=帮助") && wide.contains("q=退出"), "宽窗口应保留完整右提示：{wide}");
+    assert!(wide.contains("这是一条") && wide.contains("覆盖左侧字段"), "宽窗口状态应完整显示：{wide}");
+}
+
+#[test]
+fn status_bar_restores_hint_after_status_expires() {
+    let mut app = app_with_hosts();
+    app.set_status("已保存", windterm_tui::app::StatusKind::Success);
+    let buf = render(&mut app, 120, 24);
+    let with_status = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(with_status.contains("已保存"), "状态消息应显示：{with_status}");
+    assert!(with_status.contains("q=退出"), "有状态时仍应保留右提示：{with_status}");
+
+    let at = app.status.as_ref().unwrap().at;
+    assert!(app.expire_status(at + windterm_tui::app::STATUS_TTL));
+    assert!(app.status.is_none());
+    let buf = render(&mut app, 120, 24);
+    let after = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(!after.contains("已保存"), "过期后状态消息应消失：{after}");
+    assert!(after.contains("?=帮助") && after.contains("q=退出"), "过期后右侧提示应保留：{after}");
+}
+
+#[test]
+fn sftp_hint_when_unconnected_expires_and_restores_bar() {
+    let mut app = app_with_hosts();
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(matches!(actions.as_slice(), [Action::ToggleSftp]));
+    app.set_sftp_needs_connection();
+    assert!(!app.sftp_visible);
+    assert!(app.sftp.is_none());
+
+    let buf = render(&mut app, 160, 24);
+    let line = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(line.contains("请先连接到一个主机"), "未连接按 s 应提示先连接主机：{line}");
+    assert!(
+        line.contains("主机") && line.contains("焦点") && line.contains("模式"),
+        "固定字段应保留：{line}"
+    );
+    assert!(line.contains("q=退出"), "提示存在时右提示仍保留：{line}");
+
+    let at = app.status.as_ref().unwrap().at;
+    // 存活期内仍在。
+    assert!(!app.expire_status(at + Duration::from_secs(1)));
+    let buf = render(&mut app, 160, 24);
+    assert!(lines(&buf).last().unwrap().contains("请先连接到一个主机"));
+
+    // 过期后消失，状态栏恢复原样。
+    assert!(app.expire_status(at + windterm_tui::app::STATUS_TTL));
+    let buf = render(&mut app, 160, 24);
+    let after = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(!after.contains("请先连接到一个主机"), "过期后提示应消失：{after}");
+    assert!(after.contains("?=帮助") && after.contains("q=退出"), "过期后右提示应完整显示：{after}");
+}
+
+#[test]
+fn narrow_status_bar_omits_hint_without_panicking() {
+    let mut app = app_with_hosts();
+    app.set_status("正在连接 10.0.0.1 ...", windterm_tui::app::StatusKind::Info);
+    let buf = render(&mut app, 80, 24);
+    let line = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(line.contains("主机"), "窄窗口固定字段仍应显示：{line}");
+    assert!(!line.contains("q=退出"), "窄窗口应沿用原逻辑省略右提示：{line}");
+}
