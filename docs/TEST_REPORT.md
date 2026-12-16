@@ -9,7 +9,7 @@
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（161 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（163 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 161 个测试
+cargo test                        # 163 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -57,15 +57,15 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
 | 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 34.24s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 161 passed / 0 failed（见 §5 汇总） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 163 passed / 0 failed（见 §5 汇总） |
 | 1.4 | 静态检查 | `cargo clippy --all-targets` | ✅ 通过 | **0 warning**（修复了 `collapsible_if`、`matches!`、`derivable_impls`、`unnecessary_map_or`、`while_let_on_iterator`、`manual_checked_div`、未使用导入等 17 处） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
-| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；覆盖 SGR 鼠标菜单、新建主机保存、命令/终端模式切换与远端输出） |
+| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`/`q`、新建主机保存、命令/终端模式切换与远端输出） |
 | 1.7 | **跨平台可编译**（macOS 分支） | 把 `cfg(target_os = "macos")` 临时改成 `linux` 后 `cargo check --all-targets` | ✅ 通过 | macOS 的 `pbcopy`/`pbpaste` 分支在 Linux 上也能编译（无未使用/未定义符号）；本机没有 macOS 目标链，未做真机测试（见 §7.9） |
 
 ---
 
-## 2. 单元测试（109 个测试，`cargo test --lib`）
+## 2. 单元测试（111 个测试，`cargo test --lib`）
 
 > 与 §3 一样，下表编号是**验证点**。少数验证点不是独立的 `#[test]`，而是靠代码结构
 > 或人工检查确认的（例如 2.1.8 的内存 `zeroize`、2.3.12 的模块解耦）。
@@ -84,7 +84,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.1.7 | 损坏文件不 panic | `vault::tests::corrupt_file_is_rejected_without_panic` | ✅ | 写入 `not a vault` → 返回 `Err`，无 panic |
 | 2.1.8 | 内存清理 | `Drop for Vault`（`zeroize`） | ✅ | 密钥与明文凭据在 `Drop` 中被 `zeroize`；`Debug` 实现只输出条目数，不输出内容 |
 
-### 2.2 配置 `src/config.rs`（6 个测试 / 6 个验证点）
+### 2.2 配置 `src/config.rs`（7 个测试 / 7 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -94,6 +94,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.2.4 | 缺失文件返回默认配置 | `config::tests::load_missing_file_returns_default` | ✅ | 不报错，返回 `AppConfig::default()` |
 | 2.2.5 | `user@host:port` 展示 | `config::tests::host_target_contains_user_host_port` | ✅ | `root@10.0.0.1:2222` |
 | 2.2.6 | 默认密码提示正则 | `config::tests::default_pattern_matches_common_prompts` | ✅ | 命中 `user@host's password:` / `Password:` / `请输入密码：`，不命中 `hello world` |
+| 2.2.7 | **旧配置带 `leader` 字段仍能加载** | `config::tests::legacy_leader_field_is_ignored_and_not_saved` | ✅ | 临时 `config.toml` 含 `[general] leader = "ctrl+o"` → 加载成功，其它字段（`sidebar_width = 40`）与主机保留；重新保存后输出不含 `leader` |
 
 ### 2.3 按键编码器 `src/keys.rs`（13 个测试 / 15 个验证点）
 
@@ -137,7 +138,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.4.17 | 清除选区 | `clearing_selection_removes_highlight` | ✅ | `clear_selection()` 后 `selection_text()` 为 `None`，高亮消失 |
 | 2.4.18 | **远端 bracketed paste 模式可见** | `bracketed_paste_mode_is_tracked` | ✅ | `ESC[?2004h` → `TermMode::BRACKETED_PASTE` 置位（决定粘贴是否加标记） |
 
-### 2.5 应用状态机 `src/app.rs`（40 个测试 / 40 个验证点）
+### 2.5 应用状态机 `src/app.rs`（41 个测试 / 41 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -146,15 +147,15 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.5.3 | 超出时间窗口不算双击 | `double_click_outside_window_does_not_connect` | ✅ | 把上次点击时间改成 900 ms 前 → 不产生动作 |
 | 2.5.4 | 双击不同主机不算双击 | `double_click_on_different_host_does_not_connect` | ✅ | 两次点击不同行 → 不产生动作 |
 | 2.5.5 | 侧栏 `Enter` 连接 | `sidebar_enter_connects` | ✅ | 焦点在侧栏、`selected_host=1` → `Action::Connect{host_id:"h2"}` |
-| 2.5.6 | **leader 键折叠侧栏** | `leader_toggles_sidebar` | ✅ | `Ctrl+O` → `h` → `sidebar_visible==false` |
-| 2.5.7 | leader `q` 退出 | `leader_q_quits` | ✅ | `quit==true` |
+| 2.5.6 | **命令模式全局单键在任意焦点可用** | `command_mode_global_single_keys_work_from_any_focus` | ✅ | 焦点为终端 / 侧栏 / SFTP 时：`s`→`ToggleSftp`、`R`→`Reconnect`、`X`→`Disconnect`、`I`→`ImportSshConfig`、`?`→`Modal::Help`、`b` 切换 `sidebar_visible`、`q`→`quit=true` |
+| 2.5.7 | **侧栏焦点主机管理单键** | `sidebar_single_keys_for_host_management` | ✅ | 侧栏焦点 `a/e/d/p/P` 分别产生 `NewHost` / `EditHost` / `DeleteHost` / `SetHostPassword` / `SetHostKeyPassphrase`；`j`/`k` 仍是上下选择 |
 | 2.5.8 | **新会话切换键替代终端 Tab** | `new_session_switch_keys_replace_terminal_tab` | ✅ | 命令模式 `]` → `NextSession`、`[` → `PrevSession`；`Tab` 不再切会话而把焦点从终端循环到侧栏 |
 | 2.5.9 | 主机草稿往返 | `host_draft_roundtrip` | ✅ | `HostConfig → HostDraft → HostConfig` 字段完全一致（含端口/认证方式/私钥路径） |
 | 2.5.10 | **主机编辑框字段映射** | `editor_field_mapping_is_consistent` | ✅ | 字段 5（私钥路径）编辑不会写进备注字段；只读视图 `field_value()` 与 `field_value_at(i)` 在全部 7 个字段上一致（回归测试，修复过一个下标错位缺陷） |
 | 2.5.11 | **密码提示不重复触发** | `password_prompt_is_not_repeated` | ✅ | 没有活动会话时 `detect_password_prompt()` 恒返回 `false`（不误弹窗） |
-| 2.5.12 | **leader 默认值** | `leader_default_is_ctrl_o` | ✅ | 默认 leader = `Ctrl+O`（避开 macOS 的 `Ctrl+空格`），提示文本 `Ctrl+O` |
-| 2.5.13 | **旧默认 leader 仍可配置启用** | `old_default_leader_is_still_configurable` | ✅ | `leader = "ctrl+space"` → `Ctrl+空格` 能触发 leader 并折叠侧栏；换回新默认后 `Ctrl+空格` 不再是 leader |
-| 2.5.14 | **非法 leader 报错并回退默认** | `invalid_leader_falls_back_to_default_with_error` | ✅ | `leader = "alt+o"` → 回退为 `Ctrl+O`，`leader_error` 含“无效的按键配置”“必须带 Ctrl” |
+| 2.5.12 | **命令模式 `Ctrl+O` 不再进入 leader pending** | `ctrl_o_is_no_longer_leader_in_command_mode` | ✅ | 命令模式 `Ctrl+O` 返回空动作、不改侧栏/焦点/模式；随后 `b` 直接切换侧栏（无 pending 残留） |
+| 2.5.13 | **旧 leader 序列不再生效** | `old_leader_sequences_no_longer_apply` | ✅ | `Ctrl+O` → `n` 不触发 `NewHost`、不退出；`q` 作为命令模式单键才设置 `quit=true` |
+| 2.5.14 | **旧配置 `leader` 字段加载无报错** | `app_loads_config_with_legacy_leader_without_error` | ✅ | 带 `leader = "ctrl+o"` 的配置加载后 `App::new` 不产生错误状态；`b` 单键仍能折叠侧栏 |
 | 2.5.15 | 非法回滚键被跳过并提示 | `invalid_scrollback_key_is_reported` | ✅ | `["pgup", "ctrl+"]` → 只剩 1 个合法键；状态栏提示含“无效的按键配置” |
 | 2.5.16 | `Ctrl+Shift+C` 触发复制 | `ctrl_shift_c_triggers_copy` | ✅ | 产生 `Action::CopySelection` |
 | 2.5.17 | `Ctrl+Shift+V` 触发粘贴 | `ctrl_shift_v_triggers_paste` | ✅ | 产生 `Action::PasteFromClipboard` |
@@ -166,7 +167,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.5.23 | **默认回滚键组** | `default_scrollback_keys_are_local` | ✅ | `PgUp` / `Home` → `ScrollAction::Page`（本地回滚，不发给远端） |
 | 2.5.24 | **Alt+方向键按行回滚** | `alt_arrows_scroll_by_line` | ✅ | `Alt+↑` / `Alt+↓` → `ScrollAction::Line`；普通 `↑` 不在任何组里（交给远端） |
 | 2.5.25 | 回滚键可配置 | `scrollback_keys_are_configurable` | ✅ | `scrollback_keys=["ctrl+u"]`、`scroll_line_keys=["shift+up"]` → 命中新配置 |
-| 2.5.26 | 回滚键默认在本地消费 | `scrollback_key_is_consumed_locally_by_default` | ✅ | `PgUp` 不产生转发给远端的动作 |
+| 2.5.26 | 回滚键默认在本地消费 | `scrollback_key_is_consumed_locally_by_default` | ✅ | 终端模式下 `PgUp` 不产生转发给远端的动作 |
 | 2.5.27 | 鼠标拖选流程不 panic | `mouse_drag_selects_terminal_text` | ✅ | 按下 → 拖动 → 抬起三步走通，`mouse_anchor` 复位 |
 | 2.5.28 | **新建主机完整流程（输入→Ctrl+S→保存→重载）** | `new_host_full_flow_saves_persists_and_selects` | ✅ | 从 `HostEditorModal::for_new_host` 开始逐键输入名称/主机/端口，编辑态按 Ctrl+S 产生 `SaveHost`；保存到临时 `config.toml` 后重新 `load` 含新主机、字段正确、id 不与 h1/h2 重复、`selected_host` 指向新下标、状态栏显示“主机已保存” |
 | 2.5.29 | **Ctrl+S 编辑态不插入 `s`；其它 Ctrl/Alt 组合不插入字符** | `ctrl_s_while_editing_does_not_insert_s_and_other_ctrl_alt_combo_ignored` | ✅ | `Ctrl+A` / `Alt+X` 字段值不变且模态框保留；编辑态 `Ctrl+S` 关闭模态框并保存，主机名仍为 `example.com`（没有多出 `s`） |
@@ -176,11 +177,12 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.5.33 | **默认命令模式；i / Enter 进终端模式，Esc 回命令模式** | `default_mode_is_command_and_i_enters_terminal_esc_returns` | ✅ | 初始 `Mode::Command`；`i` 不产生动作并进入 `Terminal`；终端模式 `Esc` 不发送且回到 `Command`；终端焦点 `Enter` 同样进入 `Terminal` |
 | 2.5.34 | 命令模式无语话时 Esc 无操作 | `command_mode_esc_without_session_is_noop` | ✅ | 没有活动会话时命令模式 `Esc` 返回空动作、模式不变 |
 | 2.5.35 | **命令模式 h/l/←/→ 焦点导航** | `command_mode_h_l_arrow_move_focus_between_visible_panels` | ✅ | 终端↔侧栏；有 SFTP 时按 终端→侧栏→SFTP→终端 循环，反向 `h` 回退 |
-| 2.5.36 | **Tab/Shift+Tab/leader f 统一可见面板循环（修复跳过侧栏 bug）** | `current_focus_cycle_tab_shift_tab_and_leader_f_include_sidebar` | ✅ | sidebar+terminal 双向循环；sidebar+terminal+sftp 下 `Tab` 依次 终端→侧栏→SFTP→终端，`Shift+Tab` 反向；`<leader> f` 同样经过侧栏 |
+| 2.5.36 | **Tab/Shift+Tab 统一可见面板循环（修复跳过侧栏 bug）** | `current_focus_cycle_tab_shift_tab_include_sidebar` | ✅ | sidebar+terminal 双向循环；sidebar+terminal+sftp 下 `Tab` 依次 终端→侧栏→SFTP→终端，`Shift+Tab` 反向 |
 | 2.5.37 | 隐藏面板不进入循环 | `hidden_panels_are_skipped_in_focus_cycles` | ✅ | 侧栏隐藏只留 SFTP：终端↔SFTP；SFTP 也隐藏后 `Tab`/`Shift+Tab` 焦点保持终端 |
 | 2.5.38 | 命令模式侧栏 `j/k/g/G/Enter` | `command_mode_sidebar_j_k_g_g_enter` | ✅ | 选中在 0/1 间移动、`G` 到底、`g` 到顶；`Enter` 产生 `Connect(h1)` 并进入终端模式、焦点到终端 |
 | 2.5.39 | **命令模式 SFTP 导航与原快捷键保留** | `command_mode_sftp_navigation_and_shortcuts_preserved` | ✅ | `j/k/g/G` 移动选中；`h` 仍切换隐藏文件并刷新（不移焦点）；`u/d/n/r/x/f/.` 产生对应 `Sftp*` 动作；`l`/`←` 移动焦点；`Enter` 进入目录 |
-| 2.5.40 | 两种模式下 leader 与剪贴板可用 | `leader_and_clipboard_work_in_terminal_mode` | ✅ | 终端模式下 `<leader> h` 折叠侧栏、`Ctrl+Shift+C` 产生 `Action::CopySelection` |
+| 2.5.40 | **终端模式 `Ctrl+O` 不拦截、单键不触发全局命令、剪贴板可用** | `terminal_mode_ctrl_o_and_clipboard_work` | ✅ | 终端模式 `Ctrl+O` 不切换侧栏、不改模式；`q`/`b` 不退出/不切侧栏；`Ctrl+Shift+C` 产生 `Action::CopySelection` |
+| 2.5.41 | **主机管理单键不抢占其它焦点 / SFTP 原键位** | `host_management_keys_do_not_hijack_other_focuses_or_sftp_keys` | ✅ | 终端焦点 `a/e/d/p/P` 无动作；SFTP 焦点 `d`→`SftpDownload`、`x`→`SftpRemove`、`r`→`SftpRename`、`h` 仍切换隐藏文件且不移焦、`p/P` 不触发密码设置；全局 `R/X/I` 在 SFTP 下仍可用 |
 
 ### 2.6 SSH 与 SFTP 工具函数（8 个测试 / 7 个验证点）
 
@@ -205,7 +207,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.7.5 | 修饰键**精确匹配** | `modifiers_must_match_exactly` | ✅ | `ctrl+o` 不命中 `Ctrl+Shift+O`、`Alt+Ctrl+O`、无修饰键的 `o` |
 | 2.7.6 | 可读标签 | `label_is_readable` | ✅ | `Ctrl+O`、`Ctrl+Space`、`Alt+Up`、`PgUp` |
 | 2.7.7 | 批量解析跳过坏条目 | `parse_specs_skips_broken_entries` | ✅ | 3 条输入 → 2 个可用键 + 1 条错误信息 |
-| 2.7.8 | **leader 只允许 Ctrl+某键** | `leader_requires_ctrl_only` | ✅ | `ctrl+o`/`ctrl+space`/`ctrl+b`/`CTRL+O` 合法；`ctrl+alt+o` → “只允许 Ctrl”；`alt+o` → “必须带 Ctrl” |
+| 2.7.8 | **回滚键组的单键 / 组合键解析** | `plain_single_keys_parse_for_scrollback_lists` | ✅ | `pgup` / `enter` 解析为无修饰 `KeySpec`；`shift+pgup` 带 Shift；`ctrl+alt+o`/`alt+o` 在通用解析中合法；`ctrl+nope` 仍报未知按键 |
 
 ### 2.8 剪贴板后端 `src/clipboard.rs`（6 个测试 / 7 个验证点）
 
@@ -281,19 +283,19 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
 | 3.4.1 | **侧栏显示主机名与 `user@host:port`** | `sidebar_shows_host_name_and_target` | ✅ | 屏幕缓冲区包含 `alpha`、`root@10.0.0.1:22`、`beta`、`admin@10.0.0.2:2222` |
-| 3.4.2 | **状态栏内容** | `status_bar_shows_host_and_shortcut_hint` | ✅ | 包含 `主机`、`状态`、`Ctrl+O`、`离线` |
+| 3.4.2 | **状态栏内容** | `status_bar_shows_host_and_shortcut_hint` | ✅ | 包含 `主机`、`状态`、`?=帮助`、`b=侧栏`、`离线`（不再出现 `Ctrl+O`） |
 | 3.4.3 | **双击连接（真实布局命中）** | `double_click_on_host_row_triggers_connect` | ✅ | 渲染一帧拿到真实主机行矩形 → 合成鼠标按下事件 → 第一次只选中、第二次产生 `Action::Connect{host_id:"h1"}` |
 | 3.4.4 | 终端区域双击不误连 | `click_outside_host_list_does_not_connect` | ✅ | 在终端区双击 → 无动作 |
-| 3.4.5 | **帮助弹窗内容** | `help_modal_renders_shortcut_list` | ✅ | 包含 `Ctrl+O`、`PgUp`、`SFTP`、`Cmd+C`（macOS 说明） |
+| 3.4.5 | **帮助弹窗内容** | `help_modal_renders_shortcut_list` | ✅ | 包含 `q 退出`、`b 开关侧栏`、`s 开关 SFTP`、`p 设置登录密码`、`P 设置私钥口令`、`PgUp`、`SFTP`、`Cmd+C`、`上一级`、`确认框`；不含 `leader` |
 | 3.4.6 | **主机编辑弹窗字段** | `host_editor_modal_renders_fields` | ✅ | 包含 `名称`、`主机`、`私钥路径` |
 | 3.4.7 | **远端输出上屏** | `remote_output_is_drawn_on_screen` | ✅ | 真实 sshd 会话里 `echo UI_MARKER_OK` 的输出出现在 TestBackend 屏幕缓冲区 |
-| 3.4.8 | 侧栏可折叠 | `sidebar_can_be_folded` | ✅ | leader（`Ctrl+O`）`h` 后 `layout.sidebar == None` |
+| 3.4.8 | 侧栏可折叠 | `sidebar_can_be_folded` | ✅ | 命令模式按 `b` 后 `layout.sidebar == None`；再按 `b` 恢复 |
 | 3.4.9 | 焦点切换 | `focus_switches_between_terminal_and_sidebar` | ✅ | 侧栏焦点下 `↓` 选中第 2 项、`Enter` 产生 `Action::Connect` |
-| 3.4.10 | **状态栏显示配置里的 leader** | `status_bar_shows_configured_leader` | ✅ | `leader = "ctrl+space"` → 状态栏显示 `Ctrl+Space` |
+| 3.4.10 | **旧配置带 leader 仍能加载并显示单键提示** | `legacy_leader_config_still_loads_and_shows_single_key_hint` | ✅ | 临时配置写 `leader = "ctrl+space"` → `AppConfig::load` 成功、启动无错误状态；状态栏显示 `?=帮助`，界面无 `leader` 字样 |
 | 3.4.11 | **状态栏显示模式与焦点，焦点面板高亮** | `status_bar_shows_mode_and_focus` | ✅ | 初始状态栏含 `模式 命令` / `焦点 终端`；切换焦点侧栏、模式终端后显示 `侧栏` / `终端`，侧栏标题出现 `▶ 主机` |
-| 3.4.12 | **帮助弹窗包含模式 / 原始 ESC / 会话切换说明** | `help_modal_documents_vim_modes_and_raw_esc` | ✅ | 帮助文本含“命令”“终端”“0x1b”“[ / ]”“Tab / Shift+Tab”，且最后一行“上一级”未裁切 |
+| 3.4.12 | **帮助弹窗包含模式 / 原始 ESC / 会话切换说明** | `help_modal_documents_vim_modes_and_raw_esc` | ✅ | 帮助文本含“命令”“终端”“0x1b”“[ / ]”“Tab / Shift+Tab”“上一级”“确认框”，内容未被裁切 |
 | 3.4.13 | **主机编辑错误行渲染** | `host_editor_error_is_rendered` | ✅ | `error = Some("主机地址不能为空")` 时弹窗显示“错误”与具体中文错误 |
-| 3.4.14 | **真实会话下的模式编码与 ESC 语义** | `vim_modes_with_live_session_send_expected_bytes` | ✅ | 真实临时 sshd：命令模式 `Esc` 产生 `SendInput{bytes:[0x1b]}`；终端模式 `Esc` 不发送并回命令模式；`x` → `b"x"`、`Tab` → `b"\t"` 且焦点不变、`[` → `b"["`；终端模式 leader 仍折叠侧栏；命令模式终端焦点 `k/j/g/G` 调用本地回滚并验证 `display_offset` |
+| 3.4.14 | **真实会话下的模式编码、ESC、单键与 PgUp/PgDn** | `vim_modes_with_live_session_send_expected_bytes` | ✅ | 真实临时 sshd：命令模式 `Esc` 产生 `SendInput{bytes:[0x1b]}`；终端模式 `Esc` 不发送并回命令模式；`x` → `b"x"`、`Tab` → `b"\t"` 且焦点不变、`[` → `b"["`；终端模式 `Ctrl+O` → `b"\x0f"` 且侧栏不变；命令模式 `Ctrl+O` 无动作；命令模式 `b` 折叠/恢复侧栏；命令模式终端焦点 `PgUp`/`PgDn` → `ESC[5~`/`ESC[6~` 且不触发本地回滚；终端模式 `PgUp` 留在本地回滚（无动作、`display_offset` 增加）；命令模式 `k/j/g/G` 本地回滚并验证 `display_offset` |
 
 > 说明：界面文本断言使用“按显示宽度跳过宽字符占位格”的提取函数（`tests/ui_tests.rs::lines`），
 > 因此中文不会被误拆成 `主 机`。
@@ -306,7 +308,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
-| 3.5.1 | **菜单条只占 1 行且不遮挡状态栏** | `menu_bar_is_one_row_and_does_not_cover_status_bar` | ✅ | 屏幕包含 会话/主机/视图/帮助；`menu_bar.height==1`、终端从 y=1 开始、状态栏 y=23 且仍显示 `Ctrl+O` |
+| 3.5.1 | **菜单条只占 1 行且不遮挡状态栏** | `menu_bar_is_one_row_and_does_not_cover_status_bar` | ✅ | 屏幕包含 会话/主机/视图/帮助；`menu_bar.height==1`、终端从 y=1 开始、状态栏 y=23 且显示单键提示 `?=帮助` |
 | 3.5.2 | **点击菜单条展开下拉，点击菜单项触发 Action** | `clicking_menu_bar_opens_dropdown_and_item_triggers_action` | ✅ | 点击“视图”菜单条 → 记录菜单弹层与 3 个菜单项矩形，屏幕出现下拉项；点击“显示/隐藏 SFTP”产生 `Action::ToggleSftp` |
 | 3.5.3 | 主机菜单“新建”触发 `NewHost` | `host_menu_new_host_triggers_action` | ✅ | 点击“主机”→“新建”产生 `Action::NewHost`；下拉含导入/设置登录密码/设置私钥口令等项 |
 | 3.5.4 | 会话菜单重连/断开/退出 | `session_menu_actions_and_quit` | ✅ | 分别产生 `Reconnect`、`Disconnect`；点击“退出”设置 `quit=true` |
@@ -346,11 +348,11 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 4.2 | 生成指向该 sshd 的 `config.toml`，用 **PTY** 启动真实二进制 `wtui --no-vault --config …`（40×120） | ✅ | — |
 | 4.3 | **抓屏断言主机列表已渲染** | ✅ | 日志：`PASS-1 主机列表已渲染（能看到 smokehost）`；画面含 `┌ 主机 ─…┐` 与 `smokehost  root@127.0.0.1:…` |
 | 4.4 | **鼠标点击菜单条**：发送 SGR 鼠标点击顶部“帮助”菜单展开下拉，再点击第一项“帮助/按键说明” | ✅ | 日志：`PASS-1b 顶部菜单条鼠标点击展开下拉并触发帮助弹窗`；抓屏出现帮助弹窗“全局快捷键”，随后 `Esc` 关闭 |
-| 4.5 | **新建主机并保存**：`Ctrl+O` → `n` 打开“新建主机”，输入名称 `smoke2` / 主机 `10.1.2.3` / 端口 `2200`，在编辑端口时按 `Ctrl+S` | ✅ | 日志：`PASS-1c 新建主机已通过 Ctrl+S 保存并写入 config.toml（端口 2200）`；状态栏出现“主机已保存”，重新读取 `config.toml` 含 `name = "smoke2"`、`host = "10.1.2.3"`、`port = 2200`（没有多出 `s`） |
-| 4.6 | **命令模式焦点与会话连接**：`Ctrl+O` → `f`（焦点到侧栏）→ `g`（选第一台 smokehost）→ `Enter`（连接并进入终端模式） | ✅ | 日志：`PASS-2 已通过命令模式侧栏 Enter 连接（进入终端模式）`；状态栏出现“已连接到” |
+| 4.5 | **无 leader 单键新建主机并保存**：命令模式按 `b` 两次开关侧栏 → `l`（焦点到侧栏）→ `a` 打开“新建主机”，输入名称 `smoke2` / 主机 `10.1.2.3` / 端口 `2200`，在编辑端口时按 `Ctrl+S` | ✅ | 日志：`PASS-1c 新建主机已通过 Ctrl+S 保存并写入 config.toml（端口 2200）`；状态栏出现“主机已保存”，重新读取 `config.toml` 含 `name = "smoke2"`、`host = "10.1.2.3"`、`port = 2200`（没有多出 `s`） |
+| 4.6 | **命令模式焦点与会话连接**：`g`（选第一台 smokehost）→ `Enter`（连接并进入终端模式） | ✅ | 日志：`PASS-2 已通过命令模式侧栏 Enter 连接（进入终端模式）`；状态栏出现“已连接到” |
 | 4.7 | **模式切换**：终端模式按 `Esc` → 退回命令模式；再按 `i` → 进入终端模式 | ✅ | 日志：`PASS-2b 终端模式 Esc 退回命令模式`、`PASS-2c 命令模式 i 进入终端模式`；抓屏状态栏模式标签按预期变化 |
 | 4.8 | 在终端模式执行 `echo PTY_SMOKE_OK`，**抓屏**验证 | ✅ | 日志：`PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）` |
-| 4.9 | 退出（`Ctrl+O` → `q`）并清理 | ✅ | 日志：`全部通过`；脚本 `finally` 中杀掉进程、结束 sshd、删除临时目录 |
+| 4.9 | 退出（`Esc` 回命令模式 → `q`）并清理 | ✅ | 日志：`全部通过`；脚本 `finally` 中杀掉进程、结束 sshd、删除临时目录 |
 
 命令：
 
@@ -365,8 +367,8 @@ python3 scripts/pty_smoke.py --binary target/release/wtui   # 发布版（同样
 
 ```text
      Running unittests src/lib.rs
-running 109 tests
-test result: ok. 109 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+running 111 tests
+test result: ok. 111 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
 
      Running unittests src/main.rs
 running 0 tests
@@ -397,7 +399,7 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-**合计：161 个测试，161 通过，0 失败。**
+**合计：163 个测试，163 通过，0 失败。**
 
 静态检查：
 
@@ -424,19 +426,20 @@ $ cargo fmt --check
 | 7. 键盘输入编码（字符/Ctrl/方向键随 TermMode/Home/End/PgUp/PgDn/F1-F12/Alt/UTF-8/bracketed paste/复制粘贴），冲突键设计与 README | `src/keys.rs`、`README.md` §4 | 2.3.1–2.3.14、3.4.5 | ✅ |
 | 8. SFTP 浏览器（展开收起、家目录、`..`、切目录、隐藏文件开关、上传/下载/新建/重命名/删除（确认）/刷新、复用同一连接、进度） | `src/sftp.rs`、`src/ui.rs::draw_sftp` | 3.2.1–3.2.9、2.6.6–2.6.7 | ✅ |
 | 9. 状态栏 / 错误提示（当前主机、连接状态、当前目录、焦点、模式、快捷键；连接失败/认证失败/主机密钥不一致清晰提示不崩溃；TOFU） | `src/ui.rs::draw_status`、`src/main.rs::handle_ssh_event`、`src/ssh.rs` | 3.4.2、3.4.11、3.1.7、3.1.9、3.3.2、2.6.2 | ✅ |
-| 10. **可配置 leader**（默认换成不与 macOS 冲突的键；旧默认仍可配置；非法配置清晰报错或回退；README 更新） | `src/keybind.rs`、`src/config.rs`、`src/app.rs`、`README.md` §4.1 | 2.5.12–2.5.15、2.7.1–2.7.8、3.4.2、3.4.10 | ✅ |
+| 10. **去掉 leader，改为命令模式单键**（全局 `?` `q` `b` `s` `R` `X` `I`；侧栏 `a` `e` `d` `p` `P`；旧配置 `leader` 字段忽略；状态栏 / 帮助 / README 更新；Ctrl+O 不再被拦截） | `src/app.rs::handle_command_key` / `handle_sidebar_command_key` / `handle_terminal_command_key`、`src/config.rs`、`src/ui.rs`、`README.md` §4.1–4.3 | 2.2.7、2.5.6–2.5.7、2.5.12–2.5.14、2.5.41、3.4.2、3.4.5、3.4.8、3.4.10、3.4.14、4.5–4.6、4.9 | ✅ |
 | 11. **真正的复制 / 粘贴**（鼠标拖选 + 高亮；`Ctrl+Shift+C/V` 与 `Cmd+C/V`；剪贴板后端可替换；macOS `pbcopy`、Linux `wl-copy`/`xclip`/`xsel`、失败退 OSC 52；粘贴按远端 bracketed paste 模式决定是否加标记；无显示环境不崩溃） | `src/clipboard.rs`、`src/term.rs`、`src/app.rs`、`src/main.rs::exec_action` | 2.4.13–2.4.18、2.8.1–2.8.7、2.5.16–2.5.22、2.3.14 | ✅ |
 | 12. **可配置回滚键**（本地回滚键组 / 是否同时发给远端 / 行滚动键组；MacBook 无 PgUp/PgDn 时可用） | `src/config.rs`、`src/app.rs::scroll_action`、`README.md` §4.6 | 2.5.23–2.5.26、2.7.1–2.7.7 | ✅ |
 | 13. **macOS 适配**（Command/SUPER 组合不误触发终端输入编码；Option/Alt 的 ESC 前缀保留；README “macOS 说明”章节；跨平台可编译，Linux 测试不依赖 macOS 命令） | `src/keys.rs`、`src/clipboard.rs`、`README.md` §4.7 | 2.3.5、2.3.13、2.8.5–2.8.7、2.5.18–2.5.19 | ✅ |
-| 14. **顶部菜单条 + 下拉菜单**（会话 / 主机 / 视图 / 帮助；覆盖层 Clear + 边框；鼠标点击执行、方向键 + Enter、Esc 关闭、点击外部关闭；旧 leader 快捷键与状态栏提示保持不变） | `src/menu.rs`、`src/app.rs::handle_mouse` / `handle_menu_key` / `activate_menu_item`、`src/ui.rs::draw_menu_bar` / `draw_menu_dropdown` | 2.9.1–2.9.3、3.5.1–3.5.10、4.4 | ✅ |
+| 14. **顶部菜单条 + 下拉菜单**（会话 / 主机 / 视图 / 帮助；覆盖层 Clear + 边框；鼠标点击执行、方向键 + Enter、Esc 关闭、点击外部关闭；与命令模式单键不冲突） | `src/menu.rs`、`src/app.rs::handle_mouse` / `handle_menu_key` / `activate_menu_item`、`src/ui.rs::draw_menu_bar` / `draw_menu_dropdown` | 2.9.1–2.9.3、3.5.1–3.5.10、4.4 | ✅ |
 | 15. **右键上下文菜单**（主机行：连接/编辑/删除/设置登录密码/设置私钥口令/复制地址；SFTP 行：下载/上传/重命名/删除/新建目录/刷新/隐藏文件开关；crossterm `MouseButton::Right`；Ctrl+左键等价入口；复制地址复用剪贴板后端） | `src/menu.rs`、`src/app.rs::handle_mouse` / `open_host_context_menu` / `open_sftp_context_menu` / `copy_host_address`、`src/ui.rs::draw_menu_dropdown` | 2.9.3、3.5.11–3.5.16、3.5.26 | ✅ |
 | 16. **弹窗内可点击控件**（确认框确定/取消；凭据列表单击行即选中并确认，含手动输入行；主机编辑字段行与保存/取消按钮；文本输入确定/取消；帮助/关于关闭按钮；点击弹窗外不穿透） | `src/app.rs::handle_modal_mouse`、`src/ui.rs::draw_modal`（返回 `ModalLayout` 按钮/行矩形） | 3.5.17–3.5.21 | ✅ |
 | 17. **命中测试与坐标 / resize**（菜单条 / 菜单项 / 弹窗按钮 / 弹窗行矩形记录在 `Layout` 中；终端 resize 后按新尺寸重算） | `src/app.rs::Layout` / `ModalLayout`、`src/ui.rs::compute_layout` / `draw_modal` | 3.5.22、3.5.23 | ✅ |
 | 18. **外层终端兼容说明**（README 鼠标操作列表、右键被 macOS Terminal.app 截走时用菜单条或 Ctrl+左键替代、外层终端鼠标捕获取代原生拖选） | `README.md` §4.2、§4.5、§4.7、§4.8、§7、§9 | 文档核对 | ✅ |
 | 19. **修复“创建新主机”**（编辑态模态框不再丢、`Ctrl+S` 编辑态保存且不插入 `s`、其它 Ctrl/Alt 不插字符、保存校验空主机/端口 1–65535/用户名并显示中文错误、新建后 `selected_host` 指向新主机、保存成功状态栏提示） | `src/app.rs::handle_modal_key` / `HostDraft::validate` / `App::save_host`、`src/main.rs::exec_action`、`src/ui.rs::draw_modal` | 2.5.28–2.5.31、3.4.13、3.5.27、4.5 | ✅ |
 | 20. **编辑已有主机保留凭据引用**（`credential_ref` / `key_passphrase_ref` 随草稿往返与保存保留） | `src/app.rs::HostDraft::from_host` / `to_host` / `App::save_host` | 2.5.32、2.5.9 | ✅ |
-| 21. **焦点切换修复**（可见面板统一循环、隐藏面板跳过、修复有 SFTP 时跳过侧栏；Tab/Shift+Tab、h/l、←/→、`<leader> f` 一致；状态栏与面板标题显示焦点/模式） | `src/app.rs::visible_panels` / `move_focus` / `cycle_focus` / `handle_command_key`、`src/ui.rs::draw_status` / `draw_sidebar` / `draw_sftp` | 2.5.35–2.5.37、2.5.8、3.4.11、4.6 | ✅ |
-| 22. **Vim 式命令 / 终端模式**（默认命令模式；命令模式 h/l/j/k/g/G/i/Enter/Esc/`[`/`]`/Tab；终端模式按键发远端、Esc 回命令模式不发、命令模式 Esc 发原始 `0x1b`；leader 与剪贴板两模式可用；帮助/README 按键表更新） | `src/app.rs::Mode` / `handle_command_key` / `handle_terminal_mode_key` / `handle_terminal_command_key`、`src/ui.rs::draw_modal`（帮助）、`README.md` §4.2–4.5、`scripts/pty_smoke.py` | 2.5.33–2.5.34、2.5.38–2.5.40、3.4.12、3.4.14、4.7–4.8 | ✅ |
+| 21. **焦点切换修复**（可见面板统一循环、隐藏面板跳过、修复有 SFTP 时跳过侧栏；Tab/Shift+Tab、h/l、←/→ 一致；状态栏与面板标题显示焦点/模式） | `src/app.rs::visible_panels` / `move_focus` / `cycle_focus` / `handle_command_key`、`src/ui.rs::draw_status` / `draw_sidebar` / `draw_sftp` | 2.5.35–2.5.37、2.5.8、3.4.11、4.6 | ✅ |
+| 22. **Vim 式命令 / 终端模式**（默认命令模式；命令模式 h/l/j/k/g/G/i/Enter/Esc/`[`/`]`/Tab/单键；终端模式按键发远端、Esc 回命令模式不发、命令模式 Esc 发原始 `0x1b`；终端模式 Ctrl+O 发 0x0f；命令模式终端焦点 PgUp/PgDn 发远端；帮助/README 按键表更新） | `src/app.rs::Mode` / `handle_command_key` / `handle_terminal_mode_key` / `handle_terminal_command_key`、`src/ui.rs::draw_modal`（帮助）、`README.md` §4.1–4.5、`scripts/pty_smoke.py` | 2.5.33–2.5.34、2.5.38–2.5.40、3.4.12、3.4.14、4.7–4.8 | ✅ |
+| 23. **本轮 item 6：移除 leader 键机制**（删除 `leader_pending` / `handle_leader_key` / `parse_leader` / `DEFAULT_LEADER` 与配置 `[general] leader`；旧配置仍可加载；真实 Tab / 真实 PgUp/PgDn 方式文档化并测试） | `src/app.rs`、`src/config.rs`、`src/keybind.rs`、`src/ui.rs`、`README.md` §4、`scripts/pty_smoke.py`、`docs/TEST_REPORT.md` §9 | 2.2.7、2.5.6–2.5.7、2.5.12–2.5.14、2.5.41、3.4.2、3.4.5、3.4.8、3.4.10、3.4.14、4.5–4.6、4.9、§9 | ✅ |
 
 ---
 
@@ -447,7 +450,7 @@ $ cargo fmt --check
 | 7.1 | 主机密钥“更新指纹”交互 | 指纹不一致时**正确拒绝**连接（已测），但没有“信任新指纹”的图形化入口，需要手工编辑 `config.toml` 的 `[known_hosts]` |
 | 7.2 | SFTP 本地文件选择 | TUI 下没有文件选择器，上传采用“输入本地路径”，下载默认落到 `~/Downloads`（两者都有单元/集成测试覆盖，但没有图形化文件浏览器） |
 | 7.3 | 剪贴板**读取**没有兜底 | 复制失败时可以退到 OSC 52（写给外层终端）；但**读取**没有等价方案 —— 没有 `pbcopy`/`pbpaste`、`wl-paste`、`xclip`、`xsel` 的环境里粘贴会明确报错（不崩溃） |
-| 7.4 | `PgUp`/`PgDn`/`Home` 默认被本地回滚占用 | 可在 `config.toml` 里改键组，或用 `send_scrollback_to_remote = true` 让它们既本地回滚也发给远端；`<leader> PgUp/PgDn` 始终发送真实按键 |
+| 7.4 | `PgUp`/`PgDn`/`Home` 在终端模式下默认被本地回滚占用 | 可在 `config.toml` 里改键组，或用 `send_scrollback_to_remote = true` 让它们既本地回滚也发给远端；命令模式终端焦点下按 `PgUp`/`PgDn` 直接发送真实按键（无需 leader） |
 | 7.5 | 多主机并发连接的 UI | 支持多会话与命令模式 `[` / `]` 切换（已测切换逻辑），但未做“每个会话独立滚动历史/独立状态栏”的复杂布局 |
 | 7.6 | 端口转发 / ssh-agent / 串口 | 未实现（不在 MVP 需求内） |
 | 7.7 | 真实双击 / 拖选的鼠标事件注入 | 自动化测试用**合成鼠标事件**打到真实布局坐标上（3.4.3、2.5.27、3.5.x）；PTY 冒烟测试已通过 SGR 鼠标序列验证“点击菜单条 → 下拉项 → 打开帮助弹窗”（4.4），但**没有**在 PTY 里注入 SGR 鼠标拖选 / 右键序列做端到端验证 |
@@ -465,7 +468,7 @@ $ cargo fmt --check
 在 Debian 12 / rustc 1.100.1 环境下：
 
 * `cargo build --release` ✅
-* `cargo test` → **161 passed / 0 failed** ✅
+* `cargo test` → **163 passed / 0 failed** ✅
 * `cargo clippy --all-targets` → **0 warning** ✅
 * `cargo fmt --check` → **通过** ✅
 * `python3 scripts/pty_smoke.py`（调试版与发布版）→ **通过** ✅
@@ -482,3 +485,86 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 新建后自动选中）和焦点切换 / Vim 式键盘模式（命令 / 终端模式、统一可见面板循环、原始 ESC 与会话切换键、
 状态栏与面板焦点显示），并新增 17 个测试（13 个 `app.rs` 单元测试、4 个 `ui_tests.rs` 集成测试）与 1 个
 `mouse_menu.rs` 测试，同时更新了旧测试的会话切换 / 隐藏面板焦点语义和 PTY 冒烟脚本。
+
+**本轮（item 6）** 移除了 leader 键机制，所有原 leader 功能改为命令模式单键，并更新配置兼容性、
+帮助 / 状态栏 / README、测试与 PTY 冒烟脚本；`cargo test` 共 **163 个测试全部通过**
+（`--lib` 111 个 + 集成 52 个），`cargo clippy --all-targets -- -D warnings` 0 warning，
+`cargo fmt --check` 通过，`cargo build --release` 成功，`scripts/pty_smoke.py` 调试版与发布版均通过。
+详细映射与变更计数见 §9。
+
+---
+
+## 9. 本轮变更（item 6：去掉 leader，全部改为命令模式单键）
+
+### 9.1 改动摘要
+
+* **移除 leader 机制**：删除 `App.leader_pending` / `App.leader` / `App.leader_error` / `leader_label()`、
+  `handle_leader_key()`、`keybind::parse_leader()`、`config::DEFAULT_LEADER` 与 `GeneralConfig.leader`。
+  旧配置里的 `[general] leader = "..."` 由 serde 忽略，不会导致加载失败，保存后不再写出（2.2.7、2.5.14、3.4.10）。
+* **`Ctrl+O` 不再被拦截**：命令模式忽略（归入带修饰组合键规则）；终端模式作为普通 `Ctrl+O` 发送
+  `0x0f`（3.4.14、2.5.12）。
+* **全局单键（命令模式任意焦点）**：`?` 帮助、`q` 退出、`b` 侧栏开关、`s` SFTP 开关、`R` 重连、
+  `X` 断开、`I` 导入 `~/.ssh/config`。焦点切换沿用 `h`/`l`/`←`/`→`/`Tab`/`Shift+Tab`；
+  会话切换沿用 `[` / `]`；`i`/`Enter` 进终端模式；命令模式 `Esc` 发原始 `0x1b`。
+* **侧栏焦点单键**：`a` 新建、`e` 编辑、`d` 删除（沿用确认框）、`p` 登录密码、`P` 私钥口令；
+  `j`/`k`/`g`/`G` 导航不变。SFTP 焦点原有 `u d n r x h f . Enter` 全部保留（`d`/`x`/`r`/`h` 不抢占）。
+* **真实按键**：
+  * 真实 Tab：终端模式 `Tab` 直接发送 `\t`；命令模式 `Tab` 是焦点循环。
+  * 真实 PgUp/PgDn：命令模式终端焦点下 `PgUp`/`PgDn` 直接发 `ESC[5~` / `ESC[6~`（3.4.14）；
+    终端模式下 `PgUp`/`PgDn`/`Home` 默认仍为本地回滚，可回命令模式发送、或 `send_scrollback_to_remote = true`、
+    或改 `scrollback_keys`。
+* **界面与文档**：状态栏右侧提示改为 `?=帮助  b=侧栏  s=SFTP  q=退出`（空间不足时退化为 `?=帮助`，且不与左侧状态消息重叠）；
+  欢迎语 / 侧栏空状态 / 帮助弹窗 / README（§2 配置、§3 界面、§4 按键、§4.7 macOS、§7 功能、§9 限制、§10 测试）
+  去除全部 leader 说明并列出新单键表；`scripts/pty_smoke.py` 流程改为无 leader 的
+  `b`（侧栏开关）→ `l`（焦点到侧栏）→ `a`（新建主机）→ `g` → `Enter` 连接 → `Esc` → `i` → 远端输出 → `Esc` → `q`。
+* **保留项**：复制/粘贴全局键（`Ctrl+Shift+C/V`、`Cmd+C/V`）、可配置回滚键与
+  `send_scrollback_to_remote`、SSH / SFTP / 凭据库 / 鼠标菜单 / 弹窗确认语义均未改动。
+
+### 9.2 单键映射表
+
+| 范围 | 按键 | 原 leader 功能 | 新单键 |
+| --- | --- | --- | --- |
+| 全局（命令模式任意焦点） | `?` | `<leader> ?` 帮助 | 显示帮助弹窗 |
+| 全局 | `q` | `<leader> q` 退出 | 退出程序 |
+| 全局 | `b` | `<leader> h` 侧栏开关 | 显示 / 隐藏主机侧栏 |
+| 全局 | `s` | `<leader> s` SFTP 开关 | 显示 / 隐藏 SFTP |
+| 全局 | `R` | `<leader> r` 重连 | 重连当前会话 |
+| 全局 | `X` | `<leader> x` 断开 | 断开当前会话 |
+| 全局 | `I` | `<leader> i` 导入 | 导入 `~/.ssh/config` |
+| 焦点切换 | `h`/`l`/`←`/`→`/`Tab`/`Shift+Tab` | `<leader> f` 循环焦点 | 沿用统一循环（隐藏面板跳过） |
+| 侧栏焦点 | `a` | `<leader> n` 新建主机 | 新建主机 |
+| 侧栏焦点 | `e` | `<leader> e` 编辑主机 | 编辑选中主机 |
+| 侧栏焦点 | `d` | `<leader> d` 删除主机 | 删除选中主机（确认框） |
+| 侧栏焦点 | `p` | `<leader> p` 登录密码 | 设置登录密码 |
+| 侧栏焦点 | `P` | `<leader> k` 私钥口令 | 设置私钥口令 |
+| 终端焦点（命令模式） | `PgUp` / `PgDn` | `<leader> PgUp/PgDn` | 直接发送真实 `ESC[5~` / `ESC[6~` |
+| 终端模式 | `Tab` | `<leader> Tab` 真实 Tab | 直接发送真实 `\t` |
+| 终端模式 | `Ctrl+O` | 被 leader 拦截 | 普通 `Ctrl+O` 发 `0x0f`；命令模式忽略 |
+
+### 9.3 测试变更计数
+
+* 本轮 `cargo test` 实跑：**163 passed / 0 failed**。
+  * `cargo test --lib`：**111**（上轮 109，+2：`config.rs` 6→7，`app.rs` 40→41；`keybind.rs` 8→8，移除
+    `leader_requires_ctrl_only` 后新增 `plain_single_keys_parse_for_scrollback_lists`）。
+  * 集成测试：**52**（`mouse_menu.rs` 27、`ui_tests.rs` 14、`password_prompt.rs` 4、`ssh_integration.rs` 5、
+    `sftp_integration.rs` 2；用例数与上轮相同，但 `ui_tests.rs` 与 `mouse_menu.rs` 的断言已改为新单键 / 无 leader）。
+* 被替换 / 更新的旧测试（未简单删除）：
+  * `leader_default_is_ctrl_o`、`leader_toggles_sidebar`、`leader_q_quits`、
+    `old_default_leader_is_still_configurable`、`invalid_leader_falls_back_to_default_with_error`
+    → 替换为 `command_mode_global_single_keys_work_from_any_focus`、`sidebar_single_keys_for_host_management`、
+    `host_management_keys_do_not_hijack_other_focuses_or_sftp_keys`、`ctrl_o_is_no_longer_leader_in_command_mode`、
+    `old_leader_sequences_no_longer_apply`、`app_loads_config_with_legacy_leader_without_error`；
+  * `current_focus_cycle_tab_shift_tab_and_leader_f_include_sidebar` → `current_focus_cycle_tab_shift_tab_include_sidebar`；
+  * `leader_and_clipboard_work_in_terminal_mode` → `terminal_mode_ctrl_o_and_clipboard_work`；
+  * `keybind::tests::leader_requires_ctrl_only` → `plain_single_keys_parse_for_scrollback_lists`；
+  * `status_bar_shows_configured_leader` → `legacy_leader_config_still_loads_and_shows_single_key_hint`；
+  * `sidebar_can_be_folded`、`vim_modes_with_live_session_send_expected_bytes` 等改为用 `b` / `Ctrl+O` 转发 /
+    命令模式 `PgUp`/`PgDn` 新语义断言。
+* 新增验证点：旧配置 `leader` 字段忽略且保存不再写出（2.2.7）；各焦点下全局单键归属（2.5.6）；
+  侧栏主机管理单键（2.5.7、2.5.41）；命令模式 `Ctrl+O` 非 leader 与旧序列失效（2.5.12–2.5.13）；
+  真实会话下终端 `Ctrl+O` → `0x0f`、命令 `Ctrl+O` 忽略、`b` 开关侧栏、命令模式 `PgUp`/`PgDn` 发远端（3.4.14）。
+* 质量检查（本轮实跑）：
+  * `cargo clippy --all-targets -- -D warnings`：0 warning；
+  * `cargo fmt --check`：通过；
+  * `cargo build --release`：成功；
+  * `python3 scripts/pty_smoke.py`（debug 与 `target/release/wtui`）：全部通过（4.0a–4.9）。

@@ -16,12 +16,6 @@ pub const DEFAULT_PROMPT_PATTERN: &str = r"(?i)(password|passphrase|密码|口�
 /// 默认下载目录（相对 `~`）。
 pub const DEFAULT_DOWNLOAD_DIR: &str = "~/Downloads";
 
-/// 默认 leader 键。
-///
-/// 默认选 `ctrl+o` 而不是 `ctrl+space`：macOS 上 `Ctrl+空格` 被输入法（Spotlight
-/// / 键盘导航）占用，很容易被系统截走。旧默认仍然可以通过配置启用。
-pub const DEFAULT_LEADER: &str = "ctrl+o";
-
 /// 默认的本地回滚键组（不发送给远端）。
 pub const DEFAULT_SCROLLBACK_KEYS: [&str; 3] = ["pgup", "pgdn", "home"];
 
@@ -131,8 +125,6 @@ pub struct GeneralConfig {
     pub show_hidden_files: bool,
     /// 终端滚动历史行数。
     pub scrolling_history: usize,
-    /// leader 键（全局快捷键前缀），例如 `"ctrl+o"`、`"ctrl+space"`。
-    pub leader: String,
     /// 本地回滚键组（这些键**不会**发送给远端）。
     pub scrollback_keys: Vec<String>,
     /// 行滚动键组（MacBook 没有 PgUp/PgDn 时可用）。
@@ -153,7 +145,6 @@ impl Default for GeneralConfig {
             password_prompt_pattern: DEFAULT_PROMPT_PATTERN.to_string(),
             show_hidden_files: false,
             scrolling_history: 10000,
-            leader: DEFAULT_LEADER.to_string(),
             scrollback_keys: DEFAULT_SCROLLBACK_KEYS.iter().map(|s| s.to_string()).collect(),
             scroll_line_keys: DEFAULT_SCROLL_LINE_KEYS.iter().map(|s| s.to_string()).collect(),
             send_scrollback_to_remote: false,
@@ -276,6 +267,25 @@ mod tests {
         AppConfig::default().save(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn legacy_leader_field_is_ignored_and_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[general]\nleader = \"ctrl+o\"\nsidebar_width = 40\n\n[[hosts]]\nid = \"h1\"\nname = \"alpha\"\nhost = \"1.1.1.1\"\nport = 22\nusername = \"root\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&path).expect("旧配置里的 leader 字段不应导致加载失败");
+        assert_eq!(cfg.general.sidebar_width, 40);
+        assert_eq!(cfg.hosts.len(), 1);
+        // 保存后不再写出 leader 字段。
+        let out = dir.path().join("saved.toml");
+        cfg.save(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("leader"), "保存的配置不应再包含 leader：\n{text}");
     }
 
     #[test]

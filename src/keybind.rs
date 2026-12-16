@@ -1,17 +1,16 @@
 //! 可配置按键的解析与匹配。
 //!
-//! 用于 `config.toml` 里的 leader 键与回滚键：
+//! 用于 `config.toml` 里的回滚键组：
 //!
 //! ```text
-//! leader = "ctrl+o"          # Ctrl+O
 //! scrollback_keys = ["pgup", "pgdn", "home"]
 //! scroll_line_keys = ["alt+up", "alt+down"]
 //! ```
 //!
 //! 语法为 `<修饰键>+<主键>`，修饰键可以写多个（`ctrl+shift+x`），
-//! 主键可以是单个字符（`o`）、`space`，也可以是功能键名（`pgup`、`home`……）。
+//! 主键可以是单个字符（`u`）、`space`，也可以是功能键名（`pgup`、`home`……）。
 //!
-//! 字母**不区分大小写**：`"CTRL+O"` 与 `"ctrl+o"` 等价。
+//! 字母**不区分大小写**：`"CTRL+U"` 与 `"ctrl+u"` 等价。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -214,28 +213,6 @@ pub fn parse_specs(list: &[String]) -> (Vec<KeySpec>, Vec<String>) {
     (specs, errors)
 }
 
-/// 解析 leader 键。
-///
-/// leader 必须是 **Ctrl + 某个键**（例如 `ctrl+o`、`ctrl+space`、`ctrl+b`），
-/// 其它修饰键（Alt/Shift/Super）不允许，避免与终端/系统快捷键冲突。
-pub fn parse_leader(spec: &str) -> Result<KeySpec, KeyParseError> {
-    let parsed = KeySpec::parse(spec)?;
-    if !parsed.modifiers.contains(KeyModifiers::CONTROL) {
-        return Err(KeyParseError {
-            input: spec.to_string(),
-            reason: "leader 键必须带 Ctrl（例如 \"ctrl+o\"）".to_string(),
-        });
-    }
-    let extra = parsed.modifiers & (KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER);
-    if !extra.is_empty() {
-        return Err(KeyParseError {
-            input: spec.to_string(),
-            reason: "leader 键只允许 Ctrl+某键（例如 \"ctrl+o\"）".to_string(),
-        });
-    }
-    Ok(parsed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,17 +282,13 @@ mod tests {
     }
 
     #[test]
-    fn leader_requires_ctrl_only() {
-        assert!(parse_leader("ctrl+o").is_ok());
-        assert!(parse_leader("ctrl+space").is_ok());
-        assert!(parse_leader("ctrl+b").is_ok());
-        assert!(parse_leader("CTRL+O").is_ok());
-
-        let e = parse_leader("ctrl+alt+o").unwrap_err();
-        assert!(e.to_string().contains("只允许 Ctrl"), "{e}");
-        let e = parse_leader("alt+o").unwrap_err();
-        assert!(e.to_string().contains("必须带 Ctrl"), "{e}");
-        let e = parse_leader("ctrl+nope").unwrap_err();
-        assert!(e.to_string().contains("未知的按键"), "{e}");
+    fn plain_single_keys_parse_for_scrollback_lists() {
+        // 回滚键组里常用的无修饰单键与组合键仍能正常解析。
+        assert_eq!(KeySpec::parse("pgup").unwrap(), KeySpec::plain(KeyCode::PageUp));
+        assert_eq!(KeySpec::parse("enter").unwrap(), KeySpec::plain(KeyCode::Enter));
+        assert_eq!(KeySpec::parse("shift+pgup").unwrap().modifiers, KeyModifiers::SHIFT);
+        assert!(KeySpec::parse("ctrl+alt+o").is_ok());
+        assert!(KeySpec::parse("alt+o").is_ok());
+        assert!(KeySpec::parse("ctrl+nope").is_err());
     }
 }

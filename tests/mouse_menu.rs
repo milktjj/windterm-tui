@@ -196,7 +196,7 @@ fn menu_bar_is_one_row_and_does_not_cover_status_bar() {
     assert_eq!(app.layout.menu_bar.height, 1, "菜单条只占 1 行");
     assert_eq!(app.layout.terminal.y, 1, "终端应位于菜单条下方");
     assert_eq!(app.layout.status.y, 23, "状态栏仍在最底部");
-    assert!(text.contains("Ctrl+O"), "状态栏快捷键提示保持不变");
+    assert!(text.contains("?=帮助"), "状态栏应显示单键快捷键提示");
 }
 
 #[test]

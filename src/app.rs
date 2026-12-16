@@ -16,8 +16,8 @@ use ratatui::layout::{Position, Rect};
 use regex::Regex;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
-use crate::config::{AppConfig, AuthKind, HostConfig, DEFAULT_LEADER};
-use crate::keybind::{parse_leader, parse_specs, KeySpec};
+use crate::config::{AppConfig, AuthKind, HostConfig};
+use crate::keybind::{parse_specs, KeySpec};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
@@ -420,12 +420,6 @@ pub struct App {
     pub force_redraw: bool,
     /// 终端区域尺寸（用于 resize 通知）。
     pub term_size: (u16, u16),
-    /// leader 键已按下，等待下一个按键。
-    pub leader_pending: bool,
-    /// leader 键（可配置，默认 `Ctrl+O`）。
-    pub leader: KeySpec,
-    /// leader 配置出错时的提示（已回退到默认键）。
-    pub leader_error: Option<String>,
     /// 本地回滚键组（默认 PgUp / PgDn / Home）。
     pub scrollback_keys: Vec<KeySpec>,
     /// 行滚动键组（默认 Alt+Up / Alt+Down）。
@@ -448,15 +442,6 @@ impl App {
             .unwrap_or_else(|_| Regex::new(crate::config::DEFAULT_PROMPT_PATTERN).unwrap());
         let hosts = config.hosts.clone();
         let sidebar_visible = config.general.sidebar_visible;
-
-        // leader：配置非法时回退到默认键，并给出清晰的错误提示。
-        let (leader, leader_error) = match parse_leader(&config.general.leader) {
-            Ok(spec) => (spec, None),
-            Err(e) => {
-                let fallback = parse_leader(DEFAULT_LEADER).expect("默认 leader 键一定是合法的");
-                (fallback, Some(e.to_string()))
-            }
-        };
 
         // 回滚键组：解析失败的条目被跳过，错误信息汇总到状态栏。
         let (scrollback_keys, sb_errors) = parse_specs(&config.general.scrollback_keys);
@@ -488,9 +473,6 @@ impl App {
             sftp_client: None,
             force_redraw: true,
             term_size: (80, 24),
-            leader_pending: false,
-            leader,
-            leader_error,
             scrollback_keys,
             scroll_line_keys,
             send_scrollback_to_remote,
@@ -501,20 +483,12 @@ impl App {
 
         // 配置错误在启动时就提示给用户。
         let mut errors = Vec::new();
-        if let Some(e) = &app.leader_error {
-            errors.push(e.clone());
-        }
         errors.extend(sb_errors);
         errors.extend(sl_errors);
         if !errors.is_empty() {
             app.set_status(errors.join("；"), StatusKind::Error);
         }
         app
-    }
-
-    /// leader 键的可读描述（用于界面提示与帮助）。
-    pub fn leader_label(&self) -> String {
-        self.leader.label()
     }
 
     /// 当前激活会话。
@@ -1144,18 +1118,6 @@ impl App {
             return self.handle_menu_key(key);
         }
 
-        // leader 键（可配置，默认 Ctrl+O；旧默认 Ctrl+Space 仍可通过配置启用）。
-        // 两种模式（命令 / 终端）下都可用。
-        if self.leader.matches(&key) {
-            self.leader_pending = true;
-            return Vec::new();
-        }
-
-        if self.leader_pending {
-            self.leader_pending = false;
-            return self.handle_leader_key(key);
-        }
-
         // 复制 / 粘贴：Ctrl+Shift+C/V 与 macOS 的 Command+C/V 都可以（两种模式下都可用）。
         if let Some(action) = clipboard_action(&key) {
             return vec![action];
@@ -1175,12 +1137,49 @@ impl App {
     }
 
     /// 命令模式（Vim 风格 Normal 模式）按键处理：只做本地界面操作，不发给远端。
+    ///
+    /// 原来的 leader 前缀已移除，全部全局功能改为这里的单键命令；
+    /// 命令模式下带 Ctrl / Alt / Cmd 的按键会被忽略（复制/粘贴已在外层处理，
+    /// Ctrl+O 不再被拦截，但也不在命令模式下产生动作）。
     fn handle_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        // 命令模式下不处理带 Ctrl / Alt / Cmd 的按键（leader 与复制粘贴已在外层处理）。
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Vec::new();
         }
         let mut actions = Vec::new();
+        // 全局单键命令：任意焦点都可用。
+        match key.code {
+            KeyCode::Char('?') => {
+                self.modal = Some(Modal::Help);
+                return actions;
+            }
+            KeyCode::Char('q') => {
+                self.quit = true;
+                return actions;
+            }
+            KeyCode::Char('s') => {
+                actions.push(Action::ToggleSftp);
+                return actions;
+            }
+            KeyCode::Char('b') => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.ensure_focus_visible();
+                self.force_redraw = true;
+                return actions;
+            }
+            KeyCode::Char('R') => {
+                actions.push(Action::Reconnect);
+                return actions;
+            }
+            KeyCode::Char('X') => {
+                actions.push(Action::Disconnect);
+                return actions;
+            }
+            KeyCode::Char('I') => {
+                actions.push(Action::ImportSshConfig);
+                return actions;
+            }
+            _ => {}
+        }
         match key.code {
             KeyCode::Tab => {
                 self.cycle_focus();
@@ -1240,7 +1239,7 @@ impl App {
 
     /// 终端输入（编辑）模式按键处理：按键编码后发给远端。
     ///
-    /// 例外：`Esc` 退出回命令模式（不发给远端）；leader 与复制/粘贴已在外层处理。
+    /// 例外：`Esc` 退出回命令模式（不发给远端）；复制/粘贴已在外层处理。
     fn handle_terminal_mode_key(&mut self, key: KeyEvent) -> Vec<Action> {
         let mut actions = Vec::new();
         if key.code == KeyCode::Esc {
@@ -1274,8 +1273,10 @@ impl App {
         actions
     }
 
-    /// 命令模式、焦点在终端：h/l/i/Tab/Esc 等已在外层处理，这里处理滚回与进入终端模式。
+    /// 命令模式、焦点在终端：h/l/i/Tab/Esc 等已在外层处理，这里处理回滚、
+    /// 进入终端模式，以及把 PgUp/PgDn 作为真实按键发给远端。
     fn handle_terminal_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let mut actions = Vec::new();
         match key.code {
             KeyCode::Enter => {
                 self.enter_terminal_mode();
@@ -1292,15 +1293,20 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => {
                 self.scroll_page(KeyCode::End);
             }
-            KeyCode::PageUp => {
-                self.scroll_page(KeyCode::PageUp);
-            }
-            KeyCode::PageDown => {
-                self.scroll_page(KeyCode::PageDown);
+            KeyCode::PageUp | KeyCode::PageDown => {
+                // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端
+                // （终端模式下它们默认是本地回滚键，见 README 4.2 / 4.6）。
+                let term_mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
+                if let Some(bytes) = encode_key(&key, &term_mode) {
+                    if let Some(s) = self.active_session() {
+                        let id = s.id;
+                        actions.push(Action::SendInput { session: id, bytes });
+                    }
+                }
             }
             _ => {}
         }
-        Vec::new()
+        actions
     }
 
     /// 命令模式、焦点在侧栏。
@@ -1337,6 +1343,8 @@ impl App {
             KeyCode::Char('a') => actions.push(Action::NewHost),
             KeyCode::Char('e') => actions.push(Action::EditHost),
             KeyCode::Char('d') => actions.push(Action::DeleteHost),
+            KeyCode::Char('p') => actions.push(Action::SetHostPassword),
+            KeyCode::Char('P') => actions.push(Action::SetHostKeyPassphrase),
             _ => {}
         }
         actions
@@ -1462,73 +1470,6 @@ impl App {
             }
             _ => Vec::new(),
         }
-    }
-
-    /// leader 组合键。
-    fn handle_leader_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        match key.code {
-            KeyCode::Char('h') | KeyCode::Char('H') => {
-                self.sidebar_visible = !self.sidebar_visible;
-                self.ensure_focus_visible();
-                self.force_redraw = true;
-            }
-            KeyCode::Char('s') | KeyCode::Char('S') => {
-                actions.push(Action::ToggleSftp);
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                actions.push(Action::NewHost);
-            }
-            KeyCode::Char('e') | KeyCode::Char('E') => {
-                actions.push(Action::EditHost);
-            }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
-                actions.push(Action::DeleteHost);
-            }
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                actions.push(Action::Reconnect);
-            }
-            KeyCode::Char('x') | KeyCode::Char('X') => {
-                actions.push(Action::Disconnect);
-            }
-            KeyCode::Char('q') | KeyCode::Char('Q') => {
-                self.quit = true;
-            }
-            KeyCode::Char('?') => {
-                self.modal = Some(Modal::Help);
-            }
-            KeyCode::Char('i') | KeyCode::Char('I') => {
-                actions.push(Action::ImportSshConfig);
-            }
-            KeyCode::Char('p') | KeyCode::Char('P') => {
-                actions.push(Action::SetHostPassword);
-            }
-            KeyCode::Char('k') | KeyCode::Char('K') => {
-                actions.push(Action::SetHostKeyPassphrase);
-            }
-            KeyCode::Char('f') | KeyCode::Char('F') => {
-                // 在所有可见面板间循环切换焦点（隐藏面板不参与）。
-                self.cycle_focus();
-            }
-            KeyCode::Tab => {
-                // 把真实的 Tab 发送给远端。
-                if let Some(s) = self.active_session() {
-                    actions.push(Action::SendInput { session: s.id, bytes: vec![b'\t'] });
-                }
-            }
-            KeyCode::PageUp => {
-                if let Some(s) = self.active_session() {
-                    actions.push(Action::SendInput { session: s.id, bytes: b"\x1b[5~".to_vec() });
-                }
-            }
-            KeyCode::PageDown => {
-                if let Some(s) = self.active_session() {
-                    actions.push(Action::SendInput { session: s.id, bytes: b"\x1b[6~".to_vec() });
-                }
-            }
-            _ => {}
-        }
-        actions
     }
 
     /// 按页回滚（`PgUp` / `PgDn` / `Home` / `End`）。
@@ -2230,60 +2171,145 @@ mod tests {
     }
 
     #[test]
-    fn leader_default_is_ctrl_o() {
-        let a = app();
-        assert_eq!(a.leader.code, KeyCode::Char('o'));
-        assert_eq!(a.leader.modifiers, KeyModifiers::CONTROL);
-        assert!(a.leader_error.is_none());
-        assert_eq!(a.leader_label(), "Ctrl+O");
+    fn command_mode_global_single_keys_work_from_any_focus() {
+        for focus in [Focus::Terminal, Focus::Sidebar, Focus::Sftp] {
+            let mut a = app_with_sftp();
+            a.focus = focus;
+
+            let actions = a.handle_key(ch('s'));
+            assert!(
+                matches!(actions.as_slice(), [Action::ToggleSftp]),
+                "焦点 {focus:?} 下 s 应开关 SFTP：{actions:?}"
+            );
+            let actions = a.handle_key(ch('R'));
+            assert!(
+                matches!(actions.as_slice(), [Action::Reconnect]),
+                "焦点 {focus:?} 下 R 应重连：{actions:?}"
+            );
+            let actions = a.handle_key(ch('X'));
+            assert!(
+                matches!(actions.as_slice(), [Action::Disconnect]),
+                "焦点 {focus:?} 下 X 应断开：{actions:?}"
+            );
+            let actions = a.handle_key(ch('I'));
+            assert!(
+                matches!(actions.as_slice(), [Action::ImportSshConfig]),
+                "焦点 {focus:?} 下 I 应导入 ssh config：{actions:?}"
+            );
+
+            let actions = a.handle_key(ch('?'));
+            assert!(actions.is_empty());
+            assert!(matches!(a.modal, Some(Modal::Help)), "焦点 {focus:?} 下 ? 应打开帮助");
+            a.modal = None;
+
+            assert!(a.sidebar_visible);
+            let actions = a.handle_key(ch('b'));
+            assert!(actions.is_empty());
+            assert!(!a.sidebar_visible, "焦点 {focus:?} 下 b 应隐藏侧栏");
+            a.sidebar_visible = true;
+            a.focus = focus;
+
+            let actions = a.handle_key(ch('q'));
+            assert!(actions.is_empty());
+            assert!(a.quit, "焦点 {focus:?} 下 q 应退出");
+        }
     }
 
     #[test]
-    fn leader_toggles_sidebar() {
+    fn sidebar_single_keys_for_host_management() {
         let mut a = app();
-        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        assert!(a.leader_pending);
-        a.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
-        assert!(!a.sidebar_visible);
+        a.focus = Focus::Sidebar;
+        let actions = a.handle_key(ch('a'));
+        assert!(matches!(actions.as_slice(), [Action::NewHost]), "{actions:?}");
+        let actions = a.handle_key(ch('e'));
+        assert!(matches!(actions.as_slice(), [Action::EditHost]), "{actions:?}");
+        let actions = a.handle_key(ch('d'));
+        assert!(matches!(actions.as_slice(), [Action::DeleteHost]), "{actions:?}");
+        let actions = a.handle_key(ch('p'));
+        assert!(matches!(actions.as_slice(), [Action::SetHostPassword]), "{actions:?}");
+        let actions = a.handle_key(ch('P'));
+        assert!(matches!(actions.as_slice(), [Action::SetHostKeyPassphrase]), "{actions:?}");
+        // j/k 仍是列表选择，不与新单键冲突。
+        assert_eq!(a.selected_host, 0);
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_host, 1);
+        a.handle_key(ch('k'));
+        assert_eq!(a.selected_host, 0);
     }
 
     #[test]
-    fn leader_q_quits() {
+    fn host_management_keys_do_not_hijack_other_focuses_or_sftp_keys() {
+        // 终端焦点下 a/e/d/p/P 不触发主机管理动作。
         let mut a = app();
-        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        a.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        a.focus = Focus::Terminal;
+        for c in ['a', 'e', 'd', 'p', 'P'] {
+            let actions = a.handle_key(ch(c));
+            assert!(actions.is_empty(), "终端焦点下 {c} 不应产生动作：{actions:?}");
+        }
+
+        // SFTP 焦点下同名键保持 SFTP 原有语义。
+        let mut s = app_with_sftp();
+        s.focus = Focus::Sftp;
+        let actions = s.handle_key(ch('d'));
+        assert!(matches!(actions.as_slice(), [Action::SftpDownload { session: 7, .. }]), "{actions:?}");
+        let actions = s.handle_key(ch('x'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRemove { session: 7 }]), "{actions:?}");
+        let actions = s.handle_key(ch('r'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRename { session: 7 }]), "{actions:?}");
+        let actions = s.handle_key(ch('h'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]), "{actions:?}");
+        assert!(s.sftp.as_ref().unwrap().show_hidden);
+        assert_eq!(s.focus, Focus::Sftp, "SFTP 焦点下 h 仍切换隐藏文件而不是移动焦点");
+        let actions = s.handle_key(ch('p'));
+        assert!(actions.is_empty(), "SFTP 焦点下 p 不应触发 SetHostPassword：{actions:?}");
+        let actions = s.handle_key(ch('P'));
+        assert!(actions.is_empty(), "SFTP 焦点下 P 不应触发 SetHostKeyPassphrase：{actions:?}");
+        // 大写全局键在 SFTP 下可用，小写 r/x 仍保留 SFTP 语义。
+        let actions = s.handle_key(ch('R'));
+        assert!(matches!(actions.as_slice(), [Action::Reconnect]), "{actions:?}");
+        let actions = s.handle_key(ch('X'));
+        assert!(matches!(actions.as_slice(), [Action::Disconnect]), "{actions:?}");
+        let actions = s.handle_key(ch('I'));
+        assert!(matches!(actions.as_slice(), [Action::ImportSshConfig]), "{actions:?}");
+    }
+
+    #[test]
+    fn ctrl_o_is_no_longer_leader_in_command_mode() {
+        let mut a = app();
+        let actions = a.handle_key(ctrl('o'));
+        assert!(actions.is_empty(), "命令模式 Ctrl+O 应被忽略：{actions:?}");
+        assert!(a.sidebar_visible);
+        assert_eq!(a.focus, Focus::Terminal);
+        assert_eq!(a.mode, Mode::Command);
+        // 没有 pending 状态残留：b 直接切换侧栏。
+        let actions = a.handle_key(ch('b'));
+        assert!(actions.is_empty());
+        assert!(!a.sidebar_visible, "b 应直接切换侧栏");
+    }
+
+    #[test]
+    fn old_leader_sequences_no_longer_apply() {
+        let mut a = app();
+        // 旧 Ctrl+O → n 不再打开新建主机；q 是命令模式全局单键退出。
+        let actions = a.handle_key(ctrl('o'));
+        assert!(actions.is_empty());
+        let actions = a.handle_key(ch('n'));
+        assert!(actions.is_empty(), "旧 leader n 不应再触发 NewHost：{actions:?}");
+        assert!(!a.quit);
+        a.handle_key(ch('q'));
         assert!(a.quit);
     }
 
     #[test]
-    fn old_default_leader_is_still_configurable() {
-        let mut cfg = AppConfig::default();
-        cfg.general.leader = "ctrl+space".to_string();
+    fn app_loads_config_with_legacy_leader_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[general]\nleader = \"ctrl+o\"\nsidebar_visible = true\n").unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
         let mut a = app_with(cfg);
-        assert_eq!(a.leader.code, KeyCode::Char(' '));
-        // 旧默认（Ctrl+空格）依然能触发 leader。
-        a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
-        assert!(a.leader_pending);
-        a.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(a.status.is_none(), "旧 leader 配置不应产生启动错误提示：{:?}", a.status);
+        a.handle_key(ch('b'));
         assert!(!a.sidebar_visible);
-        // 换成新默认之后，Ctrl+空格不再是 leader。
-        let mut a = app();
-        a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
-        assert!(!a.leader_pending);
-    }
-
-    #[test]
-    fn invalid_leader_falls_back_to_default_with_error() {
-        let mut cfg = AppConfig::default();
-        cfg.general.leader = "alt+o".to_string();
-        let a = app_with(cfg);
-        // 回退到默认键。
-        assert_eq!(a.leader.code, KeyCode::Char('o'));
-        assert_eq!(a.leader.modifiers, KeyModifiers::CONTROL);
-        // 并给出清晰的错误提示。
-        let err = a.leader_error.clone().expect("应该有错误提示");
-        assert!(err.contains("无效的按键配置"), "{err}");
-        assert!(err.contains("必须带 Ctrl"), "{err}");
     }
 
     #[test]
@@ -2414,7 +2440,8 @@ mod tests {
     #[test]
     fn scrollback_key_is_consumed_locally_by_default() {
         let mut a = app();
-        // 没有会话时不产生任何动作（键被本地消费了）。
+        a.mode = Mode::Terminal;
+        // 终端模式下 PgUp 属于本地回滚键，不产生转发给远端的动作。
         let actions = a.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
         assert!(actions.is_empty());
     }
@@ -2789,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn current_focus_cycle_tab_shift_tab_and_leader_f_include_sidebar() {
+    fn current_focus_cycle_tab_shift_tab_include_sidebar() {
         // sidebar + terminal（SFTP 隐藏）
         let mut a = app();
         a.handle_key(key(KeyCode::Tab));
@@ -2816,13 +2843,6 @@ mod tests {
         assert_eq!(a.focus, Focus::Sidebar);
         a.handle_key(key(KeyCode::BackTab));
         assert_eq!(a.focus, Focus::Terminal);
-
-        // leader f 同样走统一循环，不再跳过侧栏
-        a.sftp_visible = true;
-        a.focus = Focus::Terminal;
-        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        a.handle_key(ch('f'));
-        assert_eq!(a.focus, Focus::Sidebar);
     }
 
     #[test]
@@ -2916,12 +2936,22 @@ mod tests {
     }
 
     #[test]
-    fn leader_and_clipboard_work_in_terminal_mode() {
+    fn terminal_mode_ctrl_o_and_clipboard_work() {
         let mut a = app();
         a.mode = Mode::Terminal;
-        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        a.handle_key(ch('h'));
-        assert!(!a.sidebar_visible, "终端模式下 leader 快捷键仍应可用");
+        // 终端模式下 Ctrl+O 不再被拦截为 leader，也不改动界面状态；没有会话时不产生动作。
+        let actions = a.handle_key(ctrl('o'));
+        assert!(actions.is_empty());
+        assert!(a.sidebar_visible);
+        assert_eq!(a.mode, Mode::Terminal);
+        // 终端模式单键字母不应触发命令模式全局命令。
+        let actions = a.handle_key(ch('q'));
+        assert!(actions.is_empty());
+        assert!(!a.quit);
+        let actions = a.handle_key(ch('b'));
+        assert!(actions.is_empty());
+        assert!(a.sidebar_visible);
+        // 复制 / 粘贴在终端模式下仍可用。
         let actions =
             a.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
         assert!(matches!(actions.as_slice(), [Action::CopySelection]));

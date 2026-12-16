@@ -185,7 +185,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let modal = app.modal.take();
     if let Some(ref m) = modal {
-        layout.modal = Some(draw_modal(frame, m, area, &app.leader_label()));
+        layout.modal = Some(draw_modal(frame, m, area));
     } else {
         layout.modal = None;
     }
@@ -271,7 +271,7 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
             )),
             Line::from(""),
             Line::from("右侧是主机列表：双击或选中后按 Enter 连接。"),
-            Line::from(format!("按 {} 然后按 ? 查看完整快捷键。", app.leader_label())),
+            Line::from("按 ? 查看全部命令模式单键快捷键。"),
         ];
         let p = Paragraph::new(text).wrap(Wrap { trim: false });
         frame.render_widget(p, area);
@@ -339,7 +339,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default();
     if app.hosts.is_empty() {
         frame.render_widget(
-            Paragraph::new(format!("暂无主机\n按 {} n 添加", app.leader_label()))
+            Paragraph::new("暂无主机\n侧栏焦点按 a 新建（? 帮助）")
                 .style(Style::default().fg(Color::DarkGray)),
             inner,
         );
@@ -440,19 +440,25 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(status.text.clone(), Style::default().fg(color)));
     }
 
-    let hint = format!(" {}=leader  ?=帮助 ", app.leader_label());
+    let used: u16 = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16).sum();
+    let full_hint = " ?=帮助  b=侧栏  s=SFTP  q=退出 ";
+    let compact_hint = " ?=帮助 ";
+    let hint = if area.width > 90 && used + UnicodeWidthStr::width(full_hint) as u16 + 2 <= area.width {
+        Some(full_hint)
+    } else if area.width > 90 && used + UnicodeWidthStr::width(compact_hint) as u16 + 2 <= area.width {
+        Some(compact_hint)
+    } else {
+        None
+    };
+
     let line = Line::from(spans);
     let p = Paragraph::new(line).style(Style::default().bg(Color::Rgb(24, 24, 24)));
     frame.render_widget(p, area);
 
-    // 右侧提示（如果空间足够）。
-    if area.width > 90 {
-        let hint_area = Rect {
-            x: area.x + area.width - hint.chars().count() as u16 - 1,
-            y: area.y,
-            width: hint.chars().count() as u16 + 1,
-            height: 1,
-        };
+    // 右侧提示（只有在不与左侧状态内容重叠、且空间足够时才绘制）。
+    if let Some(hint) = hint {
+        let hint_w = UnicodeWidthStr::width(hint) as u16;
+        let hint_area = Rect { x: area.x + area.width - hint_w - 1, y: area.y, width: hint_w + 1, height: 1 };
         if hint_area.x > area.x {
             frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), hint_area);
         }
@@ -460,7 +466,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// 绘制模态框，并返回按钮 / 行等可点击区域的命中矩形。
-fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) -> ModalLayout {
+fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
     let mut buttons: Vec<(&'static str, ModalButton)> = Vec::new();
     let (title, lines) = match modal {
         Modal::MasterPassword(m) => (
@@ -558,51 +564,39 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) -> Mod
         }
         Modal::Help => {
             buttons.push(("关闭", ModalButton::Close));
+            let header = |text: &str| {
+                Line::from(Span::styled(
+                    text.to_string(),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ))
+            };
             let lines = vec![
-                Line::from(Span::styled(
-                    format!("全局快捷键（{leader} 为 leader 键，可在 config.toml 里改）"),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(format!("  {leader} h/s/f：侧栏开关 / SFTP 开关 / 切换焦点")),
-                Line::from(format!("  {leader} n/e/d：新建 / 编辑 / 删除主机")),
-                Line::from(format!("  {leader} i/p/k：导入 ssh config / 登录密码 / 私钥口令")),
-                Line::from(format!("  {leader} r/x/q/?：重连 / 断开 / 退出 / 显示帮助")),
-                Line::from(format!("  {leader} Tab：发送真实 Tab；{leader} PgUp/PgDn：发远端")),
-                Line::from(Span::styled(
-                    "模式与焦点",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
+                header("全局快捷键（命令模式单键，任意焦点，无需前缀键）"),
+                Line::from("  ? 帮助   q 退出   b 开关侧栏   s 开关 SFTP"),
+                Line::from("  R 重连   X 断开   I 导入 ~/.ssh/config"),
+                Line::from("  [ / ] 上一个/下一个会话   Esc 发送原始 0x1b"),
+                Line::from("  Tab / Shift+Tab、h/l、←/→：在可见面板间切换焦点"),
+                Line::from("  Ctrl+Shift+C/V 或 Cmd+C/V 复制/粘贴（两种模式通用）"),
+                header("模式与焦点"),
                 Line::from("  默认启动在「命令」模式：按键只操作界面，不发给远端"),
                 Line::from("  命令模式 i 或终端焦点下 Enter → 进入「终端」模式"),
                 Line::from("  终端模式按键发给远端；Esc 退出回命令模式（不发给远端）"),
-                Line::from("  向远端发真正的 ESC：在命令模式按 Esc（发送 0x1b）"),
-                Line::from("  Tab / Shift+Tab：在可见面板间循环切换焦点（命令模式）"),
-                Line::from("  h / l 或 ←/→：在可见面板间移动焦点（命令模式）"),
                 Line::from("  j / k：列表上下移动；终端焦点时按行回滚；g/G 顶/底"),
-                Line::from("  [ / ]：上一个 / 下一个会话（命令模式）"),
-                Line::from(Span::styled(
-                    "终端模式",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
-                Line::from("  PgUp/PgDn 本地回滚（可配置）；Home 回最早；Alt+↑↓ 按行"),
-                Line::from("  Ctrl+Shift+C/V 或 Cmd+C/V 复制/粘贴；鼠标拖选与滚轮"),
-                Line::from(Span::styled(
-                    "侧栏（命令模式）",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
-                Line::from("  j/k/↑↓/g/G 选择，Enter 连接，a 新增，e 编辑，d 删除"),
-                Line::from(Span::styled(
-                    "SFTP（命令模式）",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
+                Line::from("  命令模式终端焦点 PgUp/PgDn 直接发给远端；Home/End 本地回滚"),
+                header("侧栏（命令模式）"),
+                Line::from("  j/k/↑↓/g/G 选择，Enter 连接"),
+                Line::from("  a 新建，e 编辑，d 删除，p 设置登录密码，P 设置私钥口令"),
+                header("SFTP（命令模式）"),
                 Line::from("  Enter 进入/下载  u 上传  d 下载  n 新建目录  r 重命名"),
                 Line::from("  x 删除  h 隐藏文件  f 刷新  . 或 Backspace 上一级"),
-                Line::from(Span::styled(
-                    "鼠标菜单与弹窗",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
+                Line::from("  l / → / Tab 切离（h 仍是隐藏文件开关）"),
+                header("终端模式"),
+                Line::from("  Tab 发送真实 Tab；PgUp/PgDn/Home 本地回滚（可配置）"),
+                Line::from("  Alt+↑↓ 按行回滚；鼠标拖选与滚轮"),
+                header("鼠标菜单与弹窗"),
                 Line::from("  顶部菜单条单击展开；右键或 Ctrl+单击 主机/SFTP 行"),
                 Line::from("  弹窗按钮/行可点击；主机编辑 Esc 先退出编辑，再按取消"),
+                Line::from("  删除主机 / 删除文件 / 断开连接均有确认框"),
             ];
             (" 帮助 ".to_string(), lines)
         }

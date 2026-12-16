@@ -75,18 +75,23 @@ fn status_bar_shows_host_and_shortcut_hint() {
     let buf = render(&mut app, 120, 24);
     let text = lines(&buf).join("\n");
     assert!(text.contains("主机"), "状态栏缺少主机信息：\n{text}");
-    assert!(text.contains("Ctrl+O"), "状态栏缺少快捷键提示：\n{text}");
+    assert!(text.contains("?=帮助"), "状态栏缺少单键快捷键提示：\n{text}");
+    assert!(text.contains("b=侧栏"), "状态栏缺少侧栏单键提示：\n{text}");
     assert!(text.contains("离线"), "状态栏缺少连接状态：\n{text}");
 }
 
 #[test]
-fn status_bar_shows_configured_leader() {
-    let mut cfg = AppConfig::default();
-    cfg.general.leader = "ctrl+space".to_string();
+fn legacy_leader_config_still_loads_and_shows_single_key_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[general]\nleader = \"ctrl+space\"\nsidebar_visible = true\n").unwrap();
+    let cfg = AppConfig::load(&path).expect("旧配置带 leader 字段仍应能加载");
     let mut app = App::new(cfg, None);
     let buf = render(&mut app, 120, 24);
     let text = lines(&buf).join("\n");
-    assert!(text.contains("Ctrl+Space"), "状态栏没有显示配置里的 leader：\n{text}");
+    assert!(text.contains("?=帮助"), "状态栏应显示新的单键提示：\n{text}");
+    assert!(!text.contains("leader"), "界面上不应再出现 leader 提示：\n{text}");
+    assert!(app.status.is_none(), "旧配置里的 leader 字段不应产生错误提示");
 }
 
 #[test]
@@ -139,12 +144,18 @@ fn help_modal_renders_shortcut_list() {
     app.modal = Some(Modal::Help);
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
-    assert!(text.contains("Ctrl+O"), "帮助里没有 leader 键说明：\n{text}");
+    assert!(text.contains("q 退出"), "帮助里没有退出单键说明：\n{text}");
+    assert!(text.contains("b 开关侧栏"), "帮助里没有侧栏单键说明：\n{text}");
+    assert!(text.contains("s 开关 SFTP"), "帮助里没有 SFTP 单键说明：\n{text}");
+    assert!(text.contains("p 设置登录密码"), "帮助里没有登录密码单键说明：\n{text}");
+    assert!(text.contains("P 设置私钥口令"), "帮助里没有私钥口令单键说明：\n{text}");
+    assert!(!text.contains("leader"), "帮助里不应再出现 leader 说明：\n{text}");
     assert!(text.contains("PgUp"), "帮助里没有回滚说明：\n{text}");
     assert!(text.contains("SFTP"), "帮助里没有 SFTP 说明：\n{text}");
     assert!(text.contains("Cmd+C"), "帮助里没有 macOS 复制说明：\n{text}");
     // 帮助内容不能被裁掉（最后一行也要能看到）。
-    assert!(text.contains("上一级"), "帮助的最后一行被裁掉了：\n{text}");
+    assert!(text.contains("确认框"), "帮助的最后一行被裁掉了：\n{text}");
+    assert!(text.contains("上一级"), "帮助内容被裁掉了：\n{text}");
 }
 
 #[test]
@@ -211,10 +222,12 @@ fn sidebar_can_be_folded() {
     let mut app = app_with_hosts();
     let _ = render(&mut app, 100, 24);
     assert!(app.layout.sidebar.is_some());
-    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
     let _ = render(&mut app, 100, 24);
     assert!(app.layout.sidebar.is_none(), "侧栏应当被折叠");
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    let _ = render(&mut app, 100, 24);
+    assert!(app.layout.sidebar.is_some(), "再按 b 应重新显示侧栏");
 }
 
 #[test]
@@ -344,12 +357,50 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     assert!(actions.is_empty(), "终端模式 Esc 不应发送：{actions:?}");
     assert_eq!(app.mode, Mode::Command);
 
-    // 终端模式下 leader 仍可用。
+    // 终端模式 Ctrl+O 不再被拦截为 leader，而是作为 0x0f 发给远端。
     app.mode = Mode::Terminal;
-    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
-    assert!(!app.sidebar_visible, "终端模式 leader h 应折叠侧栏");
-    app.sidebar_visible = true;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::SendInput { session, bytes }] if *session == session_id && bytes == &[0x0f]
+        ),
+        "终端模式 Ctrl+O 应发送 0x0f：{actions:?}"
+    );
+    assert!(app.sidebar_visible, "终端模式 Ctrl+O 不应切换侧栏");
+    assert_eq!(app.mode, Mode::Terminal);
+
+    app.mode = Mode::Command;
+    app.focus = Focus::Terminal;
+    // 命令模式 Ctrl+O 被忽略，不进入任何 pending 状态。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(actions.is_empty(), "命令模式 Ctrl+O 不应产生动作：{actions:?}");
+    assert!(app.sidebar_visible);
+    // 命令模式单键 b 开关侧栏。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(!app.sidebar_visible, "命令模式 b 应折叠侧栏");
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert!(app.sidebar_visible, "再按 b 应恢复侧栏");
+
+    // 命令模式、终端焦点下 PgUp/PgDn 直接发给远端（真实按键序列）。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"\x1b[5~"
+        ),
+        "命令模式 PgUp 应发送 ESC[5~：{actions:?}"
+    );
+    let actions = app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"\x1b[6~"
+        ),
+        "命令模式 PgDn 应发送 ESC[6~：{actions:?}"
+    );
+    assert_eq!(app.sessions[0].term.display_offset(), 0, "命令模式 PgUp/PgDn 不应触发本地回滚");
 
     // 命令模式、终端焦点下 j/k/g/G 本地回滚。
     app.mode = Mode::Command;
@@ -360,6 +411,14 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     }
     app.sessions[0].term.feed(&data);
     assert_eq!(app.sessions[0].term.display_offset(), 0);
+
+    // 终端模式下 PgUp/PgDn 仍默认是本地回滚键（不发给远端），与命令模式终端焦点的行为区分。
+    app.mode = Mode::Terminal;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert!(actions.is_empty(), "终端模式 PgUp 应本地消费：{actions:?}");
+    assert!(app.sessions[0].term.display_offset() > 0, "终端模式 PgUp 应向上回滚");
+    app.sessions[0].term.scroll_to_bottom();
+    app.mode = Mode::Command;
     app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
     assert!(app.sessions[0].term.display_offset() > 0, "命令模式 k 应向上回滚");
     let after_k = app.sessions[0].term.display_offset();
