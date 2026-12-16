@@ -6,6 +6,7 @@
 //! * 普通字符按 UTF-8 编码；
 //! * `Ctrl+字母` 编码为 C0 控制码（`Ctrl+A` → `0x01`）；
 //! * `Alt+键` 前置 `ESC`；
+//! * `Command（SUPER）` 组合**不会**转发给远端（留给本地应用，例如复制 / 粘贴）；
 //! * 方向键在 **application cursor mode**（`DECCKM`）下使用 `SS3`（`ESC O A`），
 //!   否则使用 CSI（`ESC [ A`）；
 //! * `Home` / `End` 在 **application keypad mode** 下同样使用 `SS3`。
@@ -16,7 +17,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// 把一个按键事件编码为要发送给远端的字节序列。
 ///
 /// 返回 `None` 表示该按键不应被转发（例如未处理的按键）。
+///
+/// **Command（macOS 的 `Cmd` / Windows 键）组合不会转发给远端**：
+/// 它们留给本地应用处理（复制 / 粘贴等），否则 `Cmd+C` 会被远端当成 `Ctrl+C`
+/// 甚至插入一段乱码。
 pub fn encode_key(event: &KeyEvent, mode: &TermMode) -> Option<Vec<u8>> {
+    // Command / Cmd 组合保留给本地应用。
+    if event.modifiers.contains(KeyModifiers::SUPER) {
+        return None;
+    }
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
     let alt = event.modifiers.contains(KeyModifiers::ALT);
 
@@ -109,6 +118,18 @@ pub fn bracketed_paste(text: &str) -> Vec<u8> {
     out.extend_from_slice(text.as_bytes());
     out.extend_from_slice(BRACKETED_PASTE_END);
     out
+}
+
+/// 按远端的终端模式编码一段粘贴文本。
+///
+/// 远端开启了 bracketed paste（`DECSET 2004`）时用 `ESC[200~ … ESC[201~` 包裹，
+/// 否则直接发送原始文本（有些程序收到标记会显示出来）。
+pub fn encode_paste_for_mode(text: &str, mode: &TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        bracketed_paste(text)
+    } else {
+        text.as_bytes().to_vec()
+    }
 }
 
 /// 应用光标模式下方向键的字节序列（供测试与文档引用）。
@@ -223,5 +244,22 @@ mod tests {
     fn bracketed_paste_wraps_text() {
         let out = bracketed_paste("hi");
         assert_eq!(out, b"\x1b[200~hi\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn paste_is_wrapped_only_when_remote_enables_it() {
+        let plain = TermMode::default();
+        assert_eq!(encode_paste_for_mode("hi", &plain), b"hi".to_vec());
+        let bracketed = TermMode::BRACKETED_PASTE;
+        assert_eq!(encode_paste_for_mode("hi", &bracketed), b"\x1b[200~hi\x1b[201~".to_vec());
+    }
+
+    /// macOS 的 Command 键（SUPER）不能被当成普通输入发给远端。
+    #[test]
+    fn super_combos_are_not_forwarded() {
+        let m = KeyModifiers::SUPER;
+        assert_eq!(encode_key(&key_mod(KeyCode::Char('c'), m), &TermMode::default()), None);
+        assert_eq!(encode_key(&key_mod(KeyCode::Char('v'), m), &TermMode::default()), None);
+        assert_eq!(encode_key(&key_mod(KeyCode::Up, m), &TermMode::default()), None);
     }
 }

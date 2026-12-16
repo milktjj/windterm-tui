@@ -95,6 +95,18 @@ password_prompt_pattern = "(?i)(password|passphrase|密码|口令).*[:：]\\s*$"
 show_hidden_files = false
 scrolling_history = 10000
 
+# 全局快捷键的前缀键（leader）。默认 ctrl+o；旧默认 ctrl+space 仍然可用。
+leader = "ctrl+o"
+
+# 本地回滚键组：这些键只做本地回滚查看，默认不发给远端。
+scrollback_keys = ["pgup", "pgdn", "home"]
+
+# 行滚动键组：MacBook 没有 PgUp/PgDn 时用来按行滚动。
+scroll_line_keys = ["alt+up", "alt+down"]
+
+# 是否把上面的回滚键同时发给远端（false = 只在本地回滚）。
+send_scrollback_to_remote = false
+
 [known_hosts]
 "10.0.0.1:22" = "SHA256:xxxxxx"
 
@@ -111,6 +123,22 @@ key_passphrase_ref = "alpha"
 note = "生产机"
 ```
 
+### 按键配置语法
+
+`leader` / `scrollback_keys` / `scroll_line_keys` 都用同一套语法：
+
+```
+<修饰键>+<主键>
+```
+
+* 修饰键：`ctrl` / `control`、`alt` / `opt` / `option`、`shift`、`super` / `cmd` / `command` / `meta`，可组合；
+* 主键：单个字母（`o`）、`space`、或功能键名（`up` `down` `left` `right` `home` `end` `pgup` `pgdn` `enter` `tab` `esc` `backspace` `insert` `delete` `f1`–`f12`）；
+* **字母不区分大小写**：`"CTRL+O"` 与 `"ctrl+o"` 等价；
+* `leader` 只允许 `Ctrl+某键`（例如 `ctrl+o`、`ctrl+space`、`ctrl+b`）。
+
+配置非法时**回退到默认值**（leader 回退为 `ctrl+o`），并在状态栏给出明确的错误提示，
+不会导致程序无法启动；回滚键组里非法的条目会被跳过，其余条目照常生效。
+
 ### 凭据库
 
 * 首次启动会提示 **设置主密码**（直接回车 = 不启用凭据库）。
@@ -125,10 +153,10 @@ note = "生产机"
 
 | 区域 | 说明 |
 | --- | --- |
-| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状） |
-| 右侧侧栏 | 主机列表。`●` 表示该主机已有活动会话。`Ctrl+空格 h` 折叠/展开 |
-| SFTP 面板 | 位于终端区下方，`Ctrl+空格 s` 开关。与终端**复用同一条 SSH 连接**（另开 `sftp` 子系统通道） |
-| 状态栏 | 当前主机 / 连接状态 / 当前目录 / 焦点 / 最近一条消息 / 快捷键提示 |
+| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状）。支持**鼠标拖选文本**（选区高亮） |
+| 右侧侧栏 | 主机列表。`●` 表示该主机已有活动会话。`<leader> h` 折叠/展开 |
+| SFTP 面板 | 位于终端区下方，`<leader> s` 开关。与终端**复用同一条 SSH 连接**（另开 `sftp` 子系统通道） |
+| 状态栏 | 当前主机 / 连接状态 / 当前目录 / 焦点 / 最近一条消息 / 快捷键提示（提示里显示**当前生效的 leader**） |
 | 模态框 | 主密码、凭据列表、主机编辑、确认框、文本输入、帮助 |
 
 ---
@@ -137,42 +165,53 @@ note = "生产机"
 
 ### 4.1 leader 键
 
-全局快捷键统一挂在 **leader 键 = `Ctrl+空格`** 之后。
-leader 键本身**不会**被转发到远端；按下 leader 后如果紧跟的键不是有效命令，该键会被丢弃（不会误发给远端）。
+全局快捷键统一挂在 **leader 键**之后。
+
+* **默认 leader = `Ctrl+O`**（macOS 上 `Ctrl+空格` 常常被输入法 / 系统快捷键占用，`Ctrl+O` 更安全）；
+* leader 键**可以在 `config.toml` 里改**（`[general] leader = "..."`），旧默认 `Ctrl+空格` 仍然可用：
+  `leader = "ctrl+space"`；
+* leader 键本身**不会**被转发到远端；按下 leader 后如果紧跟的键不是有效命令，该键会被丢弃（不会误发给远端）。
+
+下表里的 `<leader>` 代表**当前配置生效的** leader 键（默认 `Ctrl+O`）：
 
 | 组合 | 功能 |
 | --- | --- |
-| `Ctrl+空格 h` | 显示 / 隐藏主机侧栏 |
-| `Ctrl+空格 s` | 显示 / 隐藏 SFTP 浏览器 |
-| `Ctrl+空格 f` | 切换焦点（终端 → 侧栏 → SFTP → 终端） |
-| `Ctrl+空格 n` | 新建主机 |
-| `Ctrl+空格 e` | 编辑当前选中的主机 |
-| `Ctrl+空格 d` | 删除当前选中的主机（带确认框） |
-| `Ctrl+空格 i` | 导入 `~/.ssh/config` |
-| `Ctrl+空格 p` | 设置当前主机的**登录密码**（加密存入凭据库） |
-| `Ctrl+空格 k` | 设置当前主机的**私钥口令**（加密存入凭据库） |
-| `Ctrl+空格 r` | 重连当前会话 |
-| `Ctrl+空格 x` | 断开当前会话 |
-| `Ctrl+空格 q` | 退出程序 |
-| `Ctrl+空格 ?` | 显示帮助 |
-| `Ctrl+空格 Tab` | 把**真实的 Tab** 发送给远端 |
-| `Ctrl+空格 PgUp/PgDn` | 把**真实的 PgUp/PgDn** 发送给远端 |
+| `<leader> h` | 显示 / 隐藏主机侧栏 |
+| `<leader> s` | 显示 / 隐藏 SFTP 浏览器 |
+| `<leader> f` | 切换焦点（终端 → 侧栏 → SFTP → 终端） |
+| `<leader> n` | 新建主机 |
+| `<leader> e` | 编辑当前选中的主机 |
+| `<leader> d` | 删除当前选中的主机（带确认框） |
+| `<leader> i` | 导入 `~/.ssh/config` |
+| `<leader> p` | 设置当前主机的**登录密码**（加密存入凭据库） |
+| `<leader> k` | 设置当前主机的**私钥口令**（加密存入凭据库） |
+| `<leader> r` | 重连当前会话 |
+| `<leader> x` | 断开当前会话 |
+| `<leader> q` | 退出程序 |
+| `<leader> ?` | 显示帮助 |
+| `<leader> Tab` | 把**真实的 Tab** 发送给远端 |
+| `<leader> PgUp/PgDn` | 把**真实的 PgUp/PgDn** 发送给远端 |
 
 ### 4.2 终端焦点（默认）
 
 | 按键 | 功能 |
 | --- | --- |
 | 普通字符 / `Ctrl+字母` / `Alt+键` | 按 VT 规则编码后发送给远端（方向键会遵循远端的 application cursor mode） |
-| `Enter` `Tab` `Backspace` `Esc` `Home` `End` `Insert` `Delete` `F1`–`F12` `PgUp` `PgDn` | 编码后发送给远端（`PgUp`/`PgDn`/`Home` 见下方说明） |
-| `PgUp` / `PgDn` | **本地回滚查看**（10 行 / 页），不发给远端 |
-| `Home` | 回滚到最早（100000 行） |
-| `Tab` / `Shift+Tab` | 切换到下一个 / 上一个会话（**不会**发给远端；需要发送真实 Tab 用 `Ctrl+空格 Tab`） |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制 / 粘贴（粘贴使用 bracketed paste 标记） |
+| `Enter` `Tab` `Backspace` `Esc` `End` `Insert` `Delete` `F1`–`F12` | 编码后发送给远端 |
+| `PgUp` / `PgDn` | **本地回滚查看**（10 行 / 页），默认不发给远端（键组可配置，见 4.6） |
+| `Home` | 回滚到最早（100000 行），默认不发给远端 |
+| `Alt+↑` / `Alt+↓` | **按行回滚**（MacBook 没有 `PgUp`/`PgDn` 时用），键组可配置 |
+| `Tab` / `Shift+Tab` | 切换到下一个 / 上一个会话（**不会**发给远端；需要发送真实 Tab 用 `<leader> Tab`） |
+| `Ctrl+Shift+C` | 复制选区文本到剪贴板 |
+| `Ctrl+Shift+V` | 从剪贴板粘贴（远端开了 bracketed paste 时带标记） |
+| `Cmd+C` / `Cmd+V` | 同上（macOS 的 Command 键；见 4.7） |
+| 鼠标左键拖动 | 在终端区域**拖选文本**（选区高亮显示） |
 | 鼠标滚轮 | 本地回滚查看 |
 | 鼠标双击主机 | 连接该主机（500 ms 内两次按下算双击） |
 
-> **取舍说明**：`PgUp` / `PgDn` / `Home` 被占用为本地回滚键，这是为了满足“回滚查看”的需求。
-> 如果远端程序（如 `less`）需要这些键，请用 `Ctrl+空格 PgUp/PgDn` 发送真实按键。
+> **取舍说明**：`PgUp` / `PgDn` / `Home` 默认被占用为本地回滚键。
+> 如果远端程序（如 `less`）需要这些键，可以用 `<leader> PgUp/PgDn` 发送真实按键，
+> 或把 `[general] send_scrollback_to_remote` 设为 `true`（既本地回滚、也发给远端）。
 
 ### 4.3 侧栏焦点
 
@@ -198,6 +237,48 @@ leader 键本身**不会**被转发到远端；按下 leader 后如果紧跟的�
 * 凭据列表：`↑`/`↓` 选择，`Enter` 确认，`Esc` 取消。
 * 主机编辑：`↑`/`↓` 选字段，`Enter` 编辑（认证方式字段按 `Enter` 循环切换），`Ctrl+S` 保存，`Esc` 取消。
 * 文本输入：直接输入，`Enter` 提交，`Esc` 取消。
+
+### 4.6 可配置的回滚键
+
+回滚键分两组，都在 `[general]` 里配置：
+
+```toml
+[general]
+# 页级回滚键组（默认）：PgUp / PgDn / Home
+scrollback_keys = ["pgup", "pgdn", "home"]
+
+# 行滚动键组（默认）：Alt+↑ / Alt+↓（MacBook 没有 PgUp/PgDn 时用）
+scroll_line_keys = ["alt+up", "alt+down"]
+
+# true = 这些键既做本地回滚、也发给远端（例如让 less / vim 也能用 PgUp）
+send_scrollback_to_remote = false
+```
+
+行为约定：
+
+* 命中 `scrollback_keys` 的键 → **按页**回滚（`PgUp`/`PgDn` = 10 行，`Home` = 回到最早，`End` = 回到最新）；
+* 命中 `scroll_line_keys` 的键 → **按行**回滚（1 行）；
+* 同一组里页级优先于行级；
+* 组里的键**不发给远端**（除非 `send_scrollback_to_remote = true`）；
+* 组里的键只写**键名**即可（`pgup` / `home` / `up` / `down`），也可以带修饰键（`alt+up`、`shift+pgup`）；
+* 非法条目会被跳过，并在状态栏提示错误，其余条目照常生效；
+* 想让某个键回到“发给远端”的行为，把它从两组里删掉即可。
+
+### 4.7 macOS 说明
+
+macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
+
+| 主题 | 说明 |
+| --- | --- |
+| **leader 键** | 默认用 `Ctrl+O` 而不是 `Ctrl+空格`：`Ctrl+空格` 在 macOS 上被输入法 / 系统键盘导航占用，常常按不到。想用旧默认就写 `leader = "ctrl+space"` |
+| **复制 / 粘贴** | `Cmd+C` / `Cmd+V` 都会接到 windterm-tui 的复制 / 粘贴；但**外层终端（Terminal.app、iTerm2 等）可能先截走 `Cmd+C`/`Cmd+V`**（Terminal.app 里 `Cmd+C` 是发 `SIGINT`）。被截走时请改用 `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| **剪贴板依赖** | macOS 用系统的 `pbcopy` / `pbpaste`（macOS 自带，无需安装）。命令不存在时会退回到 **OSC 52**（把转义序列交给外层终端写入剪贴板），粘贴则没有等价方案，会明确提示“剪贴板不可用” |
+| **Option / Alt** | `Option+键` 仍然是 **ESC 前缀**编码（`Option+B` → `ESC b`），和 Linux 的 Alt 一致。注意 macOS 终端可能把 `Option+字母` 直接显示成特殊字符（`Option+e` → `´`），这属于外层终端的行为 |
+| **没有 PgUp / PgDn / Home** | MacBook 键盘没有 `PgUp`/`PgDn`/`Home`：用 `Alt+↑` / `Alt+↓` 按行回滚（默认已启用），或用滚轮；也可以在 `config.toml` 里把 `scroll_line_keys` 改成任意组合 |
+| **Fn 键** | `Fn+↑`/`Fn+↓` 在 macOS 上通常是翻页（Page Up/Down）而不是方向键；本程序按终端上报的键位处理，因此 `Fn+↑` 会走到 `PgUp`（本地回滚）这条路径 |
+| **Command 键** | `Cmd+任意键` 组合**不会**被当作普通输入发给远端（否则 `Cmd+C` 会在远端变成 `Ctrl+C` 甚至乱码）；`Cmd+C`/`Cmd+V` 单独接到复制 / 粘贴 |
+| **Ctrl+空格** | 在装了中文输入法的 macOS 上 `Ctrl+空格` 通常是**切换输入法**，会被系统截走 —— 这也是默认 leader 改成 `Ctrl+O` 的原因 |
+| **鼠标拖选** | 终端区域按住左键拖动即可选中文字（选区高亮），然后 `Cmd+C` 或 `Ctrl+Shift+C` 复制 |
 
 ---
 
@@ -238,10 +319,14 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] 密码弹窗（协议层 + 远端 shell 提示），绝不自动发送，同一提示不重复弹
 - [x] 完整 VT 模拟：16/256/truecolor、粗体/斜体/下划线/反色/删除线、宽字符、alt screen、光标形状
 - [x] 脏行优化（`Term::damage()`），滚动历史 10000 行
-- [x] 本地回滚查看（滚轮 / `PgUp` / `PgDn` / `Home`）
+- [x] 本地回滚查看（滚轮 / `PgUp` / `PgDn` / `Home`），**回滚键组可配置**（页级 + 行级）
 - [x] 窗口尺寸变化时 `term.resize` + 向远端发送 `window-change`
 - [x] 独立可单测的按键编码器（遵循 `TermMode` 的 application cursor / keypad 模式）
-- [x] bracketed paste、复制粘贴快捷键
+- [x] **可配置 leader 键**（默认 `Ctrl+O`，旧默认 `Ctrl+空格` 仍可启用；非法配置回退并提示）
+- [x] **鼠标拖选文本**（alacritty_terminal 的 selection 机制，选区高亮绘制）
+- [x] **真正的复制 / 粘贴**：`Ctrl+Shift+C/V` 与 macOS 的 `Cmd+C/V`；剪贴板后端可替换（trait），macOS 用 `pbcopy`/`pbpaste`，Linux 用 `wl-copy`/`xclip`/`xsel`，失败退到 OSC 52
+- [x] bracketed paste（远端开了 `DECSET 2004` 才加标记，否则发送原始文本）
+- [x] macOS 适配：Command（SUPER）键不误触发终端输入编码，Option/Alt 的 ESC 前缀保留
 - [x] SFTP 浏览器：列目录（含隐藏文件开关）、进入/返回目录、上传、下载、新建目录、重命名、删除（带确认）、刷新、进度显示
 - [x] 状态栏：主机、连接状态、当前目录、焦点、快捷键提示、错误提示
 
@@ -264,11 +349,13 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 只支持 SSH-2（本项目未实现 SSH-1）。
 * 主机密钥的“更新/信任新指纹”没有图形化入口，需要手动编辑配置文件。
 * SFTP 的本地文件选择是**输入路径**（TUI 下没有文件选择器），下载默认落到 `~/Downloads`。
-* 复制粘贴依赖终端自身的 bracketed paste 支持；`Ctrl+Shift+C` 目前只给出提示，
-  实际复制请使用终端自带的快捷键。
+* 剪贴板**读取**没有 OSC 52 这样的兜底：在没有 `pbcopy`/`pbpaste`、`wl-paste`、`xclip`、`xsel` 的
+  环境里（例如无显示的 SSH 会话）粘贴会明确报错；复制仍可用 OSC 52 兜底。
+* macOS 上 `Cmd+C`/`Cmd+V` 可能被**外层终端截走**（Terminal.app 把 `Cmd+C` 当成发 `SIGINT`），
+  此时请改用 `Ctrl+Shift+C`/`Ctrl+Shift+V`。
 * 不支持串口 / 串口转发 / 端口转发 UI / 密钥代理（ssh-agent）。
 * 窗口尺寸变化后需要一帧才同步到远端（最多 60 ms）。
-* `PgUp`/`PgDn` 被本地回滚占用（见 4.2）。
+* `PgUp`/`PgDn`/`Home` 默认被本地回滚占用（见 4.2、4.6；可用配置改键或让它们同时发给远端）。
 
 ---
 
@@ -279,12 +366,12 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部单元测试 + 集成测试（75 个）
-cargo test --lib              # 仅单元测试（55 个）
-cargo test --test ssh_integration     # SSH 连接 / 渲染 / resize / 主机密钥
-cargo test --test sftp_integration    # SFTP 上传 / 下载 / 目录操作
-cargo test --test password_prompt     # 密码认证 + 远端提示弹窗
-cargo test --test ui_tests            # ratatui TestBackend 界面断言 + 双击
+cargo test                    # 全部单元测试 + 集成测试（114 个）
+cargo test --lib              # 仅单元测试（93 个）
+cargo test --test ssh_integration     # SSH 连接 / 渲染 / resize / 主机密钥（5 个）
+cargo test --test sftp_integration    # SFTP 上传 / 下载 / 目录操作（2 个）
+cargo test --test password_prompt     # 密码认证 + 远端提示弹窗（4 个）
+cargo test --test ui_tests            # ratatui TestBackend 界面断言 + 双击（10 个）
 cargo clippy --all-targets     # 静态检查（0 warning）
 cargo fmt --check              # 格式检查
 python3 scripts/pty_smoke.py   # 真实二进制的 PTY 冒烟测试
@@ -308,8 +395,10 @@ src/
   vault.rs       凭据保险库（Argon2id + ChaCha20-Poly1305）
   ssh.rs         SSH 连接、认证、主机密钥 TOFU
   sftp.rs        SFTP 后台任务与文件操作
-  term.rs        alacritty_terminal 集成、脏行渲染、颜色/样式映射
-  keys.rs        按键 → 远端字节序列编码器
+  term.rs        alacritty_terminal 集成、脏行渲染、颜色/样式映射、鼠标选区
+  keys.rs        按键 → 远端字节序列编码器（含 bracketed paste）
+  keybind.rs     可配置按键的解析 / 匹配（leader、回滚键组）
+  clipboard.rs   剪贴板后端抽象（trait）+ pbcopy / wl-copy / xclip / OSC 52
   ssh_config.rs  ~/.ssh/config 解析与导入
   prompt.rs      终端外的主密码输入（不回显）
 tests/

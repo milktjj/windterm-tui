@@ -7,7 +7,8 @@
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 use ratatui::buffer::Buffer;
@@ -67,6 +68,8 @@ pub struct TerminalState {
     processor: vte::ansi::Processor,
     cols: u16,
     rows: u16,
+    /// 鼠标拖选的起点（网格坐标）。
+    selection_anchor: Option<Point>,
 }
 
 impl TerminalState {
@@ -80,7 +83,7 @@ impl TerminalState {
             &TermSize { columns: cols as usize, screen_lines: rows as usize },
             VoidListener,
         );
-        Self { term, processor: vte::ansi::Processor::new(), cols, rows }
+        Self { term, processor: vte::ansi::Processor::new(), cols, rows, selection_anchor: None }
     }
 
     /// 当前终端模式。
@@ -130,6 +133,61 @@ impl TerminalState {
     /// 当前显示偏移（0 表示在最新位置）。
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
+    }
+
+    /// 视口坐标 → 网格坐标。
+    ///
+    /// `row` 从视口顶部（0）开始计数，`col` 从 0 开始。
+    pub fn viewport_point(&self, col: u16, row: u16) -> Point {
+        let offset = self.display_offset() as i32;
+        Point::new(Line(row as i32 - offset), Column(col as usize))
+    }
+
+    /// 开始一次鼠标拖选。
+    pub fn start_selection(&mut self, col: u16, row: u16) {
+        let point = self.viewport_point(col, row);
+        self.selection_anchor = Some(point);
+        self.apply_selection(point, point);
+    }
+
+    /// 更新鼠标拖选的终点。
+    pub fn update_selection(&mut self, col: u16, row: u16) {
+        let Some(anchor) = self.selection_anchor else {
+            return;
+        };
+        let point = self.viewport_point(col, row);
+        self.apply_selection(anchor, point);
+    }
+
+    /// 结束鼠标拖选（保留选区内容）。
+    pub fn end_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    /// 清除选区。
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.term.selection = None;
+    }
+
+    /// 当前选区覆盖的网格范围（用于高亮绘制）。
+    pub fn selection_range(&self) -> Option<SelectionRange> {
+        self.term.selection.as_ref().and_then(|s| s.to_range(&self.term))
+    }
+
+    /// 当前选区的文本内容。
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    /// 根据锚点与终点构造选区。
+    ///
+    /// 始终按“左上 → 右下”排序，因此无论拖动方向如何，选区都包含首尾单元格。
+    fn apply_selection(&mut self, anchor: Point, current: Point) {
+        let (start, end) = if anchor <= current { (anchor, current) } else { (current, anchor) };
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        self.term.selection = Some(selection);
     }
 
     /// 是否处于回滚状态。
@@ -233,6 +291,8 @@ impl TerminalState {
         let cursor = content.cursor;
         let cursor_row = (cursor.point.line.0 + offset).max(0) as usize;
         let cursor_col = cursor.point.column.0;
+        // 选区高亮（没有选区时为 None）。
+        let selection = self.selection_range();
 
         for row in 0..area.height as usize {
             if let Some(rows) = rows {
@@ -287,6 +347,13 @@ impl TerminalState {
                 }
                 if flags.contains(Flags::STRIKEOUT) {
                     style = style.add_modifier(Modifier::CROSSED_OUT);
+                }
+
+                // 选区高亮：反色显示被选中的单元格。
+                if let Some(sel) = &selection {
+                    if sel.contains(Point::new(line_idx, Column(col))) {
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
                 }
 
                 let ch = if cell.c == '\0' { ' ' } else { cell.c };
@@ -515,5 +582,72 @@ mod tests {
         assert!(t.visible_lines().iter().any(|l| l.contains("line5")));
         t.scroll_to_bottom();
         assert!(!t.is_scrolled_back());
+    }
+
+    // ---- 鼠标选区 -----------------------------------------------------
+
+    #[test]
+    fn selection_text_is_extracted() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"hello world");
+        t.start_selection(0, 0);
+        t.update_selection(4, 0);
+        t.end_selection();
+        assert_eq!(t.selection_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn selection_is_independent_of_drag_direction() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"hello world");
+        // 从右往左拖。
+        t.start_selection(4, 0);
+        t.update_selection(0, 0);
+        assert_eq!(t.selection_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn selection_covers_multiple_lines() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"first\r\nsecond\r\n");
+        t.start_selection(0, 0);
+        t.update_selection(5, 1);
+        let text = t.selection_text().expect("应该有选中文本");
+        assert!(text.starts_with("first"), "{text:?}");
+        assert!(text.ends_with("second"), "{text:?}");
+    }
+
+    #[test]
+    fn selection_highlight_is_rendered() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"hello");
+        t.start_selection(0, 0);
+        t.update_selection(2, 0);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        t.render(&mut buf, Rect::new(0, 0, 20, 3), None);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(2, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(3, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn clearing_selection_removes_highlight() {
+        let mut t = TerminalState::new(20, 3);
+        t.feed(b"hello");
+        t.start_selection(0, 0);
+        t.update_selection(2, 0);
+        t.clear_selection();
+        assert!(t.selection_text().is_none());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        t.render(&mut buf, Rect::new(0, 0, 20, 3), None);
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn bracketed_paste_mode_is_tracked() {
+        let mut t = TerminalState::new(20, 3);
+        assert!(!t.mode().contains(TermMode::BRACKETED_PASTE));
+        t.feed(b"\x1b[?2004h");
+        assert!(t.mode().contains(TermMode::BRACKETED_PASTE));
     }
 }

@@ -118,7 +118,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let modal = app.modal.take();
     if let Some(ref m) = modal {
-        draw_modal(frame, m, area);
+        draw_modal(frame, m, area, &app.leader_label());
     }
     app.modal = modal;
 
@@ -152,7 +152,7 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
             )),
             Line::from(""),
             Line::from("右侧是主机列表：双击或选中后按 Enter 连接。"),
-            Line::from("按 Ctrl+空格 然后按 ? 查看完整快捷键。"),
+            Line::from(format!("按 {} 然后按 ? 查看完整快捷键。", app.leader_label())),
         ];
         let p = Paragraph::new(text).wrap(Wrap { trim: false });
         frame.render_widget(p, area);
@@ -218,7 +218,8 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default();
     if app.hosts.is_empty() {
         frame.render_widget(
-            Paragraph::new("暂无主机\n按 Ctrl+空格 n 添加").style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(format!("暂无主机\n按 {} n 添加", app.leader_label()))
+                .style(Style::default().fg(Color::DarkGray)),
             inner,
         );
         return;
@@ -314,7 +315,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(status.text.clone(), Style::default().fg(color)));
     }
 
-    let hint = " Ctrl+空格=leader  ?=帮助 ";
+    let hint = format!(" {}=leader  ?=帮助 ", app.leader_label());
     let line = Line::from(spans);
     let p = Paragraph::new(line).style(Style::default().bg(Color::Rgb(24, 24, 24)));
     frame.render_widget(p, area);
@@ -334,7 +335,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// 绘制模态框。
-fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
+fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
     let (title, body, height) = match modal {
         Modal::MasterPassword(m) => (
             " 主密码 ".to_string(),
@@ -415,32 +416,35 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
         Modal::Help => {
             let lines = vec![
                 Line::from(Span::styled(
-                    "全局快捷键（Ctrl+空格 为 leader 键）",
+                    format!("全局快捷键（{leader} 为 leader 键，可在 config.toml 里改）"),
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Ctrl+空格 h    显示/隐藏主机侧栏"),
-                Line::from("  Ctrl+空格 s    显示/隐藏 SFTP 浏览器"),
-                Line::from("  Ctrl+空格 n    新建主机"),
-                Line::from("  Ctrl+空格 e    编辑当前主机"),
-                Line::from("  Ctrl+空格 d    删除当前主机"),
-                Line::from("  Ctrl+空格 i    导入 ~/.ssh/config"),
-                Line::from("  Ctrl+空格 f    切换焦点（终端/侧栏/SFTP）"),
-                Line::from("  Ctrl+空格 p    设置当前主机的登录密码"),
-                Line::from("  Ctrl+空格 k    设置当前主机的私钥口令"),
-                Line::from("  Ctrl+空格 r    重连当前会话"),
-                Line::from("  Ctrl+空格 x    断开当前会话"),
-                Line::from("  Ctrl+空格 q    退出"),
-                Line::from("  Ctrl+空格 ?    显示本帮助"),
-                Line::from("  Ctrl+空格 Tab  把 Tab 发送给远端"),
+                Line::from(format!("  {leader} h    显示/隐藏主机侧栏")),
+                Line::from(format!("  {leader} s    显示/隐藏 SFTP 浏览器")),
+                Line::from(format!("  {leader} n    新建主机")),
+                Line::from(format!("  {leader} e    编辑当前主机")),
+                Line::from(format!("  {leader} d    删除当前主机")),
+                Line::from(format!("  {leader} i    导入 ~/.ssh/config")),
+                Line::from(format!("  {leader} f    切换焦点（终端/侧栏/SFTP）")),
+                Line::from(format!("  {leader} p    设置当前主机的登录密码")),
+                Line::from(format!("  {leader} k    设置当前主机的私钥口令")),
+                Line::from(format!("  {leader} r    重连当前会话")),
+                Line::from(format!("  {leader} x    断开当前会话")),
+                Line::from(format!("  {leader} q    退出")),
+                Line::from(format!("  {leader} ?    显示本帮助")),
+                Line::from(format!("  {leader} Tab  把 Tab 发送给远端")),
                 Line::from(""),
                 Line::from(Span::styled(
                     "会话与终端",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
                 Line::from("  Tab / Shift+Tab  切换会话"),
-                Line::from("  PgUp / PgDn      本地回滚查看"),
+                Line::from("  PgUp / PgDn      本地回滚查看（可在配置里改）"),
                 Line::from("  Home             回滚到最早"),
+                Line::from("  Alt+Up / Alt+Down 按行回滚（MacBook 没有 PgUp/PgDn）"),
                 Line::from("  Ctrl+Shift+C/V   复制 / 粘贴"),
+                Line::from("  Cmd+C / Cmd+V    复制 / 粘贴（macOS）"),
+                Line::from("  鼠标拖选         选择终端文本"),
                 Line::from("  鼠标滚轮         回滚查看"),
                 Line::from("  鼠标双击主机     连接"),
                 Line::from(""),
@@ -458,7 +462,9 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) {
                 Line::from("  r 重命名  x 删除  h 显示隐藏文件  f 刷新"),
                 Line::from("  . 或 Backspace 上一级"),
             ];
-            (" 帮助 ".to_string(), lines, 30)
+            // 高度按内容行数计算，避免最后几行被裁掉。
+            let height = (lines.len() as u16 + 2).min(40);
+            (" 帮助 ".to_string(), lines, height)
         }
         Modal::Message { title, body } => (format!(" {title} "), vec![Line::from(body.clone())], 5),
     };

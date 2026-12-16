@@ -1,5 +1,7 @@
 pub mod app;
+pub mod clipboard;
 pub mod config;
+pub mod keybind;
 pub mod keys;
 pub mod prompt;
 pub mod sftp;

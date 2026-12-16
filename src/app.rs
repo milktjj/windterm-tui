@@ -14,7 +14,9 @@ use crossterm::event::{
 };
 use regex::Regex;
 
-use crate::config::{AppConfig, AuthKind, HostConfig};
+use crate::clipboard::{ClipboardBackend, SystemClipboard};
+use crate::config::{AppConfig, AuthKind, HostConfig, DEFAULT_LEADER};
+use crate::keybind::{parse_leader, parse_specs, KeySpec};
 use crate::keys::encode_key;
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
 use crate::ssh::SshSession;
@@ -298,6 +300,20 @@ pub struct App {
     pub term_size: (u16, u16),
     /// leader 键已按下，等待下一个按键。
     pub leader_pending: bool,
+    /// leader 键（可配置，默认 `Ctrl+O`）。
+    pub leader: KeySpec,
+    /// leader 配置出错时的提示（已回退到默认键）。
+    pub leader_error: Option<String>,
+    /// 本地回滚键组（默认 PgUp / PgDn / Home）。
+    pub scrollback_keys: Vec<KeySpec>,
+    /// 行滚动键组（默认 Alt+Up / Alt+Down）。
+    pub scroll_line_keys: Vec<KeySpec>,
+    /// 本地回滚键是否也发送给远端。
+    pub send_scrollback_to_remote: bool,
+    /// 剪贴板后端（可替换，测试里注入假的实现）。
+    pub clipboard: Box<dyn ClipboardBackend>,
+    /// 鼠标按下时的位置（终端区域内的单元格坐标），用于拖选。
+    pub mouse_anchor: Option<(u16, u16)>,
     /// 当前会话有新输出（用于触发密码提示检测）。
     pub dirty: bool,
 }
@@ -310,7 +326,22 @@ impl App {
             .unwrap_or_else(|_| Regex::new(crate::config::DEFAULT_PROMPT_PATTERN).unwrap());
         let hosts = config.hosts.clone();
         let sidebar_visible = config.general.sidebar_visible;
-        Self {
+
+        // leader：配置非法时回退到默认键，并给出清晰的错误提示。
+        let (leader, leader_error) = match parse_leader(&config.general.leader) {
+            Ok(spec) => (spec, None),
+            Err(e) => {
+                let fallback = parse_leader(DEFAULT_LEADER).expect("默认 leader 键一定是合法的");
+                (fallback, Some(e.to_string()))
+            }
+        };
+
+        // 回滚键组：解析失败的条目被跳过，错误信息汇总到状态栏。
+        let (scrollback_keys, sb_errors) = parse_specs(&config.general.scrollback_keys);
+        let (scroll_line_keys, sl_errors) = parse_specs(&config.general.scroll_line_keys);
+        let send_scrollback_to_remote = config.general.send_scrollback_to_remote;
+
+        let mut app = Self {
             config,
             vault,
             hosts,
@@ -334,8 +365,32 @@ impl App {
             force_redraw: true,
             term_size: (80, 24),
             leader_pending: false,
+            leader,
+            leader_error,
+            scrollback_keys,
+            scroll_line_keys,
+            send_scrollback_to_remote,
+            clipboard: Box::new(SystemClipboard::new()),
+            mouse_anchor: None,
             dirty: false,
+        };
+
+        // 配置错误在启动时就提示给用户。
+        let mut errors = Vec::new();
+        if let Some(e) = &app.leader_error {
+            errors.push(e.clone());
         }
+        errors.extend(sb_errors);
+        errors.extend(sl_errors);
+        if !errors.is_empty() {
+            app.set_status(errors.join("；"), StatusKind::Error);
+        }
+        app
+    }
+
+    /// leader 键的可读描述（用于界面提示与帮助）。
+    pub fn leader_label(&self) -> String {
+        self.leader.label()
     }
 
     /// 当前激活会话。
@@ -402,10 +457,9 @@ impl App {
             Event::Paste(text) => {
                 let mut actions = Vec::new();
                 if let Some(idx) = self.active {
-                    actions.push(Action::SendInput {
-                        session: self.sessions[idx].id,
-                        bytes: crate::keys::bracketed_paste(&text),
-                    });
+                    let mode = self.sessions[idx].term.mode();
+                    let bytes = crate::keys::encode_paste_for_mode(&text, &mode);
+                    actions.push(Action::SendInput { session: self.sessions[idx].id, bytes });
                 }
                 actions
             }
@@ -418,7 +472,8 @@ impl App {
         let mut actions = Vec::new();
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // 终端区域：滚轮/点击交给终端（当前只处理滚动）。
+                // 终端区域：点击定位、拖动选择文本。
+                self.mouse_anchor = None;
                 if let Some(idx) = self.hit_test_host(m.column, m.row) {
                     self.selected_host = idx;
                     let now = Instant::now();
@@ -441,7 +496,32 @@ impl App {
                     self.focus = Focus::Sftp;
                 } else if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
                     self.focus = Focus::Terminal;
+                    // 单击清空旧选区，拖动时再建立新选区。
+                    self.mouse_anchor = self.terminal_cell(&m);
+                    if let Some(s) = self.active_session_mut() {
+                        s.term.clear_selection();
+                    }
+                    self.force_redraw = true;
                 }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                // 拖动选择：从按下位置拖到当前位置。
+                let Some((col, row)) = self.terminal_cell(&m) else {
+                    return actions;
+                };
+                let anchor = self.mouse_anchor.unwrap_or((col, row));
+                if let Some(s) = self.active_session_mut() {
+                    s.term.start_selection(anchor.0, anchor.1);
+                    s.term.update_selection(col, row);
+                }
+                self.force_redraw = true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.mouse_anchor = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.term.end_selection();
+                }
+                self.force_redraw = true;
             }
             MouseEventKind::ScrollUp => {
                 if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
@@ -465,17 +545,31 @@ impl App {
         actions
     }
 
+    /// 鼠标坐标 → 终端区域内的单元格坐标。
+    fn terminal_cell(&self, m: &MouseEvent) -> Option<(u16, u16)> {
+        let area = self.layout.terminal;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if m.column < area.x || m.row < area.y {
+            return None;
+        }
+        let col = m.column - area.x;
+        let row = m.row - area.y;
+        if col >= area.width || row >= area.height {
+            return None;
+        }
+        Some((col, row))
+    }
+
     /// 处理按键。
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
 
-        // leader 键：Ctrl+Space。
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.code == KeyCode::Char(' ')
-            && !key.modifiers.contains(KeyModifiers::ALT)
-        {
+        // leader 键（可配置，默认 Ctrl+O；旧默认 Ctrl+Space 仍可通过配置启用）。
+        if self.leader.matches(&key) {
             self.leader_pending = true;
             return Vec::new();
         }
@@ -485,17 +579,9 @@ impl App {
             return self.handle_leader_key(key);
         }
 
-        // 全局快捷键（与终端输入不冲突的组合）。
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT) {
-            match key.code {
-                KeyCode::Char('C') => {
-                    return vec![Action::CopySelection];
-                }
-                KeyCode::Char('V') => {
-                    return vec![Action::PasteFromClipboard];
-                }
-                _ => {}
-            }
+        // 复制 / 粘贴：Ctrl+Shift+C/V 与 macOS 的 Command+C/V 都可以。
+        if let Some(action) = clipboard_action(&key) {
+            return vec![action];
         }
 
         match self.focus {
@@ -600,24 +686,21 @@ impl App {
             actions.push(Action::PrevSession);
             return actions;
         }
-        // PgUp / PgDn 控制本地回滚。
-        if key.code == KeyCode::PageUp {
-            if let Some(s) = self.active_session_mut() {
-                s.term.scroll_display(10);
+        // 本地回滚键组（默认 PgUp / PgDn / Home，可在 config.toml 里改）。
+        if let Some(action) = scroll_action(&key, &self.scrollback_keys, &self.scroll_line_keys) {
+            match action {
+                ScrollAction::Page(code) => {
+                    self.scroll_page(code);
+                }
+                ScrollAction::Line(code) => {
+                    self.scroll_line(code);
+                }
             }
-            return actions;
-        }
-        if key.code == KeyCode::PageDown {
-            if let Some(s) = self.active_session_mut() {
-                s.term.scroll_display(-10);
+            if !self.send_scrollback_to_remote {
+                // 默认：这些键只在本地回滚，不发给远端。
+                return actions;
             }
-            return actions;
-        }
-        if key.code == KeyCode::Home {
-            if let Some(s) = self.active_session_mut() {
-                s.term.scroll_display(100000);
-            }
-            return actions;
+            // 配置要求同时发给远端（例如让 less / vim 也能用 PgUp），继续往下走。
         }
         // 其它按键转发给远端。
         let mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
@@ -628,6 +711,83 @@ impl App {
             }
         }
         actions
+    }
+
+    /// 按页回滚（`PgUp` / `PgDn` / `Home` / `End`）。
+    ///
+    /// 返回 `false` 表示这个键不属于页级回滚。
+    fn scroll_page(&mut self, code: KeyCode) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        match code {
+            KeyCode::PageUp | KeyCode::Up => {
+                s.term.scroll_display(10);
+                true
+            }
+            KeyCode::PageDown | KeyCode::Down => {
+                s.term.scroll_display(-10);
+                true
+            }
+            KeyCode::Home => {
+                s.term.scroll_display(100000);
+                true
+            }
+            KeyCode::End => {
+                s.term.scroll_to_bottom();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 按行回滚（`Up` / `Down`）。
+    ///
+    /// 返回 `false` 表示这个键不属于行级回滚。
+    fn scroll_line(&mut self, code: KeyCode) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        match code {
+            KeyCode::Up | KeyCode::PageUp => {
+                s.term.scroll_display(1);
+                true
+            }
+            KeyCode::Down | KeyCode::PageDown => {
+                s.term.scroll_display(-1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 复制当前会话的选区文本到剪贴板。
+    ///
+    /// 返回复制出去的文本；没有选区或剪贴板不可用时返回错误信息。
+    pub fn copy_selection(&mut self) -> Result<String, String> {
+        let text = self.active_session().and_then(|s| s.term.selection_text()).unwrap_or_default();
+        if text.is_empty() {
+            return Err("没有选中的内容（请先用鼠标拖选文本）".to_string());
+        }
+        self.clipboard.copy(&text).map_err(|e| e.to_string())?;
+        Ok(text)
+    }
+
+    /// 读取剪贴板并生成要发给远端的字节。
+    ///
+    /// 远端开了 bracketed paste（`TermMode::BRACKETED_PASTE`）时用标记包裹，
+    /// 否则发送原始文本。返回 `None` 表示没有活动会话。
+    pub fn paste_from_clipboard(&mut self) -> Result<Option<(usize, Vec<u8>)>, String> {
+        let text = self.clipboard.paste().map_err(|e| e.to_string())?;
+        if text.is_empty() {
+            return Err("剪贴板是空的".to_string());
+        }
+        let Some(idx) = self.active else {
+            return Err("没有活动的会话".to_string());
+        };
+        let mode = self.sessions[idx].term.mode();
+        let bytes = crate::keys::encode_paste_for_mode(&text, &mode);
+        Ok(Some((self.sessions[idx].id, bytes)))
     }
 
     /// 侧栏获得焦点时的按键处理。
@@ -1122,6 +1282,49 @@ pub enum Action {
     PasteFromClipboard,
 }
 
+/// 按键对应的本地回滚动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAction {
+    /// 页级回滚（`PgUp` / `PgDn` / `Home` / `End`）。
+    Page(KeyCode),
+    /// 行级回滚（`Up` / `Down`）。
+    Line(KeyCode),
+}
+
+/// 判断一个按键对应哪种本地回滚动作。
+///
+/// * `scrollback` 是页级回滚键组（默认 PgUp / PgDn / Home）；
+/// * `line` 是行级回滚键组（默认 Alt+Up / Alt+Down，MacBook 没有 PgUp/PgDn 时用）。
+///
+/// 页级优先于行级：同一个键同时出现在两组里时按页级处理。
+pub fn scroll_action(key: &KeyEvent, scrollback: &[KeySpec], line: &[KeySpec]) -> Option<ScrollAction> {
+    if scrollback.iter().any(|s| s.matches(key)) {
+        return Some(ScrollAction::Page(key.code));
+    }
+    if line.iter().any(|s| s.matches(key)) {
+        return Some(ScrollAction::Line(key.code));
+    }
+    None
+}
+
+/// 判断按键是否是复制 / 粘贴快捷键。
+///
+/// * `Ctrl+Shift+C` / `Ctrl+Shift+V`；
+/// * macOS 的 `Command+C` / `Command+V`（crossterm 报告为 `SUPER` 修饰键）。
+fn clipboard_action(key: &KeyEvent) -> Option<Action> {
+    let ctrl_shift =
+        key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT);
+    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+    if !ctrl_shift && !super_key {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => Some(Action::CopySelection),
+        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v') => Some(Action::PasteFromClipboard),
+        _ => None,
+    }
+}
+
 /// 把凭据库条目写入凭据库。
 pub fn store_credential(
     vault: &mut Vault,
@@ -1169,12 +1372,17 @@ pub fn expand_local(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::MemoryClipboard;
     use ratatui::layout::Rect;
 
     fn app() -> App {
         let mut cfg = AppConfig::default();
         cfg.hosts.push(HostConfig::new("h1", "alpha", "1.1.1.1"));
         cfg.hosts.push(HostConfig::new("h2", "beta", "2.2.2.2"));
+        App::new(cfg, None)
+    }
+
+    fn app_with(cfg: AppConfig) -> App {
         App::new(cfg, None)
     }
 
@@ -1185,6 +1393,10 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    fn mouse_event(kind: MouseEventKind, col: u16, row: u16) -> MouseEvent {
+        MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE }
     }
 
     #[test]
@@ -1243,9 +1455,18 @@ mod tests {
     }
 
     #[test]
+    fn leader_default_is_ctrl_o() {
+        let a = app();
+        assert_eq!(a.leader.code, KeyCode::Char('o'));
+        assert_eq!(a.leader.modifiers, KeyModifiers::CONTROL);
+        assert!(a.leader_error.is_none());
+        assert_eq!(a.leader_label(), "Ctrl+O");
+    }
+
+    #[test]
     fn leader_toggles_sidebar() {
         let mut a = app();
-        a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(a.leader_pending);
         a.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         assert!(!a.sidebar_visible);
@@ -1254,9 +1475,185 @@ mod tests {
     #[test]
     fn leader_q_quits() {
         let mut a = app();
-        a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         a.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(a.quit);
+    }
+
+    #[test]
+    fn old_default_leader_is_still_configurable() {
+        let mut cfg = AppConfig::default();
+        cfg.general.leader = "ctrl+space".to_string();
+        let mut a = app_with(cfg);
+        assert_eq!(a.leader.code, KeyCode::Char(' '));
+        // 旧默认（Ctrl+空格）依然能触发 leader。
+        a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(a.leader_pending);
+        a.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(!a.sidebar_visible);
+        // 换成新默认之后，Ctrl+空格不再是 leader。
+        let mut a = app();
+        a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(!a.leader_pending);
+    }
+
+    #[test]
+    fn invalid_leader_falls_back_to_default_with_error() {
+        let mut cfg = AppConfig::default();
+        cfg.general.leader = "alt+o".to_string();
+        let a = app_with(cfg);
+        // 回退到默认键。
+        assert_eq!(a.leader.code, KeyCode::Char('o'));
+        assert_eq!(a.leader.modifiers, KeyModifiers::CONTROL);
+        // 并给出清晰的错误提示。
+        let err = a.leader_error.clone().expect("应该有错误提示");
+        assert!(err.contains("无效的按键配置"), "{err}");
+        assert!(err.contains("必须带 Ctrl"), "{err}");
+    }
+
+    #[test]
+    fn invalid_scrollback_key_is_reported() {
+        let mut cfg = AppConfig::default();
+        cfg.general.scrollback_keys = vec!["pgup".to_string(), "ctrl+".to_string()];
+        let a = app_with(cfg);
+        // 非法条目被跳过，合法的还在。
+        assert_eq!(a.scrollback_keys.len(), 1);
+        let status = a.status.clone().expect("应该有状态提示");
+        assert!(status.text.contains("无效的按键配置"), "{}", status.text);
+    }
+
+    // ---- 复制 / 粘贴 ---------------------------------------------------
+
+    #[test]
+    fn ctrl_shift_c_triggers_copy() {
+        let mut a = app();
+        let actions =
+            a.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert!(matches!(actions[0], Action::CopySelection));
+    }
+
+    #[test]
+    fn ctrl_shift_v_triggers_paste() {
+        let mut a = app();
+        let actions =
+            a.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert!(matches!(actions[0], Action::PasteFromClipboard));
+    }
+
+    #[test]
+    fn command_c_and_v_trigger_copy_and_paste() {
+        let mut a = app();
+        // macOS 的 Command 键在 crossterm 里是 SUPER。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER));
+        assert!(matches!(actions[0], Action::CopySelection));
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER));
+        assert!(matches!(actions[0], Action::PasteFromClipboard));
+    }
+
+    #[test]
+    fn plain_ctrl_c_is_not_treated_as_copy() {
+        let mut a = app();
+        // Ctrl+C 必须原样发给远端（SIGINT），不能被当成复制。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(actions.is_empty() || !matches!(actions[0], Action::CopySelection));
+    }
+
+    #[test]
+    fn copy_without_selection_reports_error() {
+        let mut a = app();
+        a.clipboard = Box::new(MemoryClipboard::new());
+        let err = a.copy_selection().unwrap_err();
+        assert!(err.contains("没有选中的内容"), "{err}");
+    }
+
+    #[test]
+    fn paste_without_session_reports_error() {
+        let mut a = app();
+        a.clipboard = Box::new(MemoryClipboard::with_paste("hello"));
+        // 有剪贴板内容但没有会话。
+        let err = a.paste_from_clipboard().unwrap_err();
+        assert!(err.contains("没有活动的会话"), "{err}");
+    }
+
+    #[test]
+    fn paste_of_empty_clipboard_reports_error() {
+        let mut a = app();
+        a.clipboard = Box::new(MemoryClipboard::new());
+        let err = a.paste_from_clipboard().unwrap_err();
+        assert!(err.contains("剪贴板是空的"), "{err}");
+    }
+
+    // ---- 回滚键 -------------------------------------------------------
+
+    #[test]
+    fn default_scrollback_keys_are_local() {
+        let a = app();
+        let key = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(
+            scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys),
+            Some(ScrollAction::Page(KeyCode::PageUp))
+        );
+        let key = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(
+            scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys),
+            Some(ScrollAction::Page(KeyCode::Home))
+        );
+    }
+
+    #[test]
+    fn alt_arrows_scroll_by_line() {
+        let a = app();
+        let key = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(
+            scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys),
+            Some(ScrollAction::Line(KeyCode::Up))
+        );
+        let key = KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(
+            scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys),
+            Some(ScrollAction::Line(KeyCode::Down))
+        );
+        // 普通方向键不在任何回滚键组里 → 交给远端。
+        let key = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys), None);
+    }
+
+    #[test]
+    fn scrollback_keys_are_configurable() {
+        let mut cfg = AppConfig::default();
+        cfg.general.scrollback_keys = vec!["ctrl+u".to_string()];
+        cfg.general.scroll_line_keys = vec!["shift+up".to_string()];
+        let a = app_with(cfg);
+        let key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(
+            scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys),
+            Some(ScrollAction::Page(KeyCode::Char('u')))
+        );
+        let key = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(
+            scroll_action(&key, &a.scrollback_keys, &a.scroll_line_keys),
+            Some(ScrollAction::Line(KeyCode::Up))
+        );
+    }
+
+    #[test]
+    fn scrollback_key_is_consumed_locally_by_default() {
+        let mut a = app();
+        // 没有会话时不产生任何动作（键被本地消费了）。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn mouse_drag_selects_terminal_text() {
+        let mut a = app();
+        a.layout.terminal = Rect::new(0, 0, 20, 5);
+        // 按下 → 拖动 → 抬起。
+        a.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 1));
+        a.handle_mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), 6, 1));
+        a.handle_mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        // 没有会话时不会有选区，但流程不能 panic。
+        assert!(a.mouse_anchor.is_none());
     }
 
     #[test]

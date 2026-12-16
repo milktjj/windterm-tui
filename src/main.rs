@@ -549,12 +549,24 @@ async fn exec_action(
                 action: ConfirmAction::DeleteRemote { session, path },
             }));
         }
-        Action::CopySelection => {
-            app.set_status("暂不支持从远端复制，请使用终端自身的复制功能", StatusKind::Info);
-        }
-        Action::PasteFromClipboard => {
-            app.set_status("请使用 Ctrl+Shift+V 或终端的粘贴功能", StatusKind::Info);
-        }
+        Action::CopySelection => match app.copy_selection() {
+            Ok(text) => {
+                let n = text.chars().count();
+                app.set_status(format!("已复制 {n} 个字符到剪贴板"), StatusKind::Success);
+            }
+            Err(e) => app.set_status(format!("复制失败：{e}"), StatusKind::Error),
+        },
+        Action::PasteFromClipboard => match app.paste_from_clipboard() {
+            Ok(Some((session, bytes))) => {
+                if let Some(s) = app.sessions.iter().find(|s| s.id == session) {
+                    let _ = s.send(&bytes).await;
+                }
+                let n = bytes.len();
+                app.set_status(format!("已粘贴 {n} 个字节到远端"), StatusKind::Success);
+            }
+            Ok(None) => app.set_status("没有活动的会话", StatusKind::Error),
+            Err(e) => app.set_status(format!("粘贴失败：{e}"), StatusKind::Error),
+        },
     }
 }
 

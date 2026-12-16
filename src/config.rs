@@ -16,6 +16,18 @@ pub const DEFAULT_PROMPT_PATTERN: &str = r"(?i)(password|passphrase|密码|口�
 /// 默认下载目录（相对 `~`）。
 pub const DEFAULT_DOWNLOAD_DIR: &str = "~/Downloads";
 
+/// 默认 leader 键。
+///
+/// 默认选 `ctrl+o` 而不是 `ctrl+space`：macOS 上 `Ctrl+空格` 被输入法（Spotlight
+/// / 键盘导航）占用，很容易被系统截走。旧默认仍然可以通过配置启用。
+pub const DEFAULT_LEADER: &str = "ctrl+o";
+
+/// 默认的本地回滚键组（不发送给远端）。
+pub const DEFAULT_SCROLLBACK_KEYS: [&str; 3] = ["pgup", "pgdn", "home"];
+
+/// 默认的行滚动键组（MacBook 没有 PgUp/PgDn 时可用）。
+pub const DEFAULT_SCROLL_LINE_KEYS: [&str; 2] = ["alt+up", "alt+down"];
+
 /// 认证方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +131,17 @@ pub struct GeneralConfig {
     pub show_hidden_files: bool,
     /// 终端滚动历史行数。
     pub scrolling_history: usize,
+    /// leader 键（全局快捷键前缀），例如 `"ctrl+o"`、`"ctrl+space"`。
+    pub leader: String,
+    /// 本地回滚键组（这些键**不会**发送给远端）。
+    pub scrollback_keys: Vec<String>,
+    /// 行滚动键组（MacBook 没有 PgUp/PgDn 时可用）。
+    pub scroll_line_keys: Vec<String>,
+    /// 是否把本地回滚键**同时**发送给远端。
+    ///
+    /// 默认 `false`：PgUp/PgDn/Home（以及 Alt+Up/Alt+Down）只做本地回滚查看。
+    /// 设为 `true` 时既做本地回滚、也把按键发给远端（例如让 `less` / `vim` 也能用 PgUp）。
+    pub send_scrollback_to_remote: bool,
 }
 
 impl Default for GeneralConfig {
@@ -130,6 +153,10 @@ impl Default for GeneralConfig {
             password_prompt_pattern: DEFAULT_PROMPT_PATTERN.to_string(),
             show_hidden_files: false,
             scrolling_history: 10000,
+            leader: DEFAULT_LEADER.to_string(),
+            scrollback_keys: DEFAULT_SCROLLBACK_KEYS.iter().map(|s| s.to_string()).collect(),
+            scroll_line_keys: DEFAULT_SCROLL_LINE_KEYS.iter().map(|s| s.to_string()).collect(),
+            send_scrollback_to_remote: false,
         }
     }
 }

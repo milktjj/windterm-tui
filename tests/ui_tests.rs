@@ -75,8 +75,18 @@ fn status_bar_shows_host_and_shortcut_hint() {
     let buf = render(&mut app, 120, 24);
     let text = lines(&buf).join("\n");
     assert!(text.contains("主机"), "状态栏缺少主机信息：\n{text}");
-    assert!(text.contains("Ctrl+空格"), "状态栏缺少快捷键提示：\n{text}");
+    assert!(text.contains("Ctrl+O"), "状态栏缺少快捷键提示：\n{text}");
     assert!(text.contains("离线"), "状态栏缺少连接状态：\n{text}");
+}
+
+#[test]
+fn status_bar_shows_configured_leader() {
+    let mut cfg = AppConfig::default();
+    cfg.general.leader = "ctrl+space".to_string();
+    let mut app = App::new(cfg, None);
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("Ctrl+Space"), "状态栏没有显示配置里的 leader：\n{text}");
 }
 
 #[test]
@@ -129,9 +139,12 @@ fn help_modal_renders_shortcut_list() {
     app.modal = Some(Modal::Help);
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
-    assert!(text.contains("Ctrl+空格"), "帮助里没有 leader 键说明：\n{text}");
+    assert!(text.contains("Ctrl+O"), "帮助里没有 leader 键说明：\n{text}");
     assert!(text.contains("PgUp"), "帮助里没有回滚说明：\n{text}");
     assert!(text.contains("SFTP"), "帮助里没有 SFTP 说明：\n{text}");
+    assert!(text.contains("Cmd+C"), "帮助里没有 macOS 复制说明：\n{text}");
+    // 帮助内容不能被裁掉（最后一行也要能看到）。
+    assert!(text.contains("上一级"), "帮助的最后一行被裁掉了：\n{text}");
 }
 
 #[test]
@@ -198,7 +211,7 @@ fn sidebar_can_be_folded() {
     let mut app = app_with_hosts();
     let _ = render(&mut app, 100, 24);
     assert!(app.layout.sidebar.is_some());
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
     let _ = render(&mut app, 100, 24);
     assert!(app.layout.sidebar.is_none(), "侧栏应当被折叠");

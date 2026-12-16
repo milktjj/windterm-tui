@@ -5,7 +5,7 @@
  1. 在临时目录起一个独立的 sshd（临时主机密钥 / 临时 authorized_keys / 高位端口）；
  2. 生成一份指向该 sshd 的 windterm-tui 配置；
  3. 用 PTY 启动 `wtui`（真实二进制），抓取屏幕输出；
- 4. 发送按键：Ctrl+空格 → f（切换焦点到侧栏）→ Enter（连接）；
+ 4. 发送按键：Ctrl+O → f（切换焦点到侧栏）→ Enter（连接）；
  5. 在会话里执行 `echo PTY_SMOKE_OK`，断言屏幕上出现了该标记；
  6. 清理：结束进程、杀掉 sshd、删除临时目录。
 
@@ -108,7 +108,7 @@ def vault_phase(binary, tmp):
             log("失败：凭据库文件里出现了明文主密码")
             return False
     log("PASS-0a 凭据库已创建（0600，文件内无明文主密码）")
-    os.write(fd, b"\x00")
+    os.write(fd, b"\x0f")
     time.sleep(0.2)
     os.write(fd, b"q")
     pump(fd, 0.8, out)
@@ -132,7 +132,7 @@ def vault_phase(binary, tmp):
     log("PASS-0b 错误主密码被明确拒绝")
     os.write(fd, b"smoke-master-pass\r")
     pump(fd, 1.5, out)
-    os.write(fd, b"\x00")
+    os.write(fd, b"\x0f")
     time.sleep(0.2)
     os.write(fd, b"q")
     pump(fd, 0.8, out)
@@ -306,8 +306,8 @@ def main():
             return 1
         log("PASS-1 主机列表已渲染（能看到 smokehost）")
 
-        # Ctrl+空格 → f：切换焦点到侧栏
-        os.write(fd, b"\x00")
+        # Ctrl+O（leader）→ f：切换焦点到侧栏
+        os.write(fd, b"\x0f")
         time.sleep(0.3)
         os.write(fd, b"f")
         time.sleep(0.5)
@@ -330,7 +330,7 @@ def main():
         log("PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）")
 
         # 退出
-        os.write(fd, b"\x00")
+        os.write(fd, b"\x0f")
         time.sleep(0.2)
         os.write(fd, b"q")
         time.sleep(0.5)
