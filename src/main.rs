@@ -19,7 +19,7 @@ use windterm_tui::app::{
     Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostDraft, HostEditorModal,
     Modal, SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
 };
-use windterm_tui::config::{AppConfig, AuthKind};
+use windterm_tui::config::AppConfig;
 use windterm_tui::sftp::SftpClient;
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
 use windterm_tui::ui;
@@ -374,23 +374,7 @@ async fn exec_action(
             toggle_sftp(app).await;
         }
         Action::NewHost => {
-            let draft = HostDraft {
-                id: String::new(),
-                name: String::new(),
-                host: String::new(),
-                port: "22".into(),
-                username: whoami(),
-                auth: AuthKind::Password,
-                private_key_path: String::new(),
-                note: String::new(),
-            };
-            app.modal = Some(Modal::HostEditor(HostEditorModal {
-                draft,
-                field: 0,
-                editing: true,
-                is_new: true,
-                error: None,
-            }));
+            app.modal = Some(Modal::HostEditor(HostEditorModal::for_new_host(whoami())));
         }
         Action::EditHost => {
             if let Some(h) = app.hosts.get(app.selected_host).cloned() {
@@ -412,20 +396,7 @@ async fn exec_action(
             }
         }
         Action::SaveHost { draft, is_new } => {
-            let mut host = draft.to_host();
-            if host.name.trim().is_empty() {
-                host.name = host.host.clone();
-            }
-            if is_new {
-                host.id = format!("host-{}", unique_id());
-                app.hosts.push(host);
-            } else if let Some(existing) = app.hosts.iter_mut().find(|h| h.id == draft.id) {
-                *existing = host;
-            }
-            match app.save_config(cfg_path) {
-                Ok(()) => app.set_status("主机已保存", StatusKind::Success),
-                Err(e) => app.set_status(e, StatusKind::Error),
-            }
+            let _ = app.save_host(draft, is_new, cfg_path);
         }
         Action::ImportSshConfig => {
             import_ssh_config(app);
@@ -729,6 +700,7 @@ async fn toggle_sftp(app: &mut App) {
         app.sftp_visible = false;
         app.sftp = None;
         app.sftp_client = None;
+        app.ensure_focus_visible();
         app.force_redraw = true;
         return;
     }
@@ -903,10 +875,4 @@ fn import_ssh_config(app: &mut App) {
 /// 当前用户名。
 fn whoami() -> String {
     std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "root".to_string())
-}
-
-/// 生成一个简单唯一 id。
-fn unique_id() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }

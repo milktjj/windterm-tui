@@ -9,7 +9,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
-use windterm_tui::app::{Action, App, Focus, Modal};
+use windterm_tui::app::{Action, App, Focus, Modal, Mode};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
 use windterm_tui::ui;
@@ -226,4 +226,149 @@ fn focus_switches_between_terminal_and_sidebar() {
     assert_eq!(app.selected_host, 1);
     let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(actions[0], Action::Connect { .. }));
+}
+
+#[test]
+fn status_bar_shows_mode_and_focus() {
+    let mut app = app_with_hosts();
+    let buf = render(&mut app, 120, 24);
+    let status_line = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(status_line.contains("模式"), "状态栏缺少模式：{status_line}");
+    assert!(status_line.contains("命令"), "默认应显示命令模式：{status_line}");
+    assert!(status_line.contains("焦点"), "状态栏缺少焦点：{status_line}");
+    assert!(status_line.contains("终端"), "状态栏缺少焦点面板：{status_line}");
+
+    app.focus = Focus::Sidebar;
+    app.mode = Mode::Terminal;
+    let buf = render(&mut app, 120, 24);
+    let all = lines(&buf).join("\n");
+    let status_line = lines(&buf).last().cloned().unwrap_or_default();
+    assert!(status_line.contains("侧栏"), "状态栏焦点应更新为侧栏：{status_line}");
+    assert!(status_line.contains("终端"), "状态栏模式应显示终端：{status_line}");
+    assert!(all.contains("▶ 主机"), "当前焦点面板标题应有 ▶ 标记：\n{all}");
+}
+
+#[test]
+fn help_modal_documents_vim_modes_and_raw_esc() {
+    let mut app = app_with_hosts();
+    app.modal = Some(Modal::Help);
+    let buf = render(&mut app, 120, 40);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("命令"), "帮助缺少命令模式说明：\n{text}");
+    assert!(text.contains("终端"), "帮助缺少终端模式说明：\n{text}");
+    assert!(text.contains("0x1b"), "帮助缺少如何发送原始 ESC 的说明：\n{text}");
+    assert!(text.contains("[ / ]"), "帮助缺少会话切换键说明：\n{text}");
+    assert!(text.contains("Tab / Shift+Tab"), "帮助缺少焦点循环说明：\n{text}");
+    assert!(text.contains("上一级"), "帮助的最后一行被裁掉了：\n{text}");
+}
+
+#[test]
+fn host_editor_error_is_rendered() {
+    let mut app = app_with_hosts();
+    let draft = windterm_tui::app::HostDraft::from_host(&app.hosts[0].clone());
+    app.modal = Some(Modal::HostEditor(windterm_tui::app::HostEditorModal {
+        draft,
+        field: 1,
+        editing: false,
+        is_new: false,
+        error: Some("主机地址不能为空".into()),
+    }));
+    let buf = render(&mut app, 120, 40);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("错误"), "主机编辑弹窗应显示错误行：\n{text}");
+    assert!(text.contains("主机地址不能为空"), "主机编辑弹窗应显示具体错误：\n{text}");
+}
+
+#[tokio::test]
+async fn vim_modes_with_live_session_send_expected_bytes() {
+    let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
+    let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+
+    let mut host = HostConfig::new("h", "test", sshd.host());
+    host.port = sshd.port;
+    host.username = "root".into();
+    host.auth = AuthKind::Key;
+    host.private_key_path = Some(sshd.client_key.display().to_string());
+
+    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
+    let session_id = session.id;
+
+    let mut cfg = AppConfig::default();
+    cfg.hosts.push(HostConfig::new("h", "test", "127.0.0.1"));
+    let mut app = App::new(cfg, None);
+    app.sessions.push(session);
+    app.active = Some(0);
+    app.focus = Focus::Terminal;
+    assert_eq!(app.mode, Mode::Command);
+
+    // 命令模式 Esc：发送原始 0x1b 给远端。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    match actions.as_slice() {
+        [Action::SendInput { session, bytes }] => {
+            assert_eq!(*session, session_id);
+            assert_eq!(bytes.as_slice(), &[0x1b]);
+        }
+        other => panic!("命令模式 Esc 应发送 0x1b：{other:?}"),
+    }
+
+    // i 进入终端模式；普通键编码发送。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert_eq!(app.mode, Mode::Terminal);
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"x"
+    ));
+
+    // 终端模式 Tab 不切换焦点，而是作为真实 Tab 发给远端。
+    app.focus = Focus::Sidebar;
+    app.sidebar_visible = true;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"\t"
+    ));
+    assert_eq!(app.focus, Focus::Sidebar, "终端模式 Tab 不应移动焦点");
+
+    // 终端模式 [ 作为字符发给远端，而不是切换会话。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"["
+    ));
+
+    // 终端模式 Esc：只退回命令模式，不发给远端。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(actions.is_empty(), "终端模式 Esc 不应发送：{actions:?}");
+    assert_eq!(app.mode, Mode::Command);
+
+    // 终端模式下 leader 仍可用。
+    app.mode = Mode::Terminal;
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(!app.sidebar_visible, "终端模式 leader h 应折叠侧栏");
+    app.sidebar_visible = true;
+
+    // 命令模式、终端焦点下 j/k/g/G 本地回滚。
+    app.mode = Mode::Command;
+    app.focus = Focus::Terminal;
+    let mut data = Vec::new();
+    for i in 0..100 {
+        data.extend_from_slice(format!("line{i}\r\n").as_bytes());
+    }
+    app.sessions[0].term.feed(&data);
+    assert_eq!(app.sessions[0].term.display_offset(), 0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert!(app.sessions[0].term.display_offset() > 0, "命令模式 k 应向上回滚");
+    let after_k = app.sessions[0].term.display_offset();
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.sessions[0].term.display_offset(), after_k - 1, "命令模式 j 应向下回滚一行");
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert!(app.sessions[0].term.display_offset() > 0, "命令模式 g 应到回滚顶部");
+    app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    assert_eq!(app.sessions[0].term.display_offset(), 0, "命令模式 G 应回到最新输出");
+
+    app.sessions[0].close().await;
 }

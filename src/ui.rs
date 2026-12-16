@@ -305,10 +305,12 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
 
 /// 绘制主机列表侧栏。
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+    let focused = app.focus == Focus::Sidebar;
+    let title = if focused { " ▶ 主机 " } else { " 主机 " };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(" 主机 ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+        .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }))
+        .title(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -353,10 +355,11 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
         Some(p) => p,
         None => return,
     };
-    let title = format!(" SFTP {} ", panel.cwd);
+    let focused = app.focus == Focus::Sftp;
+    let title = if focused { format!(" ▶ SFTP {} ", panel.cwd) } else { format!(" SFTP {} ", panel.cwd) };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
+        .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }))
         .title(Span::styled(title, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -422,6 +425,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw("  "),
         Span::styled("焦点 ", Style::default().fg(Color::Black).bg(Color::Yellow)),
         Span::raw(focus),
+        Span::raw("  "),
+        Span::styled("模式 ", Style::default().fg(Color::Black).bg(Color::LightBlue)),
+        Span::raw(app.mode.label()),
     ];
 
     if let Some(status) = &app.status {
@@ -510,13 +516,22 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) -> Mod
                 ]));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "↑/↓ 选字段  Enter 编辑  Ctrl+S 保存  Esc 取消（可点击字段/按钮）",
-                Style::default().fg(Color::DarkGray),
-            )));
+            if let Some(err) = &h.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            let hint = if h.editing {
+                "编辑中：Enter/Esc 结束编辑（保留输入）  Ctrl+S 保存"
+            } else {
+                "↑/↓ 选字段  Enter 编辑  Ctrl+S 保存  Esc 取消（可点击字段/按钮）"
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))));
             buttons.push(("保存", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
-            (" 编辑主机 ".to_string(), lines)
+            let title = if h.is_new { " 新建主机 ".to_string() } else { " 编辑主机 ".to_string() };
+            (title, lines)
         }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
@@ -548,51 +563,46 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) -> Mod
                     format!("全局快捷键（{leader} 为 leader 键，可在 config.toml 里改）"),
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from(format!("  {leader} h    显示/隐藏主机侧栏")),
-                Line::from(format!("  {leader} s    显示/隐藏 SFTP 浏览器")),
-                Line::from(format!("  {leader} n    新建主机")),
-                Line::from(format!("  {leader} e    编辑当前主机")),
-                Line::from(format!("  {leader} d    删除当前主机")),
-                Line::from(format!("  {leader} i    导入 ~/.ssh/config")),
-                Line::from(format!("  {leader} f    切换焦点（终端/侧栏/SFTP）")),
-                Line::from(format!("  {leader} p    设置当前主机的登录密码")),
-                Line::from(format!("  {leader} k    设置当前主机的私钥口令")),
-                Line::from(format!("  {leader} r    重连当前会话")),
-                Line::from(format!("  {leader} x    断开当前会话")),
-                Line::from(format!("  {leader} q    退出")),
-                Line::from(format!("  {leader} ?    显示本帮助")),
-                Line::from(format!("  {leader} Tab  把 Tab 发送给远端")),
+                Line::from(format!("  {leader} h/s/f：侧栏开关 / SFTP 开关 / 切换焦点")),
+                Line::from(format!("  {leader} n/e/d：新建 / 编辑 / 删除主机")),
+                Line::from(format!("  {leader} i/p/k：导入 ssh config / 登录密码 / 私钥口令")),
+                Line::from(format!("  {leader} r/x/q/?：重连 / 断开 / 退出 / 显示帮助")),
+                Line::from(format!("  {leader} Tab：发送真实 Tab；{leader} PgUp/PgDn：发远端")),
                 Line::from(Span::styled(
-                    "会话与终端",
+                    "模式与焦点",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Tab / Shift+Tab  切换会话"),
-                Line::from("  PgUp / PgDn      本地回滚查看（可在配置里改）"),
-                Line::from("  Home             回滚到最早"),
-                Line::from("  Alt+Up / Alt+Down 按行回滚（MacBook 没有 PgUp/PgDn）"),
-                Line::from("  Ctrl+Shift+C/V   复制 / 粘贴"),
-                Line::from("  Cmd+C / Cmd+V    复制 / 粘贴（macOS）"),
-                Line::from("  鼠标拖选         选择终端文本"),
-                Line::from("  鼠标滚轮         回滚查看"),
-                Line::from("  鼠标双击主机     连接"),
+                Line::from("  默认启动在「命令」模式：按键只操作界面，不发给远端"),
+                Line::from("  命令模式 i 或终端焦点下 Enter → 进入「终端」模式"),
+                Line::from("  终端模式按键发给远端；Esc 退出回命令模式（不发给远端）"),
+                Line::from("  向远端发真正的 ESC：在命令模式按 Esc（发送 0x1b）"),
+                Line::from("  Tab / Shift+Tab：在可见面板间循环切换焦点（命令模式）"),
+                Line::from("  h / l 或 ←/→：在可见面板间移动焦点（命令模式）"),
+                Line::from("  j / k：列表上下移动；终端焦点时按行回滚；g/G 顶/底"),
+                Line::from("  [ / ]：上一个 / 下一个会话（命令模式）"),
                 Line::from(Span::styled(
-                    "侧栏（焦点在侧栏时）",
+                    "终端模式",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  ↑/↓ 或 j/k 选择，Enter 连接，a 新增，e 编辑，d 删除"),
+                Line::from("  PgUp/PgDn 本地回滚（可配置）；Home 回最早；Alt+↑↓ 按行"),
+                Line::from("  Ctrl+Shift+C/V 或 Cmd+C/V 复制/粘贴；鼠标拖选与滚轮"),
                 Line::from(Span::styled(
-                    "SFTP（焦点在 SFTP 时）",
+                    "侧栏（命令模式）",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Enter 进入目录/下载  u 上传  d 下载  n 新建目录"),
-                Line::from("  r 重命名  x 删除  h 显示隐藏文件  f 刷新"),
-                Line::from("  . 或 Backspace 上一级"),
+                Line::from("  j/k/↑↓/g/G 选择，Enter 连接，a 新增，e 编辑，d 删除"),
                 Line::from(Span::styled(
-                    "鼠标（菜单 / 弹窗）",
+                    "SFTP（命令模式）",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  顶部菜单条：单击展开；右键或 Ctrl+单击 主机/SFTP 行：上下文菜单"),
-                Line::from("  弹窗：按钮和列表行可点击（确认 / 凭据 / 主机编辑 / 输入 / 帮助）"),
+                Line::from("  Enter 进入/下载  u 上传  d 下载  n 新建目录  r 重命名"),
+                Line::from("  x 删除  h 隐藏文件  f 刷新  . 或 Backspace 上一级"),
+                Line::from(Span::styled(
+                    "鼠标菜单与弹窗",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  顶部菜单条单击展开；右键或 Ctrl+单击 主机/SFTP 行"),
+                Line::from("  弹窗按钮/行可点击；主机编辑 Esc 先退出编辑，再按取消"),
             ];
             (" 帮助 ".to_string(), lines)
         }

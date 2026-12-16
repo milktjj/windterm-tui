@@ -92,6 +92,29 @@ pub enum Focus {
     Sftp,
 }
 
+/// 键盘模式（Vim 风格）。
+///
+/// * [`Mode::Command`]：默认启动模式，按键只操作本地界面，不发给远端；
+/// * [`Mode::Terminal`]：终端输入模式，按键编码后发给远端（`Esc` 例外）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// 命令 / 导航模式（默认）。
+    #[default]
+    Command,
+    /// 终端输入（编辑）模式。
+    Terminal,
+}
+
+impl Mode {
+    /// 状态栏显示用的中文名。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Command => "命令",
+            Mode::Terminal => "终端",
+        }
+    }
+}
+
 /// 主密码对话框状态。
 #[derive(Debug, Clone)]
 pub struct MasterPasswordModal {
@@ -147,6 +170,30 @@ pub struct HostEditorModal {
     pub error: Option<String>,
 }
 
+impl HostEditorModal {
+    /// 构造“新建主机”弹窗（默认用户名取当前系统用户，端口 22，处于编辑名称状态）。
+    pub fn for_new_host(username: impl Into<String>) -> Self {
+        Self {
+            draft: HostDraft {
+                id: String::new(),
+                name: String::new(),
+                host: String::new(),
+                port: "22".into(),
+                username: username.into(),
+                auth: AuthKind::Password,
+                private_key_path: String::new(),
+                note: String::new(),
+                key_passphrase_ref: None,
+                credential_ref: None,
+            },
+            field: 0,
+            editing: true,
+            is_new: true,
+            error: None,
+        }
+    }
+}
+
 /// 主机编辑框的字段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDraft {
@@ -158,6 +205,10 @@ pub struct HostDraft {
     pub auth: AuthKind,
     pub private_key_path: String,
     pub note: String,
+    /// 私钥口令在凭据库中的条目 id（编辑已有主机时必须保留）。
+    pub key_passphrase_ref: Option<String>,
+    /// 登录密码在凭据库中的条目 id（编辑已有主机时必须保留）。
+    pub credential_ref: Option<String>,
 }
 
 impl HostDraft {
@@ -172,25 +223,47 @@ impl HostDraft {
             auth: h.auth,
             private_key_path: h.private_key_path.clone().unwrap_or_default(),
             note: h.note.clone().unwrap_or_default(),
+            key_passphrase_ref: h.key_passphrase_ref.clone(),
+            credential_ref: h.credential_ref.clone(),
         }
     }
 
-    /// 转换为主机配置。
+    /// 校验草稿是否可以保存。
+    ///
+    /// 返回中文错误信息；校验失败时不应保存或静默回退到默认端口。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.host.trim().is_empty() {
+            return Err("主机地址不能为空".to_string());
+        }
+        match self.port.trim().parse::<u16>() {
+            Ok(p) if (1..=65535).contains(&p) => {}
+            _ => return Err("端口必须是 1-65535 之间的整数".to_string()),
+        }
+        if self.username.trim().is_empty() {
+            return Err("用户名不能为空".to_string());
+        }
+        Ok(())
+    }
+
+    /// 转换为主机配置（保留凭据引用）。
+    ///
+    /// 调用方应先用 [`HostDraft::validate`] 校验端口等字段；这里保持非失败签名
+    /// 以兼容既有调用，端口解析失败时仍回退为 22，但正常保存路径不会用到该回退。
     pub fn to_host(&self) -> HostConfig {
         HostConfig {
             id: self.id.clone(),
             name: self.name.clone(),
-            host: self.host.clone(),
-            port: self.port.parse().unwrap_or(22),
-            username: self.username.clone(),
+            host: self.host.trim().to_string(),
+            port: self.port.trim().parse().unwrap_or(22),
+            username: self.username.trim().to_string(),
             auth: self.auth,
-            private_key_path: if self.private_key_path.is_empty() {
+            private_key_path: if self.private_key_path.trim().is_empty() {
                 None
             } else {
                 Some(self.private_key_path.clone())
             },
-            key_passphrase_ref: None,
-            credential_ref: None,
+            key_passphrase_ref: self.key_passphrase_ref.clone(),
+            credential_ref: self.credential_ref.clone(),
             note: if self.note.is_empty() { None } else { Some(self.note.clone()) },
         }
     }
@@ -317,6 +390,8 @@ pub struct App {
     /// 当前选中的主机下标。
     pub selected_host: usize,
     pub focus: Focus,
+    /// 当前键盘模式（默认 [`Mode::Command`]）。
+    pub mode: Mode,
     pub sidebar_visible: bool,
     pub sftp_visible: bool,
     /// 已建立的会话。
@@ -394,6 +469,7 @@ impl App {
             hosts,
             selected_host: 0,
             focus: Focus::Terminal,
+            mode: Mode::Command,
             sidebar_visible,
             sftp_visible: false,
             sessions: Vec::new(),
@@ -522,26 +598,112 @@ impl App {
         self.force_redraw = true;
     }
 
-    /// 循环切换焦点：终端 → 侧栏 → SFTP → 终端。
-    pub fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
-            Focus::Terminal => {
-                if self.sftp_visible {
-                    Focus::Sftp
+    /// 当前可见的面板顺序：终端 → 侧栏（可见时）→ SFTP（可见时）。
+    ///
+    /// 隐藏的面板（`sidebar_visible == false` / `sftp_visible == false`）不会进入循环。
+    pub fn visible_panels(&self) -> Vec<Focus> {
+        let mut panels = vec![Focus::Terminal];
+        if self.sidebar_visible {
+            panels.push(Focus::Sidebar);
+        }
+        if self.sftp_visible {
+            panels.push(Focus::Sftp);
+        }
+        panels
+    }
+
+    /// 在可见面板间移动焦点：`delta = 1` 向前（下一个），`-1` 向后（上一个）。
+    pub fn move_focus(&mut self, delta: isize) {
+        let panels = self.visible_panels();
+        if panels.is_empty() {
+            return;
+        }
+        let len = panels.len() as isize;
+        let next = match panels.iter().position(|p| *p == self.focus) {
+            Some(idx) => {
+                let n = (idx as isize + delta).rem_euclid(len);
+                panels[n as usize]
+            }
+            None => {
+                // 当前焦点落在被隐藏的面板上：前进回到终端，后退到最后一个可见面板。
+                if delta >= 0 {
+                    panels[0]
                 } else {
-                    Focus::Sidebar
+                    panels[panels.len() - 1]
                 }
             }
-            Focus::Sidebar => {
-                if self.sftp_visible {
-                    Focus::Sftp
-                } else {
-                    Focus::Terminal
-                }
-            }
-            Focus::Sftp => Focus::Terminal,
         };
+        if self.focus != next {
+            self.focus = next;
+            self.force_redraw = true;
+        }
+    }
+
+    /// 循环切换焦点：所有可见面板按 终端 → 侧栏 → SFTP → 终端 循环。
+    pub fn cycle_focus(&mut self) {
+        self.move_focus(1);
+    }
+
+    /// 反向循环切换焦点（Shift+Tab / h / ←）。
+    pub fn cycle_focus_back(&mut self) {
+        self.move_focus(-1);
+    }
+
+    /// 如果焦点所在面板已隐藏，把焦点收回终端。
+    pub fn ensure_focus_visible(&mut self) {
+        let hidden = match self.focus {
+            Focus::Terminal => false,
+            Focus::Sidebar => !self.sidebar_visible,
+            Focus::Sftp => !self.sftp_visible,
+        };
+        if hidden {
+            self.focus = Focus::Terminal;
+            self.force_redraw = true;
+        }
+    }
+
+    /// 校验并保存主机草稿（主循环执行 `Action::SaveHost` 时调用）。
+    ///
+    /// 新建主机时生成唯一 id，编辑已有主机时保留原 id 与凭据引用；
+    /// 保存成功后把 `selected_host` 指向该主机并写入状态栏提示。
+    /// 返回保存后的主机在 `hosts` 中的下标。
+    pub fn save_host(
+        &mut self,
+        draft: HostDraft,
+        is_new: bool,
+        cfg_path: &std::path::Path,
+    ) -> Result<usize, String> {
+        draft.validate()?;
+        let draft_id = draft.id.clone();
+        let mut host = draft.to_host();
+        if host.name.trim().is_empty() {
+            host.name = host.host.clone();
+        }
+        let idx = if is_new {
+            host.id = generate_host_id(&self.hosts);
+            self.hosts.push(host);
+            self.hosts.len() - 1
+        } else {
+            let idx = self
+                .hosts
+                .iter()
+                .position(|h| h.id == draft_id)
+                .ok_or_else(|| "找不到要编辑的主机".to_string())?;
+            self.hosts[idx] = host;
+            idx
+        };
+        self.selected_host = idx;
         self.force_redraw = true;
+        match self.save_config(cfg_path) {
+            Ok(()) => {
+                self.set_status("主机已保存", StatusKind::Success);
+                Ok(idx)
+            }
+            Err(e) => {
+                self.set_status(e.clone(), StatusKind::Error);
+                Err(e)
+            }
+        }
     }
 
     /// 执行菜单项对应的命令，返回需要主循环执行的动作。
@@ -564,12 +726,14 @@ impl App {
                 if let Some(h) = self.hosts.get(self.selected_host) {
                     let host_id = h.id.clone();
                     self.focus = Focus::Terminal;
+                    self.mode = Mode::Terminal;
                     actions.push(Action::Connect { host_id, password: None });
                 }
             }
             MenuCommand::CopyHostAddress => self.copy_host_address(),
             MenuCommand::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
+                self.ensure_focus_visible();
                 self.force_redraw = true;
             }
             MenuCommand::ToggleSftp => actions.push(Action::ToggleSftp),
@@ -740,6 +904,7 @@ impl App {
                     if double {
                         self.last_click = None;
                         self.focus = Focus::Terminal;
+                        self.mode = Mode::Terminal;
                         actions.push(Action::Connect { host_id: self.hosts[idx].id.clone(), password: None });
                     }
                 } else if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
@@ -905,9 +1070,16 @@ impl App {
             Modal::HostEditor(mut h) => {
                 if let Some(b) = button {
                     match b {
-                        ModalButton::Confirm => {
-                            actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
-                        }
+                        ModalButton::Confirm => match h.draft.validate() {
+                            Ok(()) => {
+                                actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
+                            }
+                            Err(msg) => {
+                                h.error = Some(msg);
+                                h.editing = false;
+                                self.modal = Some(Modal::HostEditor(h));
+                            }
+                        },
                         ModalButton::Cancel | ModalButton::Close => {}
                     }
                 } else if let Some(idx) = row {
@@ -973,6 +1145,7 @@ impl App {
         }
 
         // leader 键（可配置，默认 Ctrl+O；旧默认 Ctrl+Space 仍可通过配置启用）。
+        // 两种模式（命令 / 终端）下都可用。
         if self.leader.matches(&key) {
             self.leader_pending = true;
             return Vec::new();
@@ -983,16 +1156,258 @@ impl App {
             return self.handle_leader_key(key);
         }
 
-        // 复制 / 粘贴：Ctrl+Shift+C/V 与 macOS 的 Command+C/V 都可以。
+        // 复制 / 粘贴：Ctrl+Shift+C/V 与 macOS 的 Command+C/V 都可以（两种模式下都可用）。
         if let Some(action) = clipboard_action(&key) {
             return vec![action];
         }
 
-        match self.focus {
-            Focus::Sidebar => self.handle_sidebar_key(key),
-            Focus::Sftp => self.handle_sftp_key(key),
-            Focus::Terminal => self.handle_terminal_key(key),
+        match self.mode {
+            Mode::Command => self.handle_command_key(key),
+            Mode::Terminal => self.handle_terminal_mode_key(key),
         }
+    }
+
+    /// 进入终端（编辑）模式。
+    fn enter_terminal_mode(&mut self) {
+        self.mode = Mode::Terminal;
+        self.focus = Focus::Terminal;
+        self.force_redraw = true;
+    }
+
+    /// 命令模式（Vim 风格 Normal 模式）按键处理：只做本地界面操作，不发给远端。
+    fn handle_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        // 命令模式下不处理带 Ctrl / Alt / Cmd 的按键（leader 与复制粘贴已在外层处理）。
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        match key.code {
+            KeyCode::Tab => {
+                self.cycle_focus();
+                return actions;
+            }
+            KeyCode::BackTab => {
+                self.cycle_focus_back();
+                return actions;
+            }
+            KeyCode::Esc => {
+                // 命令模式 Esc：把原始 ESC 字节发给当前活动会话（用于退出远端 vim 的 insert 等）。
+                if let Some(s) = self.active_session() {
+                    actions.push(Action::SendInput { session: s.id, bytes: vec![0x1b] });
+                }
+                return actions;
+            }
+            KeyCode::Char('[') => {
+                actions.push(Action::PrevSession);
+                return actions;
+            }
+            KeyCode::Char(']') => {
+                actions.push(Action::NextSession);
+                return actions;
+            }
+            KeyCode::Char('i') => {
+                self.enter_terminal_mode();
+                return actions;
+            }
+            KeyCode::Left => {
+                self.cycle_focus_back();
+                return actions;
+            }
+            KeyCode::Right => {
+                self.cycle_focus();
+                return actions;
+            }
+            KeyCode::Char('h') => {
+                if self.focus == Focus::Sftp {
+                    // SFTP 焦点下保留现有 h（隐藏文件开关）快捷操作。
+                    return self.handle_sftp_command_key(key);
+                }
+                self.cycle_focus_back();
+                return actions;
+            }
+            KeyCode::Char('l') => {
+                self.cycle_focus();
+                return actions;
+            }
+            _ => {}
+        }
+        match self.focus {
+            Focus::Sidebar => self.handle_sidebar_command_key(key),
+            Focus::Sftp => self.handle_sftp_command_key(key),
+            Focus::Terminal => self.handle_terminal_command_key(key),
+        }
+    }
+
+    /// 终端输入（编辑）模式按键处理：按键编码后发给远端。
+    ///
+    /// 例外：`Esc` 退出回命令模式（不发给远端）；leader 与复制/粘贴已在外层处理。
+    fn handle_terminal_mode_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if key.code == KeyCode::Esc {
+            self.mode = Mode::Command;
+            self.force_redraw = true;
+            return actions;
+        }
+        // 本地回滚键组（默认 PgUp / PgDn / Home，可在 config.toml 里改）。
+        if let Some(action) = scroll_action(&key, &self.scrollback_keys, &self.scroll_line_keys) {
+            match action {
+                ScrollAction::Page(code) => {
+                    self.scroll_page(code);
+                }
+                ScrollAction::Line(code) => {
+                    self.scroll_line(code);
+                }
+            }
+            if !self.send_scrollback_to_remote {
+                // 默认：这些键只在本地回滚，不发给远端。
+                return actions;
+            }
+            // 配置要求同时发给远端（例如让 less / vim 也能用 PgUp），继续往下走。
+        }
+        let term_mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
+        if let Some(bytes) = encode_key(&key, &term_mode) {
+            if let Some(s) = self.active_session() {
+                let id = s.id;
+                actions.push(Action::SendInput { session: id, bytes });
+            }
+        }
+        actions
+    }
+
+    /// 命令模式、焦点在终端：h/l/i/Tab/Esc 等已在外层处理，这里处理滚回与进入终端模式。
+    fn handle_terminal_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        match key.code {
+            KeyCode::Enter => {
+                self.enter_terminal_mode();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.scroll_line(KeyCode::Down);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.scroll_line(KeyCode::Up);
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.scroll_page(KeyCode::Home);
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.scroll_page(KeyCode::End);
+            }
+            KeyCode::PageUp => {
+                self.scroll_page(KeyCode::PageUp);
+            }
+            KeyCode::PageDown => {
+                self.scroll_page(KeyCode::PageDown);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// 命令模式、焦点在侧栏。
+    fn handle_sidebar_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let mut actions = Vec::new();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected_host = self.selected_host.saturating_sub(1);
+                self.force_redraw = true;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.selected_host + 1 < self.hosts.len() {
+                    self.selected_host += 1;
+                }
+                self.force_redraw = true;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.selected_host = 0;
+                self.force_redraw = true;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.selected_host = self.hosts.len().saturating_sub(1);
+                self.force_redraw = true;
+            }
+            KeyCode::Enter => {
+                if let Some(h) = self.hosts.get(self.selected_host) {
+                    let id = h.id.clone();
+                    self.focus = Focus::Terminal;
+                    self.mode = Mode::Terminal;
+                    self.force_redraw = true;
+                    actions.push(Action::Connect { host_id: id, password: None });
+                }
+            }
+            KeyCode::Char('a') => actions.push(Action::NewHost),
+            KeyCode::Char('e') => actions.push(Action::EditHost),
+            KeyCode::Char('d') => actions.push(Action::DeleteHost),
+            _ => {}
+        }
+        actions
+    }
+
+    /// 命令模式、焦点在 SFTP：保留现有快捷操作键与列表导航。
+    fn handle_sftp_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let session = match self.sftp.as_ref() {
+            Some(p) => p.session,
+            None => return actions,
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(p) = self.sftp.as_mut() {
+                    p.selected = p.selected.saturating_sub(1);
+                }
+                self.force_redraw = true;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(p) = self.sftp.as_mut() {
+                    if p.selected + 1 < p.entries.len() {
+                        p.selected += 1;
+                    }
+                }
+                self.force_redraw = true;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(p) = self.sftp.as_mut() {
+                    p.selected = 0;
+                }
+                self.force_redraw = true;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if let Some(p) = self.sftp.as_mut() {
+                    p.selected = p.entries.len().saturating_sub(1);
+                }
+                self.force_redraw = true;
+            }
+            KeyCode::Enter => {
+                let entry = self.sftp.as_ref().and_then(|p| p.entries.get(p.selected)).cloned();
+                match entry {
+                    Some(e) if e.is_dir => {
+                        actions.push(Action::SftpEnterDir { session, path: e.path });
+                    }
+                    Some(e) => {
+                        actions.push(Action::SftpDownload { session, remote: e.path });
+                    }
+                    None => {}
+                }
+            }
+            KeyCode::Char('u') => actions.push(Action::SftpUpload { session }),
+            KeyCode::Char('d') => actions.push(Action::SftpDownload { session, remote: String::new() }),
+            KeyCode::Char('n') => actions.push(Action::SftpMkdir { session }),
+            KeyCode::Char('r') => actions.push(Action::SftpRename { session }),
+            KeyCode::Char('x') => actions.push(Action::SftpRemove { session }),
+            KeyCode::Char('h') => {
+                if let Some(p) = self.sftp.as_mut() {
+                    p.show_hidden = !p.show_hidden;
+                }
+                actions.push(Action::SftpRefresh { session });
+            }
+            KeyCode::Char('f') => {
+                actions.push(Action::SftpRefresh { session });
+            }
+            KeyCode::Char('.') | KeyCode::Backspace => {
+                actions.push(Action::SftpEnterDir { session, path: "..".into() });
+            }
+            _ => {}
+        }
+        actions
     }
 
     /// 菜单打开时的键盘处理：方向键选择、Enter 执行、Esc 关闭。
@@ -1055,6 +1470,7 @@ impl App {
         match key.code {
             KeyCode::Char('h') | KeyCode::Char('H') => {
                 self.sidebar_visible = !self.sidebar_visible;
+                self.ensure_focus_visible();
                 self.force_redraw = true;
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -1091,25 +1507,8 @@ impl App {
                 actions.push(Action::SetHostKeyPassphrase);
             }
             KeyCode::Char('f') | KeyCode::Char('F') => {
-                // 循环切换焦点：终端 → 侧栏 → SFTP → 终端。
-                self.focus = match self.focus {
-                    Focus::Terminal => {
-                        if self.sftp_visible {
-                            Focus::Sftp
-                        } else {
-                            Focus::Sidebar
-                        }
-                    }
-                    Focus::Sidebar => {
-                        if self.sftp_visible {
-                            Focus::Sftp
-                        } else {
-                            Focus::Terminal
-                        }
-                    }
-                    Focus::Sftp => Focus::Terminal,
-                };
-                self.force_redraw = true;
+                // 在所有可见面板间循环切换焦点（隐藏面板不参与）。
+                self.cycle_focus();
             }
             KeyCode::Tab => {
                 // 把真实的 Tab 发送给远端。
@@ -1128,45 +1527,6 @@ impl App {
                 }
             }
             _ => {}
-        }
-        actions
-    }
-
-    /// 终端获得焦点时的按键处理。
-    fn handle_terminal_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        // 会话切换。
-        if key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::CONTROL) {
-            actions.push(Action::NextSession);
-            return actions;
-        }
-        if key.code == KeyCode::BackTab {
-            actions.push(Action::PrevSession);
-            return actions;
-        }
-        // 本地回滚键组（默认 PgUp / PgDn / Home，可在 config.toml 里改）。
-        if let Some(action) = scroll_action(&key, &self.scrollback_keys, &self.scroll_line_keys) {
-            match action {
-                ScrollAction::Page(code) => {
-                    self.scroll_page(code);
-                }
-                ScrollAction::Line(code) => {
-                    self.scroll_line(code);
-                }
-            }
-            if !self.send_scrollback_to_remote {
-                // 默认：这些键只在本地回滚，不发给远端。
-                return actions;
-            }
-            // 配置要求同时发给远端（例如让 less / vim 也能用 PgUp），继续往下走。
-        }
-        // 其它按键转发给远端。
-        let mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
-        if let Some(bytes) = encode_key(&key, &mode) {
-            if let Some(s) = self.active_session() {
-                let id = s.id;
-                actions.push(Action::SendInput { session: id, bytes });
-            }
         }
         actions
     }
@@ -1248,96 +1608,6 @@ impl App {
         Ok(Some((self.sessions[idx].id, bytes)))
     }
 
-    /// 侧栏获得焦点时的按键处理。
-    fn handle_sidebar_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_host = self.selected_host.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_host + 1 < self.hosts.len() {
-                    self.selected_host += 1;
-                }
-            }
-            KeyCode::Home => self.selected_host = 0,
-            KeyCode::End => {
-                self.selected_host = self.hosts.len().saturating_sub(1);
-            }
-            KeyCode::Enter => {
-                if let Some(h) = self.hosts.get(self.selected_host) {
-                    let id = h.id.clone();
-                    self.focus = Focus::Terminal;
-                    actions.push(Action::Connect { host_id: id, password: None });
-                }
-            }
-            KeyCode::Char('a') => actions.push(Action::NewHost),
-            KeyCode::Char('e') => actions.push(Action::EditHost),
-            KeyCode::Char('d') => actions.push(Action::DeleteHost),
-            KeyCode::Esc => self.focus = Focus::Terminal,
-            KeyCode::Tab => {
-                self.focus = Focus::Terminal;
-            }
-            _ => {}
-        }
-        actions
-    }
-
-    /// SFTP 面板获得焦点时的按键处理。
-    fn handle_sftp_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let session = match self.sftp.as_ref() {
-            Some(p) => p.session,
-            None => return actions,
-        };
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.selected = p.selected.saturating_sub(1);
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    if p.selected + 1 < p.entries.len() {
-                        p.selected += 1;
-                    }
-                }
-            }
-            KeyCode::Enter => {
-                let entry = self.sftp.as_ref().and_then(|p| p.entries.get(p.selected)).cloned();
-                match entry {
-                    Some(e) if e.is_dir => {
-                        actions.push(Action::SftpEnterDir { session, path: e.path });
-                    }
-                    Some(e) => {
-                        actions.push(Action::SftpDownload { session, remote: e.path });
-                    }
-                    None => {}
-                }
-            }
-            KeyCode::Char('u') => actions.push(Action::SftpUpload { session }),
-            KeyCode::Char('d') => actions.push(Action::SftpDownload { session, remote: String::new() }),
-            KeyCode::Char('n') => actions.push(Action::SftpMkdir { session }),
-            KeyCode::Char('r') => actions.push(Action::SftpRename { session }),
-            KeyCode::Char('x') => actions.push(Action::SftpRemove { session }),
-            KeyCode::Char('h') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.show_hidden = !p.show_hidden;
-                }
-                actions.push(Action::SftpRefresh { session });
-            }
-            KeyCode::Char('f') => {
-                actions.push(Action::SftpRefresh { session });
-            }
-            KeyCode::Char('.') | KeyCode::Backspace => {
-                actions.push(Action::SftpEnterDir { session, path: "..".into() });
-            }
-            KeyCode::Esc => self.focus = Focus::Terminal,
-            _ => {}
-        }
-        actions
-    }
-
     /// 模态框按键处理。
     fn handle_modal_key(&mut self, key: KeyEvent) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -1394,18 +1664,47 @@ impl App {
                 }
             },
             Modal::HostEditor(mut h) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+
+                // Ctrl+S 在编辑和非编辑状态下都保存（不得把 's' 插入字段）。
+                if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                    match h.draft.validate() {
+                        Ok(()) => {
+                            actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
+                            // 保存成功：模态框关闭（self.modal 不再放回）。
+                        }
+                        Err(msg) => {
+                            h.error = Some(msg);
+                            h.editing = false;
+                            self.modal = Some(Modal::HostEditor(h));
+                        }
+                    }
+                    return actions;
+                }
+
                 if h.editing {
+                    // 编辑状态：Esc 结束本次字段编辑（保留已输入内容），不关闭模态框。
                     match key.code {
-                        KeyCode::Enter | KeyCode::Esc => h.editing = false,
+                        KeyCode::Enter | KeyCode::Esc => {
+                            h.editing = false;
+                            self.modal = Some(Modal::HostEditor(h));
+                        }
                         KeyCode::Backspace => {
                             h.field_value_mut().pop();
+                            self.modal = Some(Modal::HostEditor(h));
                         }
-                        KeyCode::Char(c) => {
+                        KeyCode::Char(c) if !ctrl && !blocked => {
+                            // 只插入字符：其它 Ctrl / Alt / Cmd 组合键不插入字面字符。
                             h.field_value_mut().push(c);
+                            self.modal = Some(Modal::HostEditor(h));
                         }
-                        _ => {}
+                        _ => {
+                            self.modal = Some(Modal::HostEditor(h));
+                        }
                     }
                 } else {
+                    // 非编辑状态：Esc 取消并关闭模态框。
                     match key.code {
                         KeyCode::Esc => {}
                         KeyCode::Enter => {
@@ -1416,11 +1715,11 @@ impl App {
                                     AuthKind::Key => AuthKind::KeyOrPassword,
                                     AuthKind::KeyOrPassword => AuthKind::Password,
                                 };
-                                self.modal = Some(Modal::HostEditor(h));
                             } else {
                                 h.editing = true;
-                                self.modal = Some(Modal::HostEditor(h));
+                                h.error = None;
                             }
+                            self.modal = Some(Modal::HostEditor(h));
                         }
                         KeyCode::Up => {
                             h.field = h.field.saturating_sub(1);
@@ -1439,9 +1738,6 @@ impl App {
                         KeyCode::BackTab => {
                             h.field = (h.field + HOST_FIELDS.len() - 1) % HOST_FIELDS.len();
                             self.modal = Some(Modal::HostEditor(h));
-                        }
-                        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
                         }
                         _ => {
                             self.modal = Some(Modal::HostEditor(h));
@@ -1807,6 +2103,20 @@ pub fn saved_credential_count(vault: &Option<Vault>) -> usize {
     vault.as_ref().map(|v| v.len()).unwrap_or(0)
 }
 
+/// 生成不与现有主机冲突的唯一 id。
+pub fn generate_host_id(existing: &[HostConfig]) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let base = format!("host-{nanos}");
+    let mut candidate = base.clone();
+    let mut n = 2u64;
+    while existing.iter().any(|h| h.id == candidate) {
+        candidate = format!("{base}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
 /// 主机 key（用于 known_hosts）。
 pub fn known_hosts_key(host: &HostConfig) -> String {
     host.known_hosts_key()
@@ -1880,6 +2190,8 @@ mod tests {
             Action::Connect { host_id, .. } => assert_eq!(host_id, "h1"),
             other => panic!("unexpected action: {other:?}"),
         }
+        assert_eq!(a.mode, Mode::Terminal, "双击连接后应进入终端模式");
+        assert_eq!(a.focus, Focus::Terminal);
     }
 
     #[test]
@@ -1913,6 +2225,8 @@ mod tests {
             Action::Connect { host_id, .. } => assert_eq!(host_id, "h2"),
             other => panic!("unexpected action: {other:?}"),
         }
+        assert_eq!(a.mode, Mode::Terminal, "侧栏 Enter 连接后应进入终端模式");
+        assert_eq!(a.focus, Focus::Terminal);
     }
 
     #[test]
@@ -2118,10 +2432,18 @@ mod tests {
     }
 
     #[test]
-    fn tab_switches_session_in_terminal_focus() {
+    fn new_session_switch_keys_replace_terminal_tab() {
         let mut a = app();
+        // 默认启动在命令模式：] / [ 切换下一个 / 上一个会话。
+        assert_eq!(a.mode, Mode::Command);
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert!(matches!(actions.as_slice(), [Action::NextSession]), "{actions:?}");
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert!(matches!(actions.as_slice(), [Action::PrevSession]), "{actions:?}");
+        // 旧的 Tab 切换会话行为已迁移为循环切换可见面板焦点。
         let actions = a.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(matches!(actions[0], Action::NextSession));
+        assert!(actions.is_empty(), "Tab 不应再产生 NextSession：{actions:?}");
+        assert_eq!(a.focus, Focus::Sidebar, "Tab 应把焦点从终端切到侧栏");
     }
 
     #[test]
@@ -2167,9 +2489,441 @@ mod tests {
         h.username = "u".into();
         h.auth = AuthKind::Key;
         h.private_key_path = Some("/k".into());
+        h.credential_ref = Some("cred-id".into());
+        h.key_passphrase_ref = Some("pass-id".into());
         let draft = HostDraft::from_host(&h);
         assert_eq!(draft.port, "2222");
+        assert_eq!(draft.credential_ref.as_deref(), Some("cred-id"));
+        assert_eq!(draft.key_passphrase_ref.as_deref(), Some("pass-id"));
         let back = draft.to_host();
         assert_eq!(back, h);
+    }
+
+    // ---- A. 主机编辑 / 新建修复 ---------------------------------------
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ch(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn editor_modal(host: &str, port: &str, username: &str, editing: bool) -> HostEditorModal {
+        let mut m = HostEditorModal::for_new_host(username);
+        m.draft.host = host.into();
+        m.draft.port = port.into();
+        m.editing = editing;
+        m
+    }
+
+    #[test]
+    fn new_host_full_flow_saves_persists_and_selects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut a = app();
+        a.modal = Some(Modal::HostEditor(HostEditorModal::for_new_host("root")));
+
+        // 初始在字段 0（名称）编辑状态：逐个输入字符，模态框必须保持打开。
+        for c in "prod".chars() {
+            let actions = a.handle_key(ch(c));
+            assert!(actions.is_empty());
+            assert!(matches!(a.modal, Some(Modal::HostEditor(_))), "输入时模态框不应消失");
+        }
+        // Enter 结束名称编辑；↓ 到主机字段；Enter 进入编辑；输入主机地址。
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        for c in "10.9.8.7".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        // 移到端口字段，清空默认的 22，输入 2222。
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Backspace));
+        a.handle_key(key(KeyCode::Backspace));
+        for c in "2222".chars() {
+            a.handle_key(ch(c));
+        }
+        // 仍在编辑端口时直接按 Ctrl+S：应保存且不会把 's' 插进字段。
+        let actions = a.handle_key(ctrl('s'));
+        assert!(a.modal.is_none(), "保存成功后模态框应关闭");
+        let (draft, is_new) = match actions.as_slice() {
+            [Action::SaveHost { draft, is_new }] => (draft.clone(), *is_new),
+            other => panic!("期望 SaveHost，实际：{other:?}"),
+        };
+        assert!(is_new);
+        assert_eq!(draft.name, "prod");
+        assert_eq!(draft.host, "10.9.8.7");
+        assert_eq!(draft.port, "2222", "Ctrl+S 不应把 's' 插入端口");
+        assert_eq!(draft.username, "root");
+
+        // 模拟 main：保存到临时 config 文件并重新加载校验。
+        let idx = a.save_host(draft, is_new, &path).expect("保存应成功");
+        assert_eq!(idx, 2, "新主机应追加到 hosts 末尾");
+        assert_eq!(a.selected_host, 2, "保存后侧栏应选中新主机");
+        assert_eq!(a.hosts.len(), 3);
+        assert!(!a.hosts[2].id.is_empty());
+        let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for h in &a.hosts {
+            assert!(ids.insert(h.id.as_str()), "主机 id 不应重复：{}", h.id);
+        }
+        let status = a.status.as_ref().expect("应有状态栏提示");
+        assert_eq!(status.kind, StatusKind::Success);
+        assert!(status.text.contains("主机已保存"), "{}", status.text);
+
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.hosts.len(), 3);
+        let saved = loaded.hosts.iter().find(|h| h.name == "prod").expect("重新加载后应有新主机");
+        assert_eq!(saved.host, "10.9.8.7");
+        assert_eq!(saved.port, 2222);
+        assert_eq!(saved.username, "root");
+        assert!(saved.credential_ref.is_none());
+        assert_ne!(saved.id, "h1");
+        assert_ne!(saved.id, "h2");
+    }
+
+    #[test]
+    fn ctrl_s_while_editing_does_not_insert_s_and_other_ctrl_alt_combo_ignored() {
+        let mut a = app();
+        let mut m = HostEditorModal::for_new_host("root");
+        m.draft.host = "example.com".into();
+        m.field = 1;
+        m.editing = true;
+        a.modal = Some(Modal::HostEditor(m));
+
+        // Ctrl+A / Alt+X 不应插入字面字符。
+        a.handle_key(ctrl('a'));
+        a.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => assert_eq!(h.draft.host, "example.com"),
+            other => panic!("模态框应保持打开：{other:?}"),
+        }
+        // Ctrl+S 在编辑状态保存，且不把 's' 写入主机字段。
+        let actions = a.handle_key(ctrl('s'));
+        assert!(a.modal.is_none());
+        match actions.as_slice() {
+            [Action::SaveHost { draft, .. }] => assert_eq!(draft.host, "example.com"),
+            other => panic!("期望 SaveHost，实际：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_editor_validation_keeps_modal_and_sets_error() {
+        // 空 host
+        let mut a = app();
+        a.modal = Some(Modal::HostEditor(editor_modal("", "22", "root", true)));
+        let actions = a.handle_key(ctrl('s'));
+        assert!(actions.is_empty(), "校验失败不应产生 SaveHost：{actions:?}");
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert!(h.error.as_deref().unwrap_or("").contains("主机"), "{:?}", h.error);
+            }
+            other => panic!("校验失败应保留模态框：{other:?}"),
+        }
+
+        // 非法端口：0 / 超界 / 非数字
+        for bad in ["0", "65536", "abc", ""] {
+            let mut a = app();
+            a.modal = Some(Modal::HostEditor(editor_modal("10.0.0.1", bad, "root", false)));
+            let actions = a.handle_key(ctrl('s'));
+            assert!(actions.is_empty(), "非法端口 {bad:?} 不应产生 SaveHost");
+            match a.modal.as_ref() {
+                Some(Modal::HostEditor(h)) => {
+                    let err = h.error.as_deref().unwrap_or("");
+                    assert!(err.contains("端口"), "{bad:?} -> {err}");
+                }
+                other => panic!("校验失败应保留模态框：{other:?}"),
+            }
+        }
+
+        // 空用户名
+        let mut a = app();
+        a.modal = Some(Modal::HostEditor(editor_modal("10.0.0.1", "22", "  ", false)));
+        let actions = a.handle_key(ctrl('s'));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert!(h.error.as_deref().unwrap_or("").contains("用户名"), "{:?}", h.error);
+            }
+            other => panic!("校验失败应保留模态框：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_editor_esc_first_ends_editing_then_cancels() {
+        let mut a = app();
+        a.modal = Some(Modal::HostEditor(HostEditorModal::for_new_host("root")));
+        for c in "abc".chars() {
+            a.handle_key(ch(c));
+        }
+        // 第一次 Esc：退出字段编辑，保留已输入内容，模态框不关闭。
+        let actions = a.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert!(!h.editing);
+                assert_eq!(h.draft.name, "abc", "结束编辑不应丢失内容");
+            }
+            other => panic!("第一次 Esc 不应关闭模态框：{other:?}"),
+        }
+        // 第二次 Esc：取消并关闭。
+        let actions = a.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty());
+        assert!(a.modal.is_none());
+    }
+
+    #[test]
+    fn editing_host_preserves_credential_refs_in_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut a = app();
+        a.hosts[0].username = "root".into();
+        a.hosts[0].credential_ref = Some("h1".into());
+        a.hosts[0].key_passphrase_ref = Some("h1-key".into());
+        let mut draft = HostDraft::from_host(&a.hosts[0]);
+        assert_eq!(draft.credential_ref.as_deref(), Some("h1"));
+        assert_eq!(draft.key_passphrase_ref.as_deref(), Some("h1-key"));
+        draft.name = "alpha-edited".into();
+        let idx = a.save_host(draft, false, &path).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(a.hosts[0].name, "alpha-edited");
+        assert_eq!(a.hosts[0].credential_ref.as_deref(), Some("h1"));
+        assert_eq!(a.hosts[0].key_passphrase_ref.as_deref(), Some("h1-key"));
+
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.hosts[0].credential_ref.as_deref(), Some("h1"));
+        assert_eq!(loaded.hosts[0].key_passphrase_ref.as_deref(), Some("h1-key"));
+    }
+
+    // ---- B. 焦点切换 + Vim 模式 ----------------------------------------
+
+    fn app_with_sftp() -> App {
+        use crate::sftp::SftpEntry;
+        let mut a = app();
+        a.sftp_visible = true;
+        a.sftp = Some(SftpPanel {
+            session: 7,
+            cwd: "/home/user".into(),
+            entries: vec![
+                SftpEntry {
+                    name: "a.txt".into(),
+                    path: "/home/user/a.txt".into(),
+                    is_dir: false,
+                    size: 12,
+                    permissions: None,
+                },
+                SftpEntry {
+                    name: "docs".into(),
+                    path: "/home/user/docs".into(),
+                    is_dir: true,
+                    size: 0,
+                    permissions: None,
+                },
+            ],
+            selected: 0,
+            show_hidden: false,
+            busy: false,
+            message: None,
+        });
+        a
+    }
+
+    #[test]
+    fn default_mode_is_command_and_i_enters_terminal_esc_returns() {
+        let mut a = app();
+        assert_eq!(a.mode, Mode::Command);
+        let actions = a.handle_key(ch('i'));
+        assert!(actions.is_empty(), "i 只是切换模式，不发给远端：{actions:?}");
+        assert_eq!(a.mode, Mode::Terminal);
+        assert_eq!(a.focus, Focus::Terminal);
+        let actions = a.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty(), "终端模式 Esc 不发给远端：{actions:?}");
+        assert_eq!(a.mode, Mode::Command);
+        // 焦点在终端时 Enter 也可进入终端模式。
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        assert_eq!(a.mode, Mode::Terminal);
+        a.handle_key(key(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Command);
+    }
+
+    #[test]
+    fn command_mode_esc_without_session_is_noop() {
+        let mut a = app();
+        assert_eq!(a.mode, Mode::Command);
+        let actions = a.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty());
+        assert_eq!(a.mode, Mode::Command);
+    }
+
+    #[test]
+    fn command_mode_h_l_arrow_move_focus_between_visible_panels() {
+        let mut a = app();
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(ch('l'));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(ch('h'));
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(key(KeyCode::Right));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(key(KeyCode::Left));
+        assert_eq!(a.focus, Focus::Terminal);
+
+        // 有 SFTP 时 h/l 也参与循环。
+        a.sftp_visible = true;
+        a.focus = Focus::Terminal;
+        a.handle_key(ch('l'));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(ch('l'));
+        assert_eq!(a.focus, Focus::Sftp);
+        a.handle_key(ch('l'));
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(ch('h'));
+        assert_eq!(a.focus, Focus::Sftp);
+    }
+
+    #[test]
+    fn current_focus_cycle_tab_shift_tab_and_leader_f_include_sidebar() {
+        // sidebar + terminal（SFTP 隐藏）
+        let mut a = app();
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Terminal);
+
+        // sidebar + terminal + SFTP：修复了以前 Terminal → SFTP → Terminal 跳过侧栏的 bug
+        a.sftp_visible = true;
+        a.focus = Focus::Terminal;
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Sftp);
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Sftp);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Sidebar);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Terminal);
+
+        // leader f 同样走统一循环，不再跳过侧栏
+        a.sftp_visible = true;
+        a.focus = Focus::Terminal;
+        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        a.handle_key(ch('f'));
+        assert_eq!(a.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn hidden_panels_are_skipped_in_focus_cycles() {
+        let mut a = app();
+        a.sidebar_visible = false;
+        a.sftp_visible = true;
+        a.focus = Focus::Terminal;
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Sftp);
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Sftp);
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Terminal);
+
+        a.sftp_visible = false;
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(a.focus, Focus::Terminal, "只剩终端时焦点保持不变");
+        a.handle_key(key(KeyCode::BackTab));
+        assert_eq!(a.focus, Focus::Terminal);
+    }
+
+    #[test]
+    fn command_mode_sidebar_j_k_g_g_enter() {
+        let mut a = app();
+        a.focus = Focus::Sidebar;
+        assert_eq!(a.selected_host, 0);
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_host, 1);
+        a.handle_key(ch('k'));
+        assert_eq!(a.selected_host, 0);
+        a.handle_key(ch('G'));
+        assert_eq!(a.selected_host, 1);
+        a.handle_key(ch('g'));
+        assert_eq!(a.selected_host, 0);
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(actions.as_slice(), [Action::Connect { host_id, .. }] if host_id == "h1"));
+        assert_eq!(a.focus, Focus::Terminal);
+        assert_eq!(a.mode, Mode::Terminal);
+    }
+
+    #[test]
+    fn command_mode_sftp_navigation_and_shortcuts_preserved() {
+        let mut a = app_with_sftp();
+        a.focus = Focus::Sftp;
+        a.handle_key(ch('j'));
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 1);
+        a.handle_key(ch('k'));
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        a.handle_key(ch('G'));
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 1);
+        a.handle_key(ch('g'));
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+
+        // 保留现有快捷操作键：h 切换隐藏文件（而不是移动焦点）。
+        let actions = a.handle_key(ch('h'));
+        assert!(a.sftp.as_ref().unwrap().show_hidden);
+        assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]));
+        assert_eq!(a.focus, Focus::Sftp);
+
+        let actions = a.handle_key(ch('u'));
+        assert!(matches!(actions.as_slice(), [Action::SftpUpload { session: 7 }]));
+        let actions = a.handle_key(ch('d'));
+        assert!(matches!(actions.as_slice(), [Action::SftpDownload { session: 7, .. }]));
+        let actions = a.handle_key(ch('n'));
+        assert!(matches!(actions.as_slice(), [Action::SftpMkdir { session: 7 }]));
+        let actions = a.handle_key(ch('r'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRename { session: 7 }]));
+        let actions = a.handle_key(ch('x'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRemove { session: 7 }]));
+        let actions = a.handle_key(ch('f'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]));
+        let actions = a.handle_key(ch('.'));
+        assert!(matches!(actions.as_slice(), [Action::SftpEnterDir { session: 7, path }] if path == ".."));
+
+        // l / → 从 SFTP 继续移动焦点；← 反向。
+        a.handle_key(ch('l'));
+        assert_eq!(a.focus, Focus::Terminal);
+        a.handle_key(key(KeyCode::Left));
+        assert_eq!(a.focus, Focus::Sftp);
+
+        // Enter 在目录项上进入目录。
+        a.handle_key(ch('j'));
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SftpEnterDir { session: 7, path }] if path == "/home/user/docs"
+        ));
+    }
+
+    #[test]
+    fn leader_and_clipboard_work_in_terminal_mode() {
+        let mut a = app();
+        a.mode = Mode::Terminal;
+        a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        a.handle_key(ch('h'));
+        assert!(!a.sidebar_visible, "终端模式下 leader 快捷键仍应可用");
+        let actions =
+            a.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert!(matches!(actions.as_slice(), [Action::CopySelection]));
     }
 }

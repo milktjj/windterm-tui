@@ -5,9 +5,10 @@
  1. 在临时目录起一个独立的 sshd（临时主机密钥 / 临时 authorized_keys / 高位端口）；
  2. 生成一份指向该 sshd 的 windterm-tui 配置；
  3. 用 PTY 启动 `wtui`（真实二进制），抓取屏幕输出；
- 4. 发送按键：Ctrl+O → f（切换焦点到侧栏）→ Enter（连接）；
- 5. 在会话里执行 `echo PTY_SMOKE_OK`，断言屏幕上出现了该标记；
- 6. 清理：结束进程、杀掉 sshd、删除临时目录。
+ 4. 发送按键：Ctrl+O → n 新建主机并保存（写入 config.toml）；
+ 5. Ctrl+O → f（焦点切到侧栏）→ g（选到第一台主机）→ Enter（连接并进入终端模式）；
+ 6. 终端模式按 Esc 回到命令模式、再按 i 进入终端模式，执行 `echo PTY_SMOKE_OK`；
+ 7. 清理：结束进程、杀掉 sshd、删除临时目录。
 
 用法： python3 scripts/pty_smoke.py [--binary target/debug/wtui]
 退出码 0 表示通过。
@@ -286,11 +287,11 @@ def main():
                     return
                 captured.extend(data)
 
-    def wait_for(text, timeout):
+    def wait_for(text, timeout, start=0):
         end = time.time() + timeout
         while time.time() < end:
             pump(0.2)
-            if text in strip_ansi(bytes(captured)):
+            if text in strip_ansi(bytes(captured[start:])):
                 return True
         return False
 
@@ -323,19 +324,81 @@ def main():
         os.write(fd, b"\x1b")
         pump(0.5)
 
-        # Ctrl+O（leader）→ f：切换焦点到侧栏
+        # ---- 新建主机并保存（默认启动在命令模式） ----
+        # Ctrl+O（leader）→ n 打开新建主机弹窗。
+        mark = len(captured)
+        os.write(fd, b"\x0f")
+        time.sleep(0.2)
+        os.write(fd, b"n")
+        if not wait_for("新建主机", 5, mark):
+            log("失败：Ctrl+O n 没有打开新建主机弹窗")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2000:]))
+            return 1
+        time.sleep(0.2)
+        # 初始在名称字段编辑中：输入名称 → Enter 结束编辑。
+        os.write(fd, b"smoke2\r")
+        time.sleep(0.2)
+        # Tab 到主机字段 → Enter 编辑 → 输入地址 → Enter 结束编辑。
+        os.write(fd, b"\t\r10.1.2.3\r")
+        time.sleep(0.2)
+        # Tab 到端口字段 → Enter 编辑 → 清空 22 → 输入 2200。
+        os.write(fd, b"\t\r\x7f\x7f2200")
+        time.sleep(0.2)
+        # 正在编辑端口时直接 Ctrl+S（0x13）：应保存且不能把 's' 写进端口。
+        mark = len(captured)
+        os.write(fd, b"\x13")
+        if not wait_for("主机已保存", 5, mark):
+            log("失败：Ctrl+S 没有保存新建主机")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2000:]))
+            return 1
+        pump(0.5)
+        with open(app_cfg, "r", encoding="utf-8") as f:
+            saved_cfg = f.read()
+        if (
+            'name = "smoke2"' not in saved_cfg
+            or 'host = "10.1.2.3"' not in saved_cfg
+            or "port = 2200" not in saved_cfg
+        ):
+            log("失败：新建主机没有正确写入 config.toml")
+            log(saved_cfg)
+            return 1
+        log("PASS-1c 新建主机已通过 Ctrl+S 保存并写入 config.toml（端口 2200）")
+
+        # Ctrl+O（leader）→ f：切换焦点到侧栏；g：选到第一台主机（smokehost）。
         os.write(fd, b"\x0f")
         time.sleep(0.3)
         os.write(fd, b"f")
-        time.sleep(0.5)
+        time.sleep(0.4)
+        os.write(fd, b"g")
+        time.sleep(0.3)
 
-        # Enter：连接
+        # Enter：连接并进入终端模式
         os.write(fd, b"\r")
-        time.sleep(2.0)
-        pump(1.0)
-        log("PASS-2 已发送连接按键")
+        if not wait_for("已连接到", 15):
+            log("失败：侧栏 Enter 没有连接到 smokehost")
+            log(repr(strip_ansi(bytes(captured))[-3000:]))
+            return 1
+        pump(0.5)
+        log("PASS-2 已通过命令模式侧栏 Enter 连接（进入终端模式）")
 
-        # 在会话里执行命令
+        # 终端模式 Esc：退回命令模式（不发给远端）。
+        mark = len(captured)
+        os.write(fd, b"\x1b")
+        if not wait_for("命令", 5, mark):
+            log("失败：终端模式 Esc 没有退回命令模式")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2000:]))
+            return 1
+        log("PASS-2b 终端模式 Esc 退回命令模式")
+        # 命令模式 i：进入终端模式。
+        mark = len(captured)
+        os.write(fd, b"i")
+        if not wait_for("终端", 5, mark):
+            log("失败：命令模式 i 没有进入终端模式")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2000:]))
+            return 1
+        log("PASS-2c 命令模式 i 进入终端模式")
+
+        # 在会话里执行命令（终端模式下直接输入）
         os.write(fd, b"echo PTY_SMOKE_OK\r")
         ok = wait_for("PTY_SMOKE_OK", 20)
         pump(1.0)

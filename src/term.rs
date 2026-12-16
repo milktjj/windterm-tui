@@ -122,11 +122,12 @@ impl TerminalState {
     }
 
     /// 回滚 / 前滚显示。
+    ///
+    /// `delta > 0` 向历史顶部滚动，`delta < 0` 向最新输出滚动（与
+    /// alacritty_terminal 的 `Scroll::Delta` 方向一致）。
     pub fn scroll_display(&mut self, delta: i32) {
-        if delta > 0 {
+        if delta != 0 {
             self.term.scroll_display(Scroll::Delta(delta));
-        } else if delta < 0 {
-            self.term.scroll_display(Scroll::Delta(-delta));
         }
     }
 
@@ -580,6 +581,9 @@ mod tests {
         t.scroll_display(3);
         assert!(t.is_scrolled_back());
         assert!(t.visible_lines().iter().any(|l| l.contains("line5")));
+        // 负增量应向前滚动回最新输出方向（修复负值被反向处理的问题）。
+        t.scroll_display(-2);
+        assert_eq!(t.display_offset(), 1);
         t.scroll_to_bottom();
         assert!(!t.is_scrolled_back());
     }

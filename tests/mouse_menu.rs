@@ -268,11 +268,23 @@ fn view_menu_sidebar_toggle_and_cycle_focus_work_directly() {
     let _ = render(&mut app, 100, 24);
     assert!(app.layout.sidebar.is_none());
 
+    // 侧栏已隐藏：切换焦点不会进入隐藏面板，焦点保持终端。
     app.focus = Focus::Terminal;
     open_bar_menu(&mut app, MenuKind::View, 100, 24);
     let actions = click_menu_command(&mut app, MenuCommand::CycleFocus);
     assert!(actions.is_empty());
-    assert_eq!(app.focus, Focus::Sidebar, "切换焦点应循环到侧栏");
+    assert_eq!(app.focus, Focus::Terminal, "隐藏的侧栏不应进入焦点循环");
+
+    // 重新显示侧栏后再切换焦点 → 侧栏。
+    open_bar_menu(&mut app, MenuKind::View, 100, 24);
+    let actions = click_menu_command(&mut app, MenuCommand::ToggleSidebar);
+    assert!(actions.is_empty());
+    assert!(app.sidebar_visible);
+    app.focus = Focus::Terminal;
+    open_bar_menu(&mut app, MenuKind::View, 100, 24);
+    let actions = click_menu_command(&mut app, MenuCommand::CycleFocus);
+    assert!(actions.is_empty());
+    assert_eq!(app.focus, Focus::Sidebar, "切换焦点应循环到可见侧栏");
 }
 
 #[test]
@@ -804,4 +816,36 @@ fn host_and_sftp_context_menus_have_expected_item_count() {
     assert_eq!(menu_items(MenuKind::Host).len(), 6);
     assert_eq!(menu_items(MenuKind::View).len(), 3);
     assert_eq!(menu_items(MenuKind::Help).len(), 2);
+}
+
+#[test]
+fn host_editor_mouse_save_validates_and_keeps_modal_on_error() {
+    let mut app = app_with_hosts();
+    let mut m = HostEditorModal::for_new_host("root");
+    m.draft.host = String::new();
+    m.editing = false;
+    app.modal = Some(Modal::HostEditor(m));
+    let _ = render(&mut app, 100, 24);
+    let save = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, save);
+    assert!(actions.is_empty(), "校验失败不应产生 SaveHost：{actions:?}");
+    match app.modal.as_ref() {
+        Some(Modal::HostEditor(h)) => {
+            assert!(h.error.as_deref().unwrap_or("").contains("主机"), "{:?}", h.error);
+            assert!(!h.editing);
+        }
+        other => panic!("校验失败应保留主机编辑框：{other:?}"),
+    }
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("错误"), "屏幕应显示校验错误：\n{text}");
+
+    // 修正后再次点击保存可成功。
+    if let Some(Modal::HostEditor(h)) = app.modal.as_mut() {
+        h.draft.host = "10.0.0.9".into();
+    }
+    let _ = render(&mut app, 100, 24);
+    let save = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, save);
+    assert!(matches!(actions.as_slice(), [Action::SaveHost { .. }]), "{actions:?}");
+    assert!(app.modal.is_none());
 }
