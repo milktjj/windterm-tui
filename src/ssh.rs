@@ -35,7 +35,26 @@ pub enum SshEvent {
     /// 出错。
     Error { session: usize, message: String },
     /// 协议层需要密码：请用户从已保存凭据中选择。
-    NeedCredential { host_id: String, reply: oneshot::Sender<Option<String>> },
+    NeedCredential { host_id: String, reply: oneshot::Sender<Option<CredentialReply>> },
+}
+
+/// 用户在凭据选择弹窗里选定（或手动输入）的认证答复。
+///
+/// `username` 非空时优先于主机配置的用户名（命名凭证自带用户名）；
+/// `password` 为实际密码。`Debug` 实现绝不输出密码明文。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CredentialReply {
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for CredentialReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialReply")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 /// SSH 错误。
@@ -143,7 +162,7 @@ impl std::fmt::Debug for SshSession {
 }
 
 /// 连接请求。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectRequest {
     pub host: HostConfig,
     /// 已知密码（用户已从凭据库选择）。
@@ -153,6 +172,18 @@ pub struct ConnectRequest {
     /// 初始终端尺寸。
     pub cols: u16,
     pub rows: u16,
+}
+
+impl std::fmt::Debug for ConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectRequest")
+            .field("host", &self.host.id)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("key_passphrase", &self.key_passphrase.as_ref().map(|_| "***"))
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
 }
 
 /// 一个已建立的 SSH 会话。
@@ -263,6 +294,7 @@ pub async fn connect(
         }
     }
 
+    let mut auth_username = host.username.clone();
     if !authenticated {
         // 只配置了私钥的主机：公钥失败就直接报错，不再索要密码。
         if host.auth == AuthKind::Key && password.is_none() {
@@ -279,7 +311,14 @@ pub async fn connect(
             }
             // 最多等待 5 分钟，避免任务永久挂起。
             password = match tokio::time::timeout(Duration::from_secs(300), rx).await {
-                Ok(Ok(v)) => v,
+                Ok(Ok(Some(reply))) => {
+                    // 命名凭证的用户名（非空时）优先于主机配置的用户名。
+                    if let Some(user) = reply.username.filter(|u| !u.trim().is_empty()) {
+                        auth_username = user;
+                    }
+                    reply.password
+                }
+                Ok(Ok(None)) => None,
                 _ => None,
             };
             if password.is_none() {
@@ -287,11 +326,11 @@ pub async fn connect(
             }
         }
         let auth = handle
-            .authenticate_password(host.username.clone(), password.clone().unwrap_or_default())
+            .authenticate_password(auth_username.clone(), password.clone().unwrap_or_default())
             .await
             .map_err(|e| SshError::Network(format!("密码认证失败: {e}")))?;
         if !auth.success() {
-            return Err(SshError::AuthFailed(format!("用户 {} 的密码被 {} 拒绝", host.username, host.host)));
+            return Err(SshError::AuthFailed(format!("用户 {} 的密码被 {} 拒绝", auth_username, host.host)));
         }
     }
 

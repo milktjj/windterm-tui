@@ -9,7 +9,7 @@
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（177 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（205 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 177 个测试
+cargo test                        # 205 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -56,33 +56,37 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | # | 检查项 | 命令 | 结果 | 证据 |
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
-| 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 34.24s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 177 passed / 0 failed（见 §5 汇总） |
-| 1.4 | 静态检查 | `cargo clippy --all-targets` | ✅ 通过 | **0 warning**（修复了 `collapsible_if`、`matches!`、`derivable_impls`、`unnecessary_map_or`、`while_let_on_iterator`、`manual_checked_div`、未使用导入等 17 处） |
+| 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 36.77s`，产物 `target/release/wtui`（13 MB） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 205 passed / 0 failed（见 §5 汇总） |
+| 1.4 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | **0 warning**（本轮修复 `field_reassign_with_default`、`unused_mut` 等；见 §12.3） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
-| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`/`q`、新建主机保存、命令/终端模式切换与远端输出） |
+| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；本轮流程未改动，覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`/`q`、新建主机保存、命令/终端模式切换与远端输出） |
 | 1.7 | **跨平台可编译**（macOS 分支） | 把 `cfg(target_os = "macos")` 临时改成 `linux` 后 `cargo check --all-targets` | ✅ 通过 | macOS 的 `pbcopy`/`pbpaste` 分支在 Linux 上也能编译（无未使用/未定义符号）；本机没有 macOS 目标链，未做真机测试（见 §7.9） |
 
 ---
 
-## 2. 单元测试（116 个测试，`cargo test --lib`）
+## 2. 单元测试（135 个测试，`cargo test --lib`）
 
 > 与 §3 一样，下表编号是**验证点**。少数验证点不是独立的 `#[test]`，而是靠代码结构
 > 或人工检查确认的（例如 2.1.8 的内存 `zeroize`、2.3.12 的模块解耦）。
 > 各小节标题里的“测试 / 验证点”两个数字分别对应 `cargo test` 的用例数与下方的验证点行数。
 
-### 2.1 凭据保险库 `src/vault.rs`（7 个测试 / 8 个验证点）
+### 2.1 凭据保险库 `src/vault.rs`（11 个测试 / 12 个验证点）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
-| 2.1.1 | 新建 → 打开 → 读写凭据 | `vault::tests::create_open_roundtrip` | ✅ | 保存 `password=s3cret` 后重新打开，`password("cred-1") == Some("s3cret")`，标签 `root@host` 正确 |
+| 2.1.1 | 新建 → 打开 → 读写命名凭证 | `vault::tests::create_open_roundtrip` | ✅ | 保存 `name=生产机` / `username=root` / `password=s3cret` 后重新打开，字段与 `display_label() == 生产机（root）` 均正确 |
 | 2.1.2 | **主密码错误被拒绝** | `vault::tests::wrong_master_password_is_rejected` | ✅ | 用错误主密码打开 → 报错文本包含“主密码错误”，**且不泄露任何明文** |
 | 2.1.3 | **明文不落盘** | `vault::tests::plaintext_never_hits_the_disk` | ✅ | 写入 `TOPSECRETPW` 后扫描整个 `vault.bin`，**找不到该字符串** |
 | 2.1.4 | 凭据文件权限 0600 | `vault::tests::vault_file_is_0600` | ✅ | `mode & 0o777 == 0o600` |
 | 2.1.5 | Argon2id 派生密钥 | `vault::tests::derive_key_is_deterministic_and_salt_dependent` | ✅ | 相同 (密码, salt, 参数) 派生结果一致；salt 不同则结果不同 |
 | 2.1.6 | 文件头编解码 | `vault::tests::header_roundtrip` | ✅ | magic/版本/KDF 参数/salt/nonce 往返一致，密文部分为空 |
 | 2.1.7 | 损坏文件不 panic | `vault::tests::corrupt_file_is_rejected_without_panic` | ✅ | 写入 `not a vault` → 返回 `Err`，无 panic |
-| 2.1.8 | 内存清理 | `Drop for Vault`（`zeroize`） | ✅ | 密钥与明文凭据在 `Drop` 中被 `zeroize`；`Debug` 实现只输出条目数，不输出内容 |
+| 2.1.8 | 内存清理 | `Drop for Vault`（`zeroize`） | ✅ | 密钥与明文凭据在 `Drop` 中被 `zeroize`；`Debug` 实现只输出路径与条目数，不输出内容 |
+| 2.1.9 | **凭证 CRUD / 命名 / 重命名 / 用户名密码** | `vault::tests::credential_crud_named_rename_and_username_password` | ✅ | `add_credential` 生成 `cred-...` id；`rename` 保留 id/用户名/密码；空名与重名返回中文错误；`remove` 后可持久化重载验证 |
+| 2.1.10 | **Credential JSON 兼容旧 `label`** | `vault::tests::credential_json_roundtrip_uses_name_and_accepts_legacy_label` | ✅ | 新格式序列化写 `name`/`username`、不写 `label`；旧 JSON `{label,password,key_passphrase}` 读取后 `name=原 label`、`username=""` |
+| 2.1.11 | **旧格式凭据库读取 / 保存** | `vault::tests::legacy_vault_format_loads_and_can_be_resaved` | ✅ | 手工加密旧明文 JSON（按 host_id 为 key、只有 label/password/key_passphrase，及缺 label 条目）：可读取、旧条目缺名用 id 补齐、补 username 后保存重载仍可用、密文不含明文 |
+| 2.1.12 | **Debug 不泄露秘密** | `vault::tests::database_debug_never_prints_secrets` | ✅ | `format!("{v:?}")` 不含测试密码与主密码，仅含 `entries` |
 
 ### 2.2 配置 `src/config.rs`（7 个测试 / 7 个验证点）
 
@@ -138,7 +142,9 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.4.17 | 清除选区 | `clearing_selection_removes_highlight` | ✅ | `clear_selection()` 后 `selection_text()` 为 `None`，高亮消失 |
 | 2.4.18 | **远端 bracketed paste 模式可见** | `bracketed_paste_mode_is_tracked` | ✅ | `ESC[?2004h` → `TermMode::BRACKETED_PASTE` 置位（决定粘贴是否加标记） |
 
-### 2.5 应用状态机 `src/app.rs`（46 个测试 / 46 个验证点）
+### 2.5 应用状态机 `src/app.rs`（61 个测试 / 61 个验证点）
+
+> 本轮新增 15 个测试：2.5.47–2.5.61（命名凭证管理 / 编辑器校验与掩码 / 删除被引用阻止策略 / 主机编辑器选凭证·内联新建 / 密码弹窗置顶且不自动发送 / 侧栏 p 与 P 新行为 / 旧 host_id 条目兼容 / 全局 C 与菜单入口 / 多主机共享引用），逐条见 §12.2。
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -236,7 +242,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 
 ---
 
-## 3. 集成测试（52 个测试）
+## 3. 集成测试（70 个测试）
 
 > 全部基于**本机临时 sshd**（见 §0 夹具说明）。
 >
@@ -272,18 +278,20 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.2.8 | **删除（文件）** | 同上 | ✅ | `remove` 后列表里不再出现 |
 | 3.2.9 | **删除（目录）** | 同上 | ✅ | `remove` 目录成功 |
 
-### 3.3 密码认证与密码弹窗 `tests/password_prompt.rs`（4 个测试 / 6 个验证点）
+### 3.3 密码认证与密码弹窗 `tests/password_prompt.rs`（6 个测试 / 8 个验证点）
 
 | # | 功能点 | 测试方法 / 命令 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
 | 3.3.1 | **密码认证成功** | `cargo test --test password_prompt password_authentication_succeeds_with_correct_password` | ✅ | 临时用户 + 一次性口令 `wtui-once-9f2b7c` → 连接成功；测试结束删除该用户 |
 | 3.3.2 | **密码错误被拒** | `password_authentication_fails_with_wrong_password` | ✅ | 错误口令 → 报错含“认证失败”，不挂起 |
-| 3.3.3 | **远端提示密码 → 弹出凭据列表** | `shell_password_prompt_pops_up_once_and_sends_correct_password` | ✅ | 远端执行 `printf 'Password: '; read -r x; echo GOT:$x`，App 检测到提示并弹出 `Modal::Credentials`，列表里能看到已保存凭据 `root@test` |
+| 3.3.3 | **远端提示密码 → 弹出凭据列表（绑定凭证置顶）** | `shell_password_prompt_pops_up_once_and_sends_correct_password` | ✅ | 远端执行 `printf 'Password: '; read -r x; echo GOT:$x`，App 检测到提示并弹出 `Modal::Credentials`；绑定凭证显示 `root@test（root）` 并置顶/默认选中，其它凭据随后、手动输入最后 |
 | 3.3.4 | **同一提示只弹一次** | 同上 | ✅ | 再次触发检测（`dirty=true`）→ `detect_password_prompt()` 返回 `false` |
+| 3.3.5 | **绑定命名凭证：凭证用户名 + 密码认证，协议层仍先弹窗** | `bound_named_credential_authenticates_with_credential_username_and_password` | ✅ | 临时 sshd + 临时用户：主机 `username` 故意写错，绑定凭证 `生产机` 的 `username` 为临时用户；连接任务发出 `NeedCredential` 后弹窗，`selected==0`、首项 `生产机（<user>）`，弹窗期间任务未完成（绝不自动发送）；用户显式选择后才用凭证用户名+密码认证成功 |
+| 3.3.6 | **旧 host_id 凭据兼容认证** | `legacy_host_id_credential_still_authenticates_with_host_username` | ✅ | 凭据库 key 为 host id、条目无 username（只读 `legacy@oldhost` 名称）；有效用户名回退 `host.username`；弹窗显示名称、选中后认证成功 |
 | 3.3.5 | **选中后发送正确密码** | 同上 | ✅ | 选中凭据后远端收到 `GOT:wtui-once-9f2b7c` |
 | 3.3.6 | 提示正则行为 | `prompt_regex_matches_expected_lines` | ✅ | 命中 `Password:` / `user@host's password: ` / `请输入密码：` / `[sudo] password for root:`；不命中普通输出行与 `password is not asked here` |
 
-### 3.4 界面 `tests/ui_tests.rs`（23 个测试 / 23 个验证点，ratatui `TestBackend`）
+### 3.4 界面 `tests/ui_tests.rs`（25 个测试 / 25 个验证点，ratatui `TestBackend`）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -312,10 +320,13 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.4.22 | **窄窗口无右提示但整行背景一致** | `narrow_status_bar_omits_hint_but_keeps_whole_row_background` | ✅ | 80/90 列：末行宽度等于窗口宽度、无 `?=帮助`/`q=退出`、最右单元格为统一背景、整行无 Reset 缺口 |
 | 3.4.23 | **CJK 宽度与极小宽度不 panic** | `status_bar_handles_cjk_messages_and_tiny_widths_without_panicking` | ✅ | 100 列中文长消息按显示宽度截断为 100 列并带 `…`、背景统一；宽度 0/1/2/3/5/10/40/90/91 渲染均不 panic，≥10 列时状态行填满整行 |
 
+| 3.4.24 | **帮助更新凭证管理与掩码说明** | `help_modal_documents_credentials_management_and_masks` | ✅ | 帮助含 `C 凭证管理`、`p 设置登录密码`、`P 设置私钥口令`、`凭证管理：n 新建`，最后一行“确认框”仍可见 |
+| 3.4.25 | **侧栏/主机编辑器使用凭证用户名和名称** | `sidebar_and_editor_use_credential_username_and_name` | ✅ | 主机 `username=stale` 但凭证用户名为 `deploy`：侧栏显示 `deploy@10.0.0.1:22` 不显示 `stale@...`；主机编辑器显示 `凭证` 字段与绑定名 `生产机`，未绑定显示 `（无）` |
+
 > 说明：界面文本断言使用“按显示宽度跳过宽字符占位格”的提取函数（`tests/ui_tests.rs::lines`），
 > 因此中文不会被误拆成 `主 机`。
 
-### 3.5 鼠标菜单与弹窗点击 `tests/mouse_menu.rs`（27 个测试 / 27 个验证点，ratatui `TestBackend`）
+### 3.5 鼠标菜单与弹窗点击 `tests/mouse_menu.rs`（32 个测试 / 32 个验证点，ratatui `TestBackend`）
 
 > 全部基于真实布局：`TestBackend` 渲染一帧 → 读取 `App.layout` 记录的矩形 →
 > 合成 crossterm 鼠标事件（`MouseEventKind::Down(Left/Right)`、`CONTROL` 修饰键）打在矩形中心 →
@@ -353,6 +364,14 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 
 ---
 
+| 3.5.28 | **凭证管理鼠标：行选中 / 新建 / 编辑 / 删除按钮 / 确认 / 取消 / 被引用阻止** | `credential_manager_mouse_click_rows_buttons_and_delete_policy` | ✅ | 弹窗列出名称/用户名/密码 `已存***`/引用数且无明文；点击行切换选中；点击「删除」进入确认，点「取消」恢复列表；被引用凭证点「删除」显示 `1 台主机引用`/`无法删除` 且不进入确认；未引用凭证点「删除」→「删除」产生 `Action::DeleteCredential{id:"cred-2"}`；点「新建」打开编辑框、点「取消」回凭证管理 |
+| 3.5.29 | **凭证编辑鼠标：掩码 / 校验错误 / 保存 / 编辑态清除开关** | `credential_editor_mouse_pwd_mask_validation_and_save` | ✅ | 新建弹窗 4 个字段行；点击密码行 + Enter 输入 `MOUSEPW123` 后屏幕只有 `**********`；空名称点「保存」保留弹窗并显示“凭证名称不能为空”；填好后点「保存」产生 `SaveCredential` 并持久化；编辑已有凭证 6 行含「清除已存密码 / 清除已存口令」、`留空保持原密码`，且不显示旧密码明文 |
+| 3.5.30 | **主机编辑器点击凭证行打开选择列表并鼠标选择/内联新建** | `host_editor_credential_row_click_opens_chooser_and_mouse_selects` | ✅ | 主机编辑器 8 行；点击第 8 行打开选择列表（`生产（deploy）`、`新建凭证…`、`不使用凭证 / 手动输入`）；点击凭证行回到主机编辑器并同步 `credential_ref`/用户名/凭证名；点击「新建凭证…」行进入内联新建并预填用户名；点「取消」回主机编辑器 |
+| 3.5.31 | **主机菜单凭证管理入口可点击** | `top_host_menu_has_manage_credentials_item` | ✅ | 主机下拉含 `凭证管理…`，点击产生 `Action::ManageCredentials` |
+| 3.5.32 | **文本输入密码/口令掩码显示** | `password_text_input_modals_render_masked` | ✅ | `ManualPassword` 与 `SetHostKeyPassphrase` 的 `TextInputModal` 渲染为 `*` 串，屏幕不含明文；凭据选择列表显示 `生产（deploy）` 与 `手动输入密码…` |
+
+---
+
 ## 4. 真实二进制 PTY 冒烟测试
 
 | # | 步骤 | 结果 | 证据摘要 |
@@ -382,20 +401,20 @@ python3 scripts/pty_smoke.py --binary target/release/wtui   # 发布版（同样
 
 ```text
      Running unittests src/lib.rs
-running 116 tests
-test result: ok. 116 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+running 135 tests
+test result: ok. 135 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.67s
 
      Running unittests src/main.rs
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
      Running tests/mouse_menu.rs
-running 27 tests
-test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+running 32 tests
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
 
      Running tests/password_prompt.rs
-running 4 tests
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
 
      Running tests/sftp_integration.rs
 running 2 tests
@@ -406,15 +425,15 @@ running 5 tests
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
 
      Running tests/ui_tests.rs
-running 23 tests
-test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+running 25 tests
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
 
    Doc-tests windterm_tui
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-**合计：177 个测试，177 通过，0 失败。**
+**合计：205 个测试，205 通过，0 失败。**
 
 静态检查：
 
@@ -455,6 +474,7 @@ $ cargo fmt --check
 | 21. **焦点切换修复**（可见面板统一循环、隐藏面板跳过、修复有 SFTP 时跳过侧栏；Tab/Shift+Tab、h/l、←/→ 一致；状态栏与面板标题显示焦点/模式） | `src/app.rs::visible_panels` / `move_focus` / `cycle_focus` / `handle_command_key`、`src/ui.rs::draw_status` / `draw_sidebar` / `draw_sftp` | 2.5.35–2.5.37、2.5.8、3.4.11、4.6 | ✅ |
 | 22. **Vim 式命令 / 终端模式**（默认命令模式；命令模式 h/l/j/k/g/G/i/Enter/Esc/`[`/`]`/Tab/单键；终端模式按键发远端、Esc 回命令模式不发、命令模式 Esc 发原始 `0x1b`；终端模式 Ctrl+O 发 0x0f；命令模式终端焦点 PgUp/PgDn 发远端；帮助/README 按键表更新） | `src/app.rs::Mode` / `handle_command_key` / `handle_terminal_mode_key` / `handle_terminal_command_key`、`src/ui.rs::draw_modal`（帮助）、`README.md` §4.1–4.5、`scripts/pty_smoke.py` | 2.5.33–2.5.34、2.5.38–2.5.40、3.4.12、3.4.14、4.7–4.8 | ✅ |
 | 23. **本轮 item 6：移除 leader 键机制**（删除 `leader_pending` / `handle_leader_key` / `parse_leader` / `DEFAULT_LEADER` 与配置 `[general] leader`；旧配置仍可加载；真实 Tab / 真实 PgUp/PgDn 方式文档化并测试） | `src/app.rs`、`src/config.rs`、`src/keybind.rs`、`src/ui.rs`、`README.md` §4、`scripts/pty_smoke.py`、`docs/TEST_REPORT.md` §9 | 2.2.7、2.5.6–2.5.7、2.5.12–2.5.14、2.5.41、3.4.2、3.4.5、3.4.8、3.4.10、3.4.14、4.5–4.6、4.9、§9 | ✅ |
+| 24. **本轮 item 9：独立命名凭证体系**（凭证 = 名称 + 用户名 + 密码/可选口令，可多主机共享引用；名称唯一、非空校验；旧 `label`/host_id 凭据库兼容；凭证管理界面 `C`/菜单入口 + 键盘鼠标新建/编辑/重命名/删除与被引用阻止；主机编辑器凭证字段选择/内联新建/不使用；连接时凭证用户名优先 + 密码；密码提示列表 `名称（用户名）`、绑定凭证置顶/默认选中、绝不自动发送；密码/口令输入全掩码；侧栏 `p`/`P` 与新模型协同；README 与测试报告更新） | `src/vault.rs`、`src/app.rs`、`src/ui.rs`、`src/menu.rs`、`src/ssh.rs`、`src/main.rs`、`README.md`、`docs/TEST_REPORT.md` | 2.1.9–2.1.12、2.5.47–2.5.61、3.3.5–3.3.6、3.4.24–3.4.25、3.5.28–3.5.32、§12 | ✅ |
 
 ---
 
@@ -475,6 +495,11 @@ $ cargo fmt --check
 | 7.11 | 鼠标捕获接管外层终端原生拖选 | `EnableMouseCapture` 生效时，外层终端原生拖选/右键菜单被本程序接管；复制请用内置拖选 + `Ctrl+Shift+C`/`Cmd+C`，需要原生选择时多数终端可按住 `Shift` 拖选（取决于外层终端） |
 | 7.12 | 弹窗文本输入仍依赖键盘 | 鼠标只负责字段切换、列表选择与按钮点击；主机编辑 / 文本输入框里的文字仍通过键盘输入 |
 | 7.13 | 模式与鼠标的既定取舍 | 鼠标左键单击终端只把焦点移到终端，**不强制切换**到终端模式（保持原行为）；双击主机或侧栏 `Enter` 连接后才进入终端模式；命令模式下 SFTP 焦点保留 `h` 作为隐藏文件开关，因此从 SFTP 离开请用 `l`/`→`/`Tab`/`Shift+Tab` |
+| 7.14 | 凭证删除策略 | 被主机引用（`credential_ref` 或旧式 `key_passphrase_ref`）的凭证**阻止删除**并提示引用台数，需要先解除主机绑定；未引用凭证删除带确认 |
+| 7.15 | 凭证名称/用户名约束 | 名称非空且要求唯一；用户名非空（旧格式条目读取时 `username` 为空，连接回退 `host.username`，编辑保存前需补填用户名）；密码/口令仍为可选项以支持仅密钥主机 |
+| 7.16 | 旧凭据库迁移方式 | 旧格式条目读取时兼容（`label`→`name`，缺名用 id 补齐，`username` 补空），**不会**在启动时批量重写文件；第一次编辑保存后写成新格式，原 id 保留 |
+| 7.17 | 凭证列表滚动 | 凭证管理 / 主机凭证选择 / 密码提示列表一次绘制所有条目，条目数超过弹窗高度时未实现滚动（既有密码提示列表同样的已知限制） |
+| 7.18 | PTY 冒烟未覆盖凭证管理新流程 | 凭证管理/编辑/选择的新流程由单元测试 + `mouse_menu.rs` / `ui_tests.rs` 覆盖；`scripts/pty_smoke.py` 保持原有真实二进制流程（未启用凭据库 `--no-vault`），未新增交互式主密码下管理凭证的 PTY 脚本步骤 |
 
 ---
 
@@ -483,7 +508,7 @@ $ cargo fmt --check
 在 Debian 12 / rustc 1.100.1 环境下：
 
 * `cargo build --release` ✅
-* `cargo test` → **177 passed / 0 failed** ✅
+* `cargo test` → **205 passed / 0 failed** ✅
 * `cargo clippy --all-targets` → **0 warning** ✅
 * `cargo fmt --check` → **通过** ✅
 * `python3 scripts/pty_smoke.py`（调试版与发布版）→ **通过** ✅
@@ -660,3 +685,111 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
   * `cargo fmt --check`：通过；
   * `cargo build --release`：成功；
   * `python3 scripts/pty_smoke.py`：全部通过。
+
+---
+
+## 12. 本轮变更（item 9：独立命名凭证体系）
+
+### 12.1 改动摘要
+
+* **命名凭证模型（`src/vault.rs`）**：
+  * `Credential` 新增 `name`（serde `alias = "label"`，兼容旧条目）与 `username`，保留 `password: Option<String>`、
+    `key_passphrase: Option<String>`；`display_label()` 派生 `名称（用户名）`（无用户名时仅名称）。
+  * 新增 `Vault::username` / `key_passphrase` / `name_exists` / `rename` / `add_credential`（生成 `cred-<nanos>` 唯一 id）/
+    `generate_credential_id`；打开旧库时缺失 `label` 的条目用条目 id 补 `name`，`username` 默认空；
+    加密格式（Argon2id + ChaCha20-Poly1305、0600、`zeroize`）不变，明文不入日志/报错/git。
+  * 名称唯一性在校验层（`CredentialEditorModal` 保存与 `Vault::rename`）强制：trim 后非空且不能与其他凭证重名。
+* **凭证管理界面（`src/app.rs` / `src/ui.rs` / `src/menu.rs`）**：
+  * 新增模态框：`CredentialManagerModal`（列表：名称、用户名、密码/口令是否已存、引用主机数；`n` 新建、`e`/`Enter` 编辑、
+    `d` 删除、`Esc` 关闭；鼠标行点击与「新建 / 编辑 / 删除 / 关闭」按钮、删除确认「删除 / 取消」按钮）、
+    `CredentialEditorModal`（名称/用户名/密码/私钥口令；编辑已有凭证增加「清除已存密码」「清除已存口令」开关；
+    密码与口令在字段值与渲染中始终显示为 `*` 掩码，编辑留空 = 保持原值；校验名称非空、用户名非空、名称唯一，
+    中文错误保留模态框；`Ctrl+S` 保存、`Esc` 先结束编辑再返回、鼠标字段行可点、保存/取消按钮可点）、
+    `CredentialChooserModal`（主机编辑器「凭证」字段：已有凭证 `名称（用户名）` + 「新建凭证…」+
+    「不使用凭证 / 手动输入」；键盘/鼠标选择，内联新建保存后自动回到主机编辑器并绑定/填用户名）。
+  * 入口：顶部 **主机** 菜单新增「凭证管理…」（`MenuCommand::ManageCredentials`），命令模式全局单键 **`C`**
+    （任意焦点可用，终端模式下仍是普通输入发给远端）；`Action::ManageCredentials` 打开管理弹窗。
+  * 删除策略：被主机引用（`credential_ref` 或 `key_passphrase_ref`）的凭证**阻止删除**并提示「该凭证被 N 台主机引用，
+    无法删除…」；未被引用凭证进入确认框，确认后 `Action::DeleteCredential` 持久化删除。
+* **主机编辑器集成**：
+  * `HOST_FIELDS` 增加第 8 个字段「凭证」（`HOST_CREDENTIAL_FIELD = 7`），显示已绑定凭证名（`HostEditorModal::for_existing`
+    传入）或「（无）」；按 `Enter` 或鼠标点击该行打开凭证选择列表。
+  * 选择已有凭证：`draft.credential_ref = Some(id)`，`draft.username` 自动同步为凭证用户名（非空时），保存写入
+    config.toml 的 `credential_ref`；内联新建凭证保存后自动绑定并填用户名；选「不使用凭证 / 手动输入」清空引用。
+  * `HostDraft::validate`：绑定凭证时不再强制主机单独填写用户名；未绑定凭证仍校验用户名非空。
+  * 编辑已有主机打开时从凭据库解析并显示绑定凭证名（`main.rs::Action::EditHost`）。
+* **连接流程与密码提示（`src/app.rs` / `src/ssh.rs` / `src/main.rs`）**：
+  * `App::prepare_host_for_connect`：绑定凭证的 `username` 非空时优先于 `host.username`；`do_connect` 使用解析后的
+    host 与 `key_passphrase_for_host`（优先绑定凭证的 `key_passphrase`，回退旧 `host.key_passphrase_ref`）。
+  * 私钥口令读取修正为 `Vault::key_passphrase`（并保留旧 host_id 条目的 `key_passphrase` 字段兼容）。
+  * **绝不自动发送**：`do_connect` 仍不自动带凭据密码；协议层 `SshEvent::NeedCredential` 的回复改为
+    `Option<CredentialReply { username, password }>`，用户从弹窗显式选择后才发送用户名（凭证用户名非空时覆盖主机用户名）+ 密码。
+  * 密码提示列表：只列有密码凭证，显示 `名称（用户名）`；当前主机绑定的凭证置顶并默认选中，手动输入最后且输入框掩码；
+    同一提示不重复弹；shell 提示发送密码+回车，协议层使用凭证用户名+密码。`CredentialReply` / `ConnectRequest`
+    的 `Debug` 对密码脱敏。
+  * 侧栏 `p`：打开当前主机绑定凭证的编辑框（未绑定则新建命名凭证并绑定）；不再写入 host_id 旧式条目；
+    旧 host_id 条目仍能读取、编辑并原地保存。侧栏 `P`：写入口令到绑定凭证 / 已有旧 ref 条目，或新建 `cred-...` 条目
+    并写 `host.key_passphrase_ref`（不写 host_id 条目）；文本输入框掩码。菜单 / 右键菜单的「设置登录密码 / 设置私钥口令」仍可达并按新模型工作。
+  * 状态栏 / 侧栏展示有效用户名（按绑定凭证解析）。
+
+### 12.2 新增测试明细
+
+* **vault（`src/vault.rs`，+4）**：见 2.1.9–2.1.12（凭证 CRUD/命名/重命名/唯一性、JSON 新旧格式兼容、
+  旧格式凭据库加密读取并重存、Debug 脱敏）。
+* **应用状态机（`src/app.rs`，+15）**：
+  * `credential_manager_create_edit_rename_and_password_masking`：管理器 n 新建、字段编辑、密码字段值掩码、
+    保存生成 `cred-...`、管理列表/持久化重载、编辑重命名保持 id 与密码。
+  * `credential_editor_validation_and_duplicate_name_errors`：空名称/空用户名/重名中文错误并保留模态框，
+    编辑自身不算重名，密码掩码展示。
+  * `credential_delete_blocked_when_referenced_and_allowed_otherwise`：引用计数、被引用阻止删除与提示、
+    未引用确认/取消/确认删除动作。
+  * `credential_edit_updates_password_clear_toggle_and_syncs_hosts`：改用户名同步主机并写 config、密码留空保持、
+    显式清除密码/口令开关。
+  * `host_editor_choose_existing_credential_syncs_username_and_ref`：凭证字段 Enter 打开选择列表、选已有凭证同步用户名/凭证名、
+    保存 config `credential_ref`、重新打开显示绑定名/未绑定「（无）」、选择不使用清空。
+  * `host_editor_inline_new_credential_binds_after_save`：内联新建预填主机名/用户名、保存到 vault 后回主机编辑器并绑定新凭证、
+    再保存主机写入 config。
+  * `host_draft_validate_allows_empty_username_only_with_credential`：绑定凭证时主机用户名校验放宽。
+  * `credential_picker_shows_name_username_orders_bound_first_and_never_autosends`：列表名称（用户名）、无密码凭证不列入、
+    绑定凭证置顶且默认选中、打开弹窗时 oneshot 未收到回复、选择后回复用户名+密码。
+  * `unified_password_roundtrip_through_oneshot`：协议层回复字段与 Debug 脱敏。
+  * `sidebar_p_edits_bound_credential_or_creates_named_credential_not_host_id_entry`：未绑定 p 新建凭证并绑定、
+    不写 host_id 条目；已绑定 p 编辑同一凭证更新密码。
+  * `legacy_host_id_credential_still_works_and_edits_in_place`：旧 host_id 条目 fallback 用户名、p 打开并预填主机用户名、
+    留空保持旧密码并原地保存。
+  * `key_passphrase_uses_bound_credential_and_keeps_legacy_ref`：绑定凭证口令优先、新命名条目 ref、旧 host_id 口令条目可读可更新、
+    不写 host_id 新条目。
+  * `global_c_key_triggers_manage_credentials_from_any_focus`：终端/侧栏/SFTP 焦点 `C` 产生 `ManageCredentials`；
+    终端模式 `C` 不触发管理命令。
+  * `host_menu_has_manage_credentials_command`：主机菜单命令映射。
+  * `credential_can_be_shared_by_multiple_hosts_and_rename_keeps_references`：两主机共享凭证引用数 2、重命名引用不变、
+    改用户名两台主机同步持久化、删除提示 2 台引用。
+* **集成 / 界面测试**：
+  * `tests/mouse_menu.rs`（+5）：3.5.28–3.5.32（凭证管理鼠标、凭证编辑鼠标/掩码/校验、主机编辑器凭证行点击/选择/内联新建、
+    主机菜单凭证管理、手动密码/私钥口令文本输入掩码）。
+  * `tests/ui_tests.rs`（+2）：3.4.24–3.4.25（帮助凭证管理说明、侧栏有效用户名与主机编辑器凭证名/（无）显示）。
+  * `tests/password_prompt.rs`（+2）：3.3.5–3.3.6（临时 sshd 下绑定命名凭证用凭证用户名+密码认证且先弹窗不自动发送；
+    旧 host_id 凭据兼容认证），并更新 shell 提示测试验证绑定凭证置顶/默认选中与 `名称（用户名）` 展示。
+
+### 12.3 测试计数与质量检查（本轮实跑）
+
+* `cargo test`：**205 passed / 0 failed**
+  * `--lib`：**135**（vault 11、app 61、term 18、keys 13、keybind 8、config 7、clipboard 6、menu 3、sftp 3、ssh 2、ssh_config 3）
+  * 集成：**70**（`mouse_menu.rs` 32、`ui_tests.rs` 25、`password_prompt.rs` 6、`ssh_integration.rs` 5、`sftp_integration.rs` 2）
+  * 原有 177 个测试全部保留通过（仅更新了 `mouse_menu.rs` 中因新增凭证字段/菜单项导致的预期计数：主机编辑行 7→8、
+    主机菜单项 6→7，以及密码提示标签更新为 `名称（用户名）`；测试用例数净增 28）。
+* `cargo clippy --all-targets -- -D warnings`：**0 warning**
+* `cargo fmt --check`：通过
+* `cargo build --release`：通过（`target/release/wtui`，13 MB，36.77s）
+* `python3 scripts/pty_smoke.py`（调试版）与 `--binary target/release/wtui`（发布版）：全部通过（PASS-0a–PASS-3）
+* README 已更新命名凭证模型、配置示例、快捷键表（`C`、侧栏 `p`/`P` 新行为）、凭证管理与编辑弹窗、主机编辑器凭证字段、
+  密码提示弹窗（`名称（用户名）`/置顶/不自动发送/掩码）、已知限制与测试计数。
+
+### 12.4 遗留 / 已知限制
+
+* 凭证列表（管理 / 选择 / 密码提示）未实现滚动，条目很多时受弹窗高度限制（见 §7.17）。
+* 旧凭据库条目按需在编辑保存时迁移，不自动批量重写（见 §7.16）。
+* 被引用凭证不能直接删除，需先解除主机绑定（见 §7.14）。
+* 凭据密码仍遵守“绝不自动发送”：即使主机已绑定凭证，协议层认证仍弹出选择列表并默认选中绑定凭证，需要用户显式确认。
+* `scripts/pty_smoke.py` 未新增交互式凭据管理步骤（`--no-vault` 流程保持原样，见 §7.18）。
+

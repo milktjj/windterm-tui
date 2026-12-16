@@ -326,7 +326,10 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                 h.name.clone(),
                 Style::default().fg(if connected { Color::Green } else { Color::White }),
             ));
-            spans.push(Span::styled(format!("  {}", h.target()), Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("  {}", app.effective_target(h)),
+                Style::default().fg(Color::DarkGray),
+            ));
             let mut item = ListItem::new(Line::from(spans));
             if i == app.selected_host {
                 item = item.style(Style::default().bg(Color::DarkGray).fg(Color::White));
@@ -402,9 +405,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let host_text = match app.active_session() {
-        Some(s) => format!("{} ({})", s.host.name, s.host.target()),
+        Some(s) => format!("{} ({})", s.host.name, app.effective_target(&s.host)),
         None => match app.hosts.get(app.selected_host) {
-            Some(h) => format!("{} ({})", h.name, h.target()),
+            Some(h) => format!("{} ({})", h.name, app.effective_target(h)),
             None => "未连接".to_string(),
         },
     };
@@ -607,6 +610,114 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
             let title = if h.is_new { " 新建主机 ".to_string() } else { " 编辑主机 ".to_string() };
             (title, lines)
         }
+        Modal::CredentialManager(m) => {
+            let mut lines = Vec::new();
+            for (i, row) in m.entries.iter().enumerate() {
+                let marker = if i == m.selected { "▶ " } else { "  " };
+                let username =
+                    if row.username.trim().is_empty() { "（无）" } else { row.username.as_str() };
+                let pwd = if row.has_password { "已存***" } else { "未存" };
+                let kp = if row.has_key_passphrase { " 口令:已存***" } else { "" };
+                let style = if i == m.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{}  用户:{username}  密码:{pwd}{kp}  引用:{}", row.name, row.ref_count),
+                    style,
+                )));
+            }
+            if m.entries.is_empty() {
+                lines.push(Line::from("（暂无凭证，按 n 新建）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            if let Some(target_id) = &m.delete_target {
+                let name = m
+                    .entries
+                    .iter()
+                    .find(|r| &r.id == target_id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| target_id.clone());
+                lines.push(Line::from(Span::styled(
+                    format!("确定要删除凭证 “{name}” 吗？"),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from("Enter/y 确认   Esc/n 取消"));
+                buttons.push(("删除", ModalButton::Confirm));
+                buttons.push(("取消", ModalButton::Cancel));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "↑/↓ 选择  Enter/e 编辑  n 新建  d 删除  Esc 关闭（可点击行/按钮）",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                buttons.push(("新建", ModalButton::New));
+                buttons.push(("编辑", ModalButton::Edit));
+                buttons.push(("删除", ModalButton::Delete));
+                buttons.push(("关闭", ModalButton::Close));
+            }
+            (" 凭证管理 ".to_string(), lines)
+        }
+        Modal::CredentialEditor(e) => {
+            let mut lines = Vec::new();
+            let names = e.field_names();
+            for (i, name) in names.iter().enumerate() {
+                let mut value = if i == e.field { e.field_value() } else { e.field_value_at(i) };
+                if e.id.is_some() && e.password.is_empty() && i == 2 {
+                    value = "（留空保持原密码）".to_string();
+                } else if e.id.is_some() && e.key_passphrase.is_empty() && i == 3 {
+                    value = "（留空保持原口令）".to_string();
+                }
+                let marker = if i == e.field { "▶ " } else { "  " };
+                let style = if i == e.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{name:<12}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(value, style),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &e.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            let hint = if e.editing {
+                "编辑中：Enter/Esc 结束编辑  Ctrl+S 保存（密码/口令以 * 掩码显示）"
+            } else {
+                "↑/↓ 选字段  Enter 编辑/切换  Ctrl+S 保存  Esc 返回（可点击字段/按钮）"
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))));
+            buttons.push(("保存", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            let title = if e.id.is_some() { " 编辑凭证 " } else { " 新建凭证 " };
+            (title.to_string(), lines)
+        }
+        Modal::CredentialChooser(c) => {
+            let mut lines = Vec::new();
+            for (i, item) in c.items.iter().enumerate() {
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                lines.push(Line::from(format!("{marker}{}", item.label)));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 或单击行确认  Esc/取消 返回主机编辑",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 选择凭证 ".to_string(), lines)
+        }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
@@ -618,15 +729,24 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
         Modal::TextInput(t) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
+            let secret = matches!(
+                t.target,
+                crate::app::TextTarget::ManualPassword { .. }
+                    | crate::app::TextTarget::SetHostKeyPassphrase { .. }
+            );
+            let shown = if t.input.is_empty() {
+                "（空）".to_string()
+            } else if secret {
+                "*".repeat(t.input.chars().count())
+            } else {
+                t.input.clone()
+            };
             (
                 format!(" {} ", t.title),
                 vec![
                     Line::from(t.hint.clone()),
                     Line::from(""),
-                    Line::from(Span::styled(
-                        if t.input.is_empty() { "（空）".to_string() } else { t.input.clone() },
-                        Style::default().fg(Color::Yellow),
-                    )),
+                    Line::from(Span::styled(shown, Style::default().fg(Color::Yellow))),
                 ],
             )
         }
@@ -640,7 +760,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
             };
             let lines = vec![
                 header("全局快捷键（命令模式单键，任意焦点，无需前缀键）"),
-                Line::from("  ? 帮助   q 退出   b 开关侧栏   s 开关 SFTP"),
+                Line::from("  ? 帮助   q 退出   b 开关侧栏   s 开关 SFTP   C 凭证管理"),
                 Line::from("  R 重连   X 断开   I 导入 ~/.ssh/config"),
                 Line::from("  [ / ] 上一个/下一个会话   Esc 发送原始 0x1b"),
                 Line::from("  Tab / Shift+Tab、h/l、←/→：在可见面板间切换焦点"),
@@ -654,6 +774,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
                 header("侧栏（命令模式）"),
                 Line::from("  j/k/↑↓/g/G 选择，Enter 连接"),
                 Line::from("  a 新建，e 编辑，d 删除，p 设置登录密码，P 设置私钥口令"),
+                Line::from("  p 编辑已绑定凭证/新建命名凭证并绑定；P 设置私钥口令"),
                 header("SFTP（命令模式）"),
                 Line::from("  Enter 进入/下载  u 上传  d 下载  n 新建目录  r 重命名"),
                 Line::from("  x 删除  h 隐藏文件  f 刷新  . 或 Backspace 上一级"),
@@ -665,6 +786,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
                 Line::from("  顶部菜单条单击展开；右键或 Ctrl+单击 主机/SFTP 行"),
                 Line::from("  弹窗按钮/行可点击；主机编辑 Esc 先退出编辑，再按取消"),
                 Line::from("  删除主机 / 删除文件 / 断开连接均有确认框"),
+                Line::from("  凭证管理：n 新建 e/Enter 编辑 d 删除 Esc 关闭；密码均以 * 掩码"),
             ];
             (" 帮助 ".to_string(), lines)
         }
@@ -710,6 +832,30 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
             }
             Modal::HostEditor(_) => {
                 for i in 0..crate::app::HOST_FIELDS.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::CredentialManager(m) => {
+                for i in 0..m.entries.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::CredentialEditor(e) => {
+                for i in 0..e.field_count() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::CredentialChooser(c) => {
+                for i in 0..c.items.len() {
                     if i as u16 >= content_height {
                         break;
                     }

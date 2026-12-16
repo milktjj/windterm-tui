@@ -21,7 +21,7 @@ use crate::keybind::{parse_specs, KeySpec};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
-use crate::ssh::SshSession;
+use crate::ssh::{CredentialReply, SshSession};
 use crate::vault::{Credential, Vault};
 
 /// 弹窗里可点击按钮的类型。
@@ -33,6 +33,12 @@ pub enum ModalButton {
     Cancel,
     /// 关闭（帮助 / 消息弹窗）。
     Close,
+    /// 凭证管理：新建。
+    New,
+    /// 凭证管理：编辑。
+    Edit,
+    /// 凭证管理：删除。
+    Delete,
 }
 
 /// 模态框的命中测试矩形（每帧绘制时更新）。
@@ -144,7 +150,7 @@ pub struct CredentialItem {
 #[derive(Debug)]
 pub enum CredentialTarget {
     /// SSH 协议层认证。
-    ProtocolAuth { host_id: String, reply: Option<tokio::sync::oneshot::Sender<Option<String>>> },
+    ProtocolAuth { host_id: String, reply: Option<tokio::sync::oneshot::Sender<Option<CredentialReply>>> },
     /// 远端 shell 里的密码提示。
     ShellPrompt { session: usize },
 }
@@ -168,6 +174,8 @@ pub struct HostEditorModal {
     pub editing: bool,
     pub is_new: bool,
     pub error: Option<String>,
+    /// 当前绑定凭证的显示名（仅用于编辑器展示，不影响保存）。
+    pub credential_name: Option<String>,
 }
 
 impl HostEditorModal {
@@ -190,8 +198,180 @@ impl HostEditorModal {
             editing: true,
             is_new: true,
             error: None,
+            credential_name: None,
         }
     }
+
+    /// 构造“编辑已有主机”弹窗，`credential_name` 为已绑定凭证的显示名。
+    pub fn for_existing(host: &HostConfig, credential_name: Option<String>) -> Self {
+        Self {
+            draft: HostDraft::from_host(host),
+            field: 0,
+            editing: false,
+            is_new: false,
+            error: None,
+            credential_name,
+        }
+    }
+
+    /// 凭证字段的展示值：已绑定显示凭证名，未绑定显示「（无）」。
+    pub fn credential_display(&self) -> String {
+        if self.draft.credential_ref.is_none() {
+            "（无）".to_string()
+        } else {
+            self.credential_name.clone().unwrap_or_else(|| "（已绑定）".to_string())
+        }
+    }
+}
+
+/// 凭证管理列表里的一行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRow {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    pub has_password: bool,
+    pub has_key_passphrase: bool,
+    /// 引用该凭证的主机数量（credential_ref 或 key_passphrase_ref 指向它）。
+    pub ref_count: usize,
+}
+
+/// 凭证管理模态框（独立管理入口 C / 菜单「凭证管理…」）。
+#[derive(Debug, Clone)]
+pub struct CredentialManagerModal {
+    pub entries: Vec<CredentialRow>,
+    pub selected: usize,
+    pub error: Option<String>,
+    /// 非空表示正在等待删除确认的凭证 id。
+    pub delete_target: Option<String>,
+}
+
+/// 凭证编辑框保存/取消后返回的位置。
+#[derive(Debug, Clone)]
+pub enum CredentialReturn {
+    /// 返回凭证管理列表。
+    Manager,
+    /// 返回主机编辑器（内联新建凭证时），并自动绑定。
+    HostEditor(Box<HostEditorModal>),
+    /// 侧栏 p / 菜单「设置登录密码」：保存后绑定到该主机并同步配置。
+    HostPassword { host_id: String },
+    /// 直接关闭（例如编辑后无需返回列表）。
+    Close,
+}
+
+/// 凭证新建 / 编辑模态框。
+#[derive(Debug, Clone)]
+pub struct CredentialEditorModal {
+    /// `None` 表示新建；`Some(id)` 表示编辑已有凭证（重命名也在其中完成）。
+    pub id: Option<String>,
+    pub name: String,
+    pub username: String,
+    /// 新输入的密码（编辑时留空表示保持原密码，除非勾选清除）。
+    pub password: String,
+    /// 新输入的私钥口令（编辑时留空表示保持原口令，除非勾选清除）。
+    pub key_passphrase: String,
+    /// 编辑时显式清除已保存密码 / 私钥口令。
+    pub clear_password: bool,
+    pub clear_key_passphrase: bool,
+    /// 当前字段：0 名称、1 用户名、2 密码、3 私钥口令、4 清除密码、5 清除口令。
+    pub field: usize,
+    pub editing: bool,
+    pub error: Option<String>,
+    pub return_to: CredentialReturn,
+}
+
+impl CredentialEditorModal {
+    /// 字段名列表（编辑已有凭证时显示清除开关）。
+    pub fn field_names(&self) -> Vec<&'static str> {
+        let mut names = vec!["名称", "用户名", "密码", "私钥口令"];
+        if self.id.is_some() {
+            names.push("清除已存密码");
+            names.push("清除已存口令");
+        }
+        names
+    }
+
+    pub fn field_count(&self) -> usize {
+        self.field_names().len()
+    }
+
+    /// 字段是否可直接输入文本。
+    pub fn is_text_field(idx: usize) -> bool {
+        idx <= 3
+    }
+
+    /// 某个字段的展示值（密码/口令用掩码，绝不显示明文）。
+    pub fn field_value_at(&self, idx: usize) -> String {
+        match idx {
+            0 => self.name.clone(),
+            1 => self.username.clone(),
+            2 => self.masked_secret(&self.password, "（未填写）"),
+            3 => self.masked_secret(&self.key_passphrase, "（未填写）"),
+            4 => {
+                if self.clear_password {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
+            }
+            5 => {
+                if self.clear_key_passphrase {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn masked_secret(&self, value: &str, empty: &str) -> String {
+        if value.is_empty() {
+            empty.to_string()
+        } else {
+            "*".repeat(value.chars().count())
+        }
+    }
+
+    pub fn field_value(&self) -> String {
+        self.field_value_at(self.field)
+    }
+
+    pub fn field_value_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.name),
+            1 => Some(&mut self.username),
+            2 => Some(&mut self.password),
+            3 => Some(&mut self.key_passphrase),
+            _ => None,
+        }
+    }
+}
+
+/// 主机编辑器里的凭证选择项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialChoice {
+    /// 使用已有凭证 id。
+    Use(String),
+    /// 新建凭证。
+    New,
+    /// 不使用凭证（手动输入密码）。
+    None,
+}
+
+/// 主机编辑器凭证选择列表项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialChooserItem {
+    pub label: String,
+    pub choice: CredentialChoice,
+}
+
+/// 主机编辑器打开凭证选择列表时的模态框（保留主机编辑器现场）。
+#[derive(Debug, Clone)]
+pub struct CredentialChooserModal {
+    pub host_editor: Box<HostEditorModal>,
+    pub items: Vec<CredentialChooserItem>,
+    pub selected: usize,
 }
 
 /// 主机编辑框的字段。
@@ -239,7 +419,7 @@ impl HostDraft {
             Ok(p) if (1..=65535).contains(&p) => {}
             _ => return Err("端口必须是 1-65535 之间的整数".to_string()),
         }
-        if self.username.trim().is_empty() {
+        if self.username.trim().is_empty() && self.credential_ref.is_none() {
             return Err("用户名不能为空".to_string());
         }
         Ok(())
@@ -270,13 +450,13 @@ impl HostDraft {
 }
 
 /// 字段名列表（用于渲染与导航）。
-pub const HOST_FIELDS: [&str; 7] = ["名称", "主机", "端口", "用户名", "认证方式", "私钥路径", "备注"];
+pub const HOST_FIELDS: [&str; 8] = ["名称", "主机", "端口", "用户名", "认证方式", "私钥路径", "备注", "凭证"];
+/// 主机编辑器「凭证」字段下标。
+pub const HOST_CREDENTIAL_FIELD: usize = 7;
 
 /// 文本输入框的目标。
 #[derive(Debug)]
 pub enum TextTarget {
-    /// 为某个主机设置登录密码（写入凭据库）。
-    SetHostPassword { host_id: String },
     /// 为某个主机设置私钥口令（写入凭据库）。
     SetHostKeyPassphrase { host_id: String },
     /// 手动输入密码（用于协议层认证）。
@@ -322,6 +502,9 @@ pub enum Modal {
     MasterPassword(MasterPasswordModal),
     Credentials(CredentialsModal),
     HostEditor(HostEditorModal),
+    CredentialManager(CredentialManagerModal),
+    CredentialEditor(CredentialEditorModal),
+    CredentialChooser(CredentialChooserModal),
     Confirm(ConfirmModal),
     TextInput(TextInputModal),
     Help,
@@ -711,6 +894,546 @@ impl App {
         }
     }
 
+    // ---- 凭证体系：主机解析 / 凭证管理 / 编辑与选择 ---------------------
+
+    /// 主机当前绑定的凭证（`credential_ref` 在凭据库中可解析时）。
+    pub fn host_credential(&self, host: &HostConfig) -> Option<&Credential> {
+        let rid = host.credential_ref.as_deref()?;
+        self.vault.as_ref()?.get(rid)
+    }
+
+    /// 主机的有效用户名：绑定凭证的 username 非空时优先，否则回退 host.username。
+    pub fn effective_username(&self, host: &HostConfig) -> String {
+        if let Some(cred) = self.host_credential(host) {
+            let u = cred.username.trim();
+            if !u.is_empty() {
+                return u.to_string();
+            }
+        }
+        host.username.clone()
+    }
+
+    /// 主机用于展示的 `user@host:port`（用户名按凭证解析）。
+    pub fn effective_target(&self, host: &HostConfig) -> String {
+        format!("{}@{}:{}", self.effective_username(host), host.host, host.port)
+    }
+
+    /// 主机连接时使用的私钥口令：优先绑定凭证里的 key_passphrase，
+    /// 否则使用旧的 `host.key_passphrase_ref` 指向的条目。
+    pub fn key_passphrase_for_host(&self, host: &HostConfig) -> Option<String> {
+        if let Some(cred) = self.host_credential(host) {
+            if let Some(kp) = cred.key_passphrase.as_ref() {
+                return Some(kp.clone());
+            }
+        }
+        host.key_passphrase_ref
+            .as_ref()
+            .and_then(|r| self.vault.as_ref().and_then(|v| v.key_passphrase(r).map(|s| s.to_string())))
+    }
+
+    /// 连接前准备主机配置：用凭证用户名覆盖 host.username（非空时）。
+    pub fn prepare_host_for_connect(&self, host: &HostConfig) -> HostConfig {
+        let mut out = host.clone();
+        let user = self.effective_username(host);
+        if !user.is_empty() {
+            out.username = user;
+        }
+        out
+    }
+
+    /// 引用某凭证的主机数量（`credential_ref` 或旧式 `key_passphrase_ref`）。
+    pub fn credential_ref_count(&self, id: &str) -> usize {
+        self.hosts
+            .iter()
+            .filter(|h| {
+                h.credential_ref.as_deref() == Some(id) || h.key_passphrase_ref.as_deref() == Some(id)
+            })
+            .count()
+    }
+
+    /// 凭证管理列表行（从凭据库与主机引用实时计算）。
+    pub fn credential_rows(&self) -> Vec<CredentialRow> {
+        let Some(vault) = &self.vault else {
+            return Vec::new();
+        };
+        vault
+            .list()
+            .into_iter()
+            .map(|(id, cred)| CredentialRow {
+                ref_count: self.credential_ref_count(&id),
+                has_password: cred.password.is_some(),
+                has_key_passphrase: cred.key_passphrase.is_some(),
+                name: cred.name.clone(),
+                username: cred.username.clone(),
+                id,
+            })
+            .collect()
+    }
+
+    /// 打开凭证管理模态框。
+    pub fn open_credential_manager(&mut self) {
+        self.open_credential_manager_selected(None);
+    }
+
+    /// 打开凭证管理模态框并选中指定凭证（找不到则选第一项）。
+    pub fn open_credential_manager_selected(&mut self, selected_id: Option<&str>) {
+        let entries = self.credential_rows();
+        let mut selected = selected_id.and_then(|id| entries.iter().position(|r| r.id == id)).unwrap_or(0);
+        if selected >= entries.len() {
+            selected = entries.len().saturating_sub(1);
+        }
+        let error = if self.vault.is_none() {
+            Some("未启用凭据库，无法管理凭证".to_string())
+        } else {
+            None
+        };
+        self.modal = Some(Modal::CredentialManager(CredentialManagerModal {
+            entries,
+            selected,
+            error,
+            delete_target: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开凭证编辑框（`id = None` 为新建；`Some` 为编辑/重命名）。
+    pub fn open_credential_editor_from_manager(&mut self, id: Option<String>) {
+        if self.vault.is_none() {
+            if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                m.error = Some("未启用凭据库，无法编辑凭证".to_string());
+            }
+            return;
+        }
+        let editor = match id {
+            Some(id) => {
+                let Some(cred) = self.vault.as_ref().and_then(|v| v.get(&id)).cloned() else {
+                    if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                        m.error = Some("找不到该凭证".to_string());
+                    }
+                    return;
+                };
+                CredentialEditorModal {
+                    id: Some(id),
+                    name: cred.name,
+                    username: cred.username,
+                    password: String::new(),
+                    key_passphrase: String::new(),
+                    clear_password: false,
+                    clear_key_passphrase: false,
+                    field: 0,
+                    editing: false,
+                    error: None,
+                    return_to: CredentialReturn::Manager,
+                }
+            }
+            None => CredentialEditorModal {
+                id: None,
+                name: String::new(),
+                username: String::new(),
+                password: String::new(),
+                key_passphrase: String::new(),
+                clear_password: false,
+                clear_key_passphrase: false,
+                field: 0,
+                editing: true,
+                error: None,
+                return_to: CredentialReturn::Manager,
+            },
+        };
+        self.modal = Some(Modal::CredentialEditor(editor));
+        self.force_redraw = true;
+    }
+
+    /// 校验凭证编辑框（中文错误信息）。
+    pub fn validate_credential_editor(&self, editor: &CredentialEditorModal) -> Result<(), String> {
+        if editor.name.trim().is_empty() {
+            return Err("凭证名称不能为空".to_string());
+        }
+        if editor.username.trim().is_empty() {
+            return Err("用户名不能为空".to_string());
+        }
+        if self.vault.as_ref().is_some_and(|v| v.name_exists(&editor.name, editor.id.as_deref())) {
+            return Err("凭证名称已存在，请使用其他名称".to_string());
+        }
+        Ok(())
+    }
+
+    /// 把凭证编辑框保存到凭据库（并处理返回位置 / 主机绑定）。
+    ///
+    /// 校验或保存失败时保持编辑框打开并显示中文错误。
+    pub fn save_credential(
+        &mut self,
+        mut editor: CredentialEditorModal,
+        cfg_path: &std::path::Path,
+    ) -> Result<String, String> {
+        if let Err(msg) = self.validate_credential_editor(&editor) {
+            editor.error = Some(msg.clone());
+            self.modal = Some(Modal::CredentialEditor(editor));
+            return Err(msg);
+        }
+        if self.vault.is_none() {
+            let msg = "未启用凭据库，无法保存凭证".to_string();
+            editor.error = Some(msg.clone());
+            self.modal = Some(Modal::CredentialEditor(editor));
+            return Err(msg);
+        }
+        let name = editor.name.trim().to_string();
+        let username = editor.username.trim().to_string();
+
+        let saved = (|| -> Result<(String, bool), String> {
+            let vault = self.vault.as_mut().expect("已检查 vault");
+            let (id, is_new) = if let Some(id) = editor.id.clone() {
+                let mut cred = vault.get(&id).cloned().ok_or_else(|| "找不到要编辑的凭证".to_string())?;
+                cred.name = name.clone();
+                cred.username = username.clone();
+                if editor.clear_password {
+                    cred.password = None;
+                } else if !editor.password.is_empty() {
+                    cred.password = Some(editor.password.clone());
+                }
+                if editor.clear_key_passphrase {
+                    cred.key_passphrase = None;
+                } else if !editor.key_passphrase.is_empty() {
+                    cred.key_passphrase = Some(editor.key_passphrase.clone());
+                }
+                vault.set(id.clone(), cred);
+                (id, false)
+            } else {
+                let mut cred = Credential::named(name.clone(), username.clone());
+                if !editor.password.is_empty() {
+                    cred.password = Some(editor.password.clone());
+                }
+                if !editor.key_passphrase.is_empty() {
+                    cred.key_passphrase = Some(editor.key_passphrase.clone());
+                }
+                (vault.add_credential(cred), true)
+            };
+            vault.save().map_err(|e| format!("保存凭据失败: {e}"))?;
+            Ok((id, is_new))
+        })();
+
+        let (saved_id, is_new) = match saved {
+            Ok(v) => v,
+            Err(msg) => {
+                editor.error = Some(msg.clone());
+                self.modal = Some(Modal::CredentialEditor(editor));
+                return Err(msg);
+            }
+        };
+        let saved_name =
+            self.vault.as_ref().and_then(|v| v.get(&saved_id)).map(|c| c.name.clone()).unwrap_or_default();
+
+        match editor.return_to {
+            CredentialReturn::Manager => {
+                self.open_credential_manager_selected(Some(&saved_id));
+                self.set_status(if is_new { "凭证已创建" } else { "凭证已保存" }, StatusKind::Success);
+            }
+            CredentialReturn::HostEditor(mut h) => {
+                h.draft.credential_ref = Some(saved_id.clone());
+                if !username.is_empty() {
+                    h.draft.username = username.clone();
+                }
+                h.credential_name = Some(saved_name);
+                h.error = None;
+                self.modal = Some(Modal::HostEditor(*h));
+                self.set_status("凭证已保存并绑定到主机", StatusKind::Success);
+            }
+            CredentialReturn::HostPassword { host_id } => {
+                if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+                    h.credential_ref = Some(saved_id.clone());
+                    if !username.is_empty() {
+                        h.username = username.clone();
+                    }
+                }
+                self.sync_hosts_username(&saved_id, &username, cfg_path);
+                self.modal = None;
+                match self.save_config(cfg_path) {
+                    Ok(()) => self.set_status(
+                        if is_new { "登录凭证已创建并绑定" } else { "凭证已保存" },
+                        StatusKind::Success,
+                    ),
+                    Err(e) => {
+                        self.set_status(e.clone(), StatusKind::Error);
+                        self.force_redraw = true;
+                        return Err(e);
+                    }
+                }
+            }
+            CredentialReturn::Close => {
+                self.sync_hosts_username(&saved_id, &username, cfg_path);
+                self.modal = None;
+                self.set_status(if is_new { "凭证已创建" } else { "凭证已保存" }, StatusKind::Success);
+            }
+        }
+        self.force_redraw = true;
+        Ok(saved_id)
+    }
+
+    /// 凭证用户名变化时同步引用它的主机配置（连接时其实已优先取凭证用户名）。
+    fn sync_hosts_username(&mut self, cred_id: &str, username: &str, cfg_path: &std::path::Path) {
+        let username = username.trim();
+        if username.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for h in &mut self.hosts {
+            if h.credential_ref.as_deref() == Some(cred_id) && h.username != username {
+                h.username = username.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.save_config(cfg_path);
+        }
+    }
+
+    /// 删除凭证（被主机引用时阻止并返回中文错误）。
+    pub fn delete_credential(&mut self, id: &str) -> Result<(), String> {
+        let refs = self.credential_ref_count(id);
+        if refs > 0 {
+            let msg = format!("该凭证被 {refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）");
+            if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                m.error = Some(msg.clone());
+                m.delete_target = None;
+            }
+            return Err(msg);
+        }
+        let result = match self.vault.as_mut() {
+            Some(vault) => {
+                if vault.remove(id).is_none() {
+                    Err("找不到该凭证".to_string())
+                } else {
+                    vault.save().map_err(|e| format!("保存凭据失败: {e}"))
+                }
+            }
+            None => Err("未启用凭据库，无法删除凭证".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.open_credential_manager();
+                self.set_status("凭证已删除", StatusKind::Success);
+                Ok(())
+            }
+            Err(msg) => {
+                self.open_credential_manager();
+                if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                    m.error = Some(msg.clone());
+                }
+                Err(msg)
+            }
+        }
+    }
+
+    /// 关闭凭证编辑框并回到调用方（取消 / Esc）。
+    pub fn return_from_credential_editor(&mut self, return_to: CredentialReturn) {
+        self.force_redraw = true;
+        match return_to {
+            CredentialReturn::Manager => self.open_credential_manager(),
+            CredentialReturn::HostEditor(h) => self.modal = Some(Modal::HostEditor(*h)),
+            CredentialReturn::HostPassword { .. } | CredentialReturn::Close => self.modal = None,
+        }
+    }
+
+    /// 侧栏 p / 菜单「设置登录密码」：打开当前主机的凭证编辑框。
+    ///
+    /// 已绑定凭证则编辑该凭证（密码留空保持原密码）；未绑定则新建命名凭证，
+    /// 保存后绑定到主机（不再写入 host_id 旧式条目）。
+    pub fn open_host_password_editor(&mut self, host_id: &str) {
+        let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            self.set_status("找不到该主机", StatusKind::Error);
+            return;
+        };
+        if self.vault.is_none() {
+            self.set_status("未启用凭据库，无法保存密码", StatusKind::Error);
+            return;
+        }
+        if let Some(cred_id) = host.credential_ref.clone() {
+            if let Some(cred) = self.vault.as_ref().and_then(|v| v.get(&cred_id)).cloned() {
+                let username = if cred.username.trim().is_empty() {
+                    host.username.clone()
+                } else {
+                    cred.username.clone()
+                };
+                self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
+                    id: Some(cred_id),
+                    name: cred.name,
+                    username,
+                    password: String::new(),
+                    key_passphrase: String::new(),
+                    clear_password: false,
+                    clear_key_passphrase: false,
+                    field: 2,
+                    editing: true,
+                    error: None,
+                    return_to: CredentialReturn::HostPassword { host_id: host_id.to_string() },
+                }));
+                self.force_redraw = true;
+                return;
+            }
+        }
+        let name = if host.name.trim().is_empty() { host.host.clone() } else { host.name.clone() };
+        self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
+            id: None,
+            name,
+            username: host.username.clone(),
+            password: String::new(),
+            key_passphrase: String::new(),
+            clear_password: false,
+            clear_key_passphrase: false,
+            field: 2,
+            editing: true,
+            error: None,
+            return_to: CredentialReturn::HostPassword { host_id: host_id.to_string() },
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开主机编辑器的凭证选择列表（已有凭证 + 新建凭证… + 不使用凭证）。
+    pub fn open_credential_chooser(&mut self, editor: HostEditorModal) {
+        let mut items = Vec::new();
+        let mut selected = 0;
+        if let Some(vault) = &self.vault {
+            let bound = editor.draft.credential_ref.clone();
+            for (idx, (id, cred)) in vault.list().into_iter().enumerate() {
+                if bound.as_deref() == Some(id.as_str()) {
+                    selected = idx;
+                }
+                items.push(CredentialChooserItem {
+                    label: cred.display_label(),
+                    choice: CredentialChoice::Use(id),
+                });
+            }
+        }
+        items.push(CredentialChooserItem {
+            label: "新建凭证…".to_string(), choice: CredentialChoice::New
+        });
+        items.push(CredentialChooserItem {
+            label: "不使用凭证 / 手动输入".to_string(),
+            choice: CredentialChoice::None,
+        });
+        self.modal = Some(Modal::CredentialChooser(CredentialChooserModal {
+            host_editor: Box::new(editor),
+            items,
+            selected,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 激活主机编辑器凭证选择列表里的一项。
+    pub fn activate_chooser_item(&mut self, chooser: CredentialChooserModal, idx: usize) {
+        let Some(item) = chooser.items.get(idx).cloned() else {
+            self.modal = Some(Modal::CredentialChooser(chooser));
+            return;
+        };
+        let mut editor = *chooser.host_editor;
+        match item.choice {
+            CredentialChoice::Use(id) => {
+                let cred = self.vault.as_ref().and_then(|v| v.get(&id)).cloned();
+                editor.draft.credential_ref = Some(id);
+                if let Some(cred) = cred {
+                    let username = cred.username.trim().to_string();
+                    if !username.is_empty() {
+                        editor.draft.username = username;
+                    }
+                    editor.credential_name = Some(cred.name.clone());
+                }
+                editor.error = None;
+                self.modal = Some(Modal::HostEditor(editor));
+            }
+            CredentialChoice::New => {
+                if self.vault.is_none() {
+                    editor.error = Some("未启用凭据库，无法新建凭证".to_string());
+                    self.modal = Some(Modal::HostEditor(editor));
+                    return;
+                }
+                let name = editor.draft.name.trim().to_string();
+                self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
+                    id: None,
+                    name,
+                    username: editor.draft.username.clone(),
+                    password: String::new(),
+                    key_passphrase: String::new(),
+                    clear_password: false,
+                    clear_key_passphrase: false,
+                    field: 0,
+                    editing: true,
+                    error: None,
+                    return_to: CredentialReturn::HostEditor(Box::new(editor)),
+                }));
+            }
+            CredentialChoice::None => {
+                editor.draft.credential_ref = None;
+                editor.credential_name = None;
+                editor.error = None;
+                self.modal = Some(Modal::HostEditor(editor));
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 处理 P / 菜单「设置私钥口令」：写入绑定凭证或新建凭据库条目（不再写 host_id 旧条目）。
+    pub fn save_key_passphrase(
+        &mut self,
+        host_id: &str,
+        input: String,
+        cfg_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            let msg = "找不到该主机".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        };
+        if self.vault.is_none() {
+            let msg = "未启用凭据库，无法保存私钥口令".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        let mut new_ref: Option<String> = None;
+        let result = (|| -> Result<(), String> {
+            let vault = self.vault.as_mut().expect("已检查 vault");
+            if let Some(cid) = host.credential_ref.as_ref() {
+                if let Some(mut cred) = vault.get(cid).cloned() {
+                    cred.key_passphrase = Some(input.clone());
+                    vault.set(cid.clone(), cred);
+                    return vault.save().map_err(|e| format!("保存凭据失败: {e}"));
+                }
+            }
+            if let Some(rid) = host.key_passphrase_ref.as_ref() {
+                if let Some(mut cred) = vault.get(rid).cloned() {
+                    cred.key_passphrase = Some(input.clone());
+                    vault.set(rid.clone(), cred);
+                    return vault.save().map_err(|e| format!("保存凭据失败: {e}"));
+                }
+            }
+            let name = if host.name.trim().is_empty() {
+                format!("{} 私钥口令", host.host)
+            } else {
+                format!("{} 私钥口令", host.name.trim())
+            };
+            let mut cred = Credential::named(name, host.username.clone());
+            cred.key_passphrase = Some(input.clone());
+            let id = vault.add_credential(cred);
+            vault.save().map_err(|e| format!("保存凭据失败: {e}"))?;
+            new_ref = Some(id);
+            Ok(())
+        })();
+        if let Err(msg) = result {
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        if let Some(id) = new_ref {
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+                h.key_passphrase_ref = Some(id);
+            }
+            if let Err(e) = self.save_config(cfg_path) {
+                self.set_status(e.clone(), StatusKind::Error);
+                return Err(e);
+            }
+        }
+        self.set_status("私钥口令已保存到凭据库", StatusKind::Success);
+        Ok(())
+    }
+
     /// 执行菜单项对应的命令，返回需要主循环执行的动作。
     pub fn activate_menu_item(&mut self, kind: MenuKind, idx: usize) -> Vec<Action> {
         let Some(def) = menu_items(kind).get(idx).copied() else {
@@ -725,6 +1448,7 @@ impl App {
             MenuCommand::EditHost => actions.push(Action::EditHost),
             MenuCommand::DeleteHost => actions.push(Action::DeleteHost),
             MenuCommand::ImportSshConfig => actions.push(Action::ImportSshConfig),
+            MenuCommand::ManageCredentials => actions.push(Action::ManageCredentials),
             MenuCommand::SetHostPassword => actions.push(Action::SetHostPassword),
             MenuCommand::SetHostKeyPassphrase => actions.push(Action::SetHostKeyPassphrase),
             MenuCommand::ConnectHost => {
@@ -1040,6 +1764,9 @@ impl App {
             Modal::Confirm(c) => match button {
                 Some(ModalButton::Confirm) => actions.push(Action::ConfirmAction(c.action)),
                 Some(ModalButton::Cancel | ModalButton::Close) => {}
+                Some(_) => {
+                    self.modal = Some(Modal::Confirm(c));
+                }
                 None => {
                     self.modal = Some(Modal::Confirm(c));
                 }
@@ -1056,6 +1783,9 @@ impl App {
                         }
                         ModalButton::Cancel | ModalButton::Close => {
                             actions.push(Action::CancelCredential { target: c.target });
+                        }
+                        _ => {
+                            self.modal = Some(Modal::Credentials(c));
                         }
                     }
                 } else if let Some(idx) = row {
@@ -1086,9 +1816,17 @@ impl App {
                             }
                         },
                         ModalButton::Cancel | ModalButton::Close => {}
+                        _ => {
+                            self.modal = Some(Modal::HostEditor(h));
+                        }
                     }
                 } else if let Some(idx) = row {
-                    if idx < HOST_FIELDS.len() {
+                    if idx == HOST_CREDENTIAL_FIELD {
+                        // 点击「凭证」字段：直接打开凭证选择列表。
+                        h.field = idx;
+                        h.editing = false;
+                        self.open_credential_chooser(h);
+                    } else if idx < HOST_FIELDS.len() {
                         // 单击字段行：切换选中字段并结束文本编辑（按 Enter 再进入编辑）。
                         h.field = idx;
                         h.editing = false;
@@ -1100,11 +1838,117 @@ impl App {
                     self.modal = Some(Modal::HostEditor(h));
                 }
             }
+            Modal::CredentialManager(mut m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::New => self.open_credential_editor_from_manager(None),
+                        ModalButton::Edit => {
+                            let id = m.entries.get(m.selected).map(|r| r.id.clone());
+                            if let Some(id) = id {
+                                self.open_credential_editor_from_manager(Some(id));
+                            } else {
+                                m.error = Some("没有可编辑的凭证".to_string());
+                                self.modal = Some(Modal::CredentialManager(m));
+                            }
+                        }
+                        ModalButton::Delete => {
+                            if let Some(row) = m.entries.get(m.selected).cloned() {
+                                let refs = self.credential_ref_count(&row.id);
+                                if refs > 0 {
+                                    m.error = Some(format!(
+                                        "该凭证被 {refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）"
+                                    ));
+                                } else {
+                                    m.error = None;
+                                    m.delete_target = Some(row.id);
+                                }
+                            }
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        ModalButton::Confirm => {
+                            if let Some(id) = m.delete_target.clone() {
+                                actions.push(Action::DeleteCredential { id });
+                            } else {
+                                self.modal = Some(Modal::CredentialManager(m));
+                            }
+                        }
+                        ModalButton::Cancel => {
+                            if m.delete_target.is_some() {
+                                m.delete_target = None;
+                                m.error = None;
+                                self.modal = Some(Modal::CredentialManager(m));
+                            }
+                        }
+                        ModalButton::Close => {}
+                    }
+                } else if let Some(idx) = row {
+                    if idx < m.entries.len() {
+                        m.selected = idx;
+                        m.error = None;
+                        self.modal = Some(Modal::CredentialManager(m));
+                    } else {
+                        self.modal = Some(Modal::CredentialManager(m));
+                    }
+                } else {
+                    self.modal = Some(Modal::CredentialManager(m));
+                }
+            }
+            Modal::CredentialEditor(mut e) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => match self.validate_credential_editor(&e) {
+                            Ok(()) => {
+                                actions.push(Action::SaveCredential { editor: Box::new(e) });
+                            }
+                            Err(msg) => {
+                                e.error = Some(msg);
+                                e.editing = false;
+                                self.modal = Some(Modal::CredentialEditor(e));
+                            }
+                        },
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.return_from_credential_editor(e.return_to);
+                        }
+                        _ => {
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    if idx < e.field_count() {
+                        e.field = idx;
+                        e.editing = false;
+                        self.modal = Some(Modal::CredentialEditor(e));
+                    } else {
+                        self.modal = Some(Modal::CredentialEditor(e));
+                    }
+                } else {
+                    self.modal = Some(Modal::CredentialEditor(e));
+                }
+            }
+            Modal::CredentialChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.modal = Some(Modal::HostEditor(*c.host_editor));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::CredentialChooser(c));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    self.activate_chooser_item(c, idx);
+                } else {
+                    self.modal = Some(Modal::CredentialChooser(c));
+                }
+            }
             Modal::TextInput(t) => match button {
                 Some(ModalButton::Confirm) => {
                     actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
                 }
                 Some(ModalButton::Cancel | ModalButton::Close) => {}
+                Some(_) => {
+                    self.modal = Some(Modal::TextInput(t));
+                }
                 None => {
                     self.modal = Some(Modal::TextInput(t));
                 }
@@ -1207,6 +2051,10 @@ impl App {
             }
             KeyCode::Char('I') => {
                 actions.push(Action::ImportSshConfig);
+                return actions;
+            }
+            KeyCode::Char('C') => {
+                actions.push(Action::ManageCredentials);
                 return actions;
             }
             _ => {}
@@ -1687,11 +2535,15 @@ impl App {
                                     AuthKind::Key => AuthKind::KeyOrPassword,
                                     AuthKind::KeyOrPassword => AuthKind::Password,
                                 };
+                                self.modal = Some(Modal::HostEditor(h));
+                            } else if h.field == HOST_CREDENTIAL_FIELD {
+                                // 凭证字段：打开凭证选择列表（已有凭证 / 新建凭证 / 不使用）。
+                                self.open_credential_chooser(h);
                             } else {
                                 h.editing = true;
                                 h.error = None;
+                                self.modal = Some(Modal::HostEditor(h));
                             }
-                            self.modal = Some(Modal::HostEditor(h));
                         }
                         KeyCode::Up => {
                             h.field = h.field.saturating_sub(1);
@@ -1717,6 +2569,185 @@ impl App {
                     }
                 }
             }
+            Modal::CredentialManager(mut m) => {
+                if m.delete_target.is_some() {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('n') => {
+                            m.delete_target = None;
+                            m.error = None;
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        KeyCode::Enter | KeyCode::Char('y') => {
+                            if let Some(id) = m.delete_target.clone() {
+                                actions.push(Action::DeleteCredential { id });
+                            }
+                        }
+                        _ => {
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {}
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            m.selected = m.selected.saturating_sub(1);
+                            m.error = None;
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if m.selected + 1 < m.entries.len() {
+                                m.selected += 1;
+                            }
+                            m.error = None;
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        KeyCode::Home | KeyCode::Char('g') => {
+                            m.selected = 0;
+                            m.error = None;
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        KeyCode::End | KeyCode::Char('G') => {
+                            m.selected = m.entries.len().saturating_sub(1);
+                            m.error = None;
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        KeyCode::Char('n') => {
+                            self.open_credential_editor_from_manager(None);
+                        }
+                        KeyCode::Char('e') | KeyCode::Enter => {
+                            let id = m.entries.get(m.selected).map(|r| r.id.clone());
+                            if let Some(id) = id {
+                                self.open_credential_editor_from_manager(Some(id));
+                            } else {
+                                m.error = Some("没有可编辑的凭证".to_string());
+                                self.modal = Some(Modal::CredentialManager(m));
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            if let Some(row) = m.entries.get(m.selected).cloned() {
+                                let refs = self.credential_ref_count(&row.id);
+                                if refs > 0 {
+                                    m.error = Some(format!(
+                                        "该凭证被 {refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）"
+                                    ));
+                                } else {
+                                    m.error = None;
+                                    m.delete_target = Some(row.id);
+                                }
+                            }
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
+                    }
+                }
+            }
+            Modal::CredentialEditor(mut e) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                    match self.validate_credential_editor(&e) {
+                        Ok(()) => {
+                            actions.push(Action::SaveCredential { editor: Box::new(e) });
+                        }
+                        Err(msg) => {
+                            e.error = Some(msg);
+                            e.editing = false;
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                    }
+                    return actions;
+                }
+                if e.editing {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc => {
+                            e.editing = false;
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(v) = e.field_value_mut() {
+                                v.pop();
+                            }
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        KeyCode::Char(c) if !ctrl && !blocked => {
+                            if let Some(v) = e.field_value_mut() {
+                                v.push(c);
+                            }
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                    }
+                } else {
+                    let count = e.field_count();
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.return_from_credential_editor(e.return_to);
+                        }
+                        KeyCode::Enter => {
+                            if e.id.is_some() && e.field == 4 {
+                                e.clear_password = !e.clear_password;
+                                self.modal = Some(Modal::CredentialEditor(e));
+                            } else if e.id.is_some() && e.field == 5 {
+                                e.clear_key_passphrase = !e.clear_key_passphrase;
+                                self.modal = Some(Modal::CredentialEditor(e));
+                            } else if CredentialEditorModal::is_text_field(e.field) {
+                                e.editing = true;
+                                e.error = None;
+                                self.modal = Some(Modal::CredentialEditor(e));
+                            } else {
+                                self.modal = Some(Modal::CredentialEditor(e));
+                            }
+                        }
+                        KeyCode::Up => {
+                            e.field = e.field.saturating_sub(1);
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        KeyCode::Down => {
+                            if e.field + 1 < count {
+                                e.field += 1;
+                            }
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        KeyCode::Tab => {
+                            e.field = (e.field + 1) % count;
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        KeyCode::BackTab => {
+                            e.field = (e.field + count - 1) % count;
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::CredentialEditor(e));
+                        }
+                    }
+                }
+            }
+            Modal::CredentialChooser(mut c) => match key.code {
+                KeyCode::Esc => {
+                    self.modal = Some(Modal::HostEditor(*c.host_editor));
+                }
+                KeyCode::Up => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::CredentialChooser(c));
+                }
+                KeyCode::Down => {
+                    if c.selected + 1 < c.items.len() {
+                        c.selected += 1;
+                    }
+                    self.modal = Some(Modal::CredentialChooser(c));
+                }
+                KeyCode::Enter => {
+                    let idx = c.selected;
+                    self.activate_chooser_item(c, idx);
+                }
+                _ => {
+                    self.modal = Some(Modal::CredentialChooser(c));
+                }
+            },
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
@@ -1757,7 +2788,8 @@ impl App {
         actions
     }
 
-    /// 凭据库中的凭据列表（用于弹窗）。
+    /// 凭据库中的凭据列表（用于密码提示弹窗）：只列出有密码的凭证，
+    /// 展示为 `名称（用户名）`，最后是“手动输入密码…”。
     pub fn credential_items(&self) -> Vec<CredentialItem> {
         let mut items = Vec::new();
         if let Some(vault) = &self.vault {
@@ -1765,7 +2797,7 @@ impl App {
                 if cred.password.is_some() {
                     items.push(CredentialItem {
                         id: id.clone(),
-                        label: cred.label,
+                        label: cred.display_label(),
                         source: CredentialSource::Vault(id),
                     });
                 }
@@ -1779,6 +2811,21 @@ impl App {
         items
     }
 
+    /// 目标（协议认证主机 / shell 会话）当前绑定的凭证 id（用于选择列表置顶）。
+    pub fn bound_credential_for_target(&self, target: &CredentialTarget) -> Option<String> {
+        match target {
+            CredentialTarget::ProtocolAuth { host_id, .. } => self
+                .hosts
+                .iter()
+                .find(|h| &h.id == host_id)
+                .or_else(|| self.config.hosts.iter().find(|h| &h.id == host_id))
+                .and_then(|h| h.credential_ref.clone()),
+            CredentialTarget::ShellPrompt { session } => {
+                self.sessions.get(*session).and_then(|s| s.host.credential_ref.clone())
+            }
+        }
+    }
+
     /// 处理远端输出。
     pub fn on_ssh_output(&mut self, session: usize, data: &[u8]) {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
@@ -1788,28 +2835,46 @@ impl App {
     }
 
     /// 打开凭据选择弹窗。
+    ///
+    /// 当前主机绑定的凭证排在最前并默认选中（但绝不自动发送，仍需用户显式确认）。
     pub fn open_credential_picker(&mut self, target: CredentialTarget, title: &str) {
-        let items = self.credential_items();
+        let mut items = self.credential_items();
+        let bound = self.bound_credential_for_target(&target);
+        let mut selected = 0;
+        if let Some(bound_id) = bound {
+            if let Some(pos) =
+                items.iter().position(|i| i.source == CredentialSource::Vault(bound_id.clone()))
+            {
+                let item = items.remove(pos);
+                items.insert(0, item);
+                selected = 0;
+            }
+        }
         self.menu = None;
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
-        self.modal = Some(Modal::Credentials(CredentialsModal {
-            title: title.to_string(),
-            items,
-            selected: 0,
-            target,
-        }));
+        self.modal =
+            Some(Modal::Credentials(CredentialsModal { title: title.to_string(), items, selected, target }));
     }
 
     /// 使用选中的凭据。
     ///
     /// * 协议层认证：把密码回传给等待中的连接任务；
     /// * 远端 shell 提示：把密码 + 回车发送到当前会话。
-    pub async fn apply_credential(&mut self, target: CredentialTarget, password: Option<String>) {
+    pub async fn apply_credential(
+        &mut self,
+        target: CredentialTarget,
+        password: Option<String>,
+        username: Option<String>,
+    ) {
         match target {
             CredentialTarget::ProtocolAuth { reply, .. } => {
                 if let Some(tx) = reply {
-                    let _ = tx.send(password);
+                    let reply = password.map(|pw| CredentialReply {
+                        username: username.filter(|u| !u.trim().is_empty()),
+                        password: Some(pw),
+                    });
+                    let _ = tx.send(reply);
                 }
             }
             CredentialTarget::ShellPrompt { session } => {
@@ -1888,6 +2953,7 @@ impl HostEditorModal {
             4 => self.draft.auth.label().to_string(),
             5 => self.draft.private_key_path.clone(),
             6 => self.draft.note.clone(),
+            HOST_CREDENTIAL_FIELD => self.credential_display(),
             _ => String::new(),
         }
     }
@@ -1902,6 +2968,7 @@ impl HostEditorModal {
             4 => self.draft.auth.label().to_string(),
             5 => self.draft.private_key_path.clone(),
             6 => self.draft.note.clone(),
+            HOST_CREDENTIAL_FIELD => self.credential_display(),
             _ => String::new(),
         }
     }
@@ -1950,10 +3017,20 @@ pub enum Action {
     },
     /// 导入 `~/.ssh/config`。
     ImportSshConfig,
-    /// 为当前主机设置登录密码（写入凭据库）。
+    /// 凭证管理（新建 / 编辑 / 重命名 / 删除）。
+    ManageCredentials,
+    /// 为当前主机设置登录密码（打开凭证编辑框，写入命名凭证）。
     SetHostPassword,
     /// 为当前主机设置私钥口令（写入凭据库）。
     SetHostKeyPassphrase,
+    /// 保存凭证编辑框（新建或更新）。
+    SaveCredential {
+        editor: Box<CredentialEditorModal>,
+    },
+    /// 删除未被引用的凭证。
+    DeleteCredential {
+        id: String,
+    },
     /// 提交主密码。
     SubmitMasterPassword {
         password: String,
@@ -2062,7 +3139,7 @@ pub fn store_credential(
     password: Option<String>,
 ) -> Result<(), String> {
     let mut cred = vault.get(id).cloned().unwrap_or_else(|| Credential::new(label));
-    cred.label = label.to_string();
+    cred.name = label.to_string();
     if password.is_some() {
         cred.password = password;
     }
@@ -2524,6 +3601,7 @@ mod tests {
             editing: false,
             is_new: false,
             error: None,
+            credential_name: None,
         };
         // 字段 5 = 私钥路径，字段 6 = 备注。
         m.field = 5;
@@ -3054,5 +4132,751 @@ mod tests {
         assert!(matches!(actions.as_slice(), [Action::ToggleSftp]));
         assert!(!a.sftp_visible);
         assert!(a.sftp.is_none());
+    }
+
+    // ---- C. 命名凭证体系 -------------------------------------------------
+
+    fn cred_app(hosts: Vec<HostConfig>) -> (App, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let vault = Vault::create(&vpath, "master").unwrap();
+        let cfg = AppConfig { hosts, ..Default::default() };
+        let app = App::new(cfg, Some(vault));
+        let cfg_path = dir.path().join("config.toml");
+        (app, dir, cfg_path)
+    }
+
+    #[test]
+    fn credential_manager_create_edit_rename_and_password_masking() {
+        let (mut a, dir, cfg_path) = cred_app(vec![]);
+        a.handle_key(ch('C'));
+        a.open_credential_manager();
+        assert!(matches!(a.modal, Some(Modal::CredentialManager(_))));
+        // n → 新建凭证编辑框，初始在名称字段编辑。
+        a.handle_key(ch('n'));
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert!(e.id.is_none());
+                assert!(e.editing);
+                assert_eq!(e.field, 0);
+            }
+            other => panic!("应打开新建凭证模态框：{other:?}"),
+        }
+        for c in "生产机".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        for c in "deploy".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        for c in "cred-secret-pw".chars() {
+            a.handle_key(ch(c));
+        }
+        // 密码展示必须为掩码，不能出现明文。
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert_eq!(e.field_value_at(2), "*".repeat("cred-secret-pw".len()));
+                assert!(!e.field_value_at(2).contains("cred-secret"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let actions = a.handle_key(ctrl('s'));
+        let editor = match actions.into_iter().next() {
+            Some(Action::SaveCredential { editor }) => *editor,
+            other => panic!("期望 SaveCredential，实际：{other:?}"),
+        };
+        let id = a.save_credential(editor, &cfg_path).expect("保存凭证应成功");
+        assert!(id.starts_with("cred-"), "新凭证 id 应以 cred- 开头：{id}");
+        let status = a.status.as_ref().unwrap();
+        assert_eq!(status.kind, StatusKind::Success);
+        assert!(!status.text.contains("cred-secret-pw"), "状态栏不应包含密码明文");
+        assert!(matches!(a.modal, Some(Modal::CredentialManager(_))));
+        match a.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert_eq!(m.entries.len(), 1);
+                assert_eq!(m.entries[0].name, "生产机");
+                assert_eq!(m.entries[0].username, "deploy");
+                assert!(m.entries[0].has_password);
+                assert_eq!(m.entries[0].ref_count, 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        // 持久化并重载：密码与用户名都在，名称可重命名。
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v.password(&id), Some("cred-secret-pw"));
+        assert_eq!(v.username(&id), Some("deploy"));
+        assert_eq!(v.get(&id).unwrap().name, "生产机");
+
+        // 编辑：重命名 + 密码留空保持原密码。
+        a.handle_key(ch('e'));
+        match a.modal.as_mut() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert_eq!(e.id.as_deref(), Some(id.as_str()));
+                assert_eq!(e.name, "生产机");
+                assert!(!e.editing);
+            }
+            other => panic!("{other:?}"),
+        }
+        a.handle_key(key(KeyCode::Enter));
+        for _ in 0.."生产机".chars().count() {
+            a.handle_key(key(KeyCode::Backspace));
+        }
+        for c in "生产机-改".chars() {
+            a.handle_key(ch(c));
+        }
+        let actions = a.handle_key(ctrl('s'));
+        let editor = match actions.into_iter().next() {
+            Some(Action::SaveCredential { editor }) => *editor,
+            other => panic!("{other:?}"),
+        };
+        let id2 = a.save_credential(editor, &cfg_path).unwrap();
+        assert_eq!(id2, id, "重命名不应改变凭证 id");
+        let v2 = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v2.get(&id).unwrap().name, "生产机-改");
+        assert_eq!(v2.password(&id), Some("cred-secret-pw"), "密码留空应保持原密码");
+    }
+
+    #[test]
+    fn credential_editor_validation_and_duplicate_name_errors() {
+        let (mut a, _dir, cfg_path) = cred_app(vec![]);
+        // 先建一条凭证。
+        a.vault.as_mut().unwrap().set("cred-1", Credential::with_password("已有", "root", "pw"));
+        a.open_credential_manager();
+        a.handle_key(ch('n'));
+        // 名称空白：Ctrl+S 失败并保留模态框。
+        let actions = a.handle_key(ctrl('s'));
+        assert!(actions.is_empty(), "校验失败不应保存：{actions:?}");
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert!(e.error.as_deref().unwrap_or("").contains("凭证名称不能为空"), "{:?}", e.error);
+            }
+            other => panic!("校验失败应保留编辑框：{other:?}"),
+        }
+        // 填入重复名称 + 空用户名。
+        let mut editor = match a.modal.take() {
+            Some(Modal::CredentialEditor(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        editor.name = "已有".into();
+        editor.username = "".into();
+        let err = a.save_credential(editor.clone(), &cfg_path).unwrap_err();
+        assert!(err.contains("用户名不能为空"), "{err}");
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert_eq!(e.error.as_deref(), Some("用户名不能为空"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut editor = match a.modal.take() {
+            Some(Modal::CredentialEditor(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        editor.username = "deploy".into();
+        let err = a.save_credential(editor.clone(), &cfg_path).unwrap_err();
+        assert!(err.contains("已存在"), "{err}");
+        // 同一个凭证编辑自己时不算重名。
+        editor.id = Some("cred-1".into());
+        assert!(a.validate_credential_editor(&editor).is_ok());
+        // 密码掩码展示在编辑框字段值中。
+        editor.password = "another".into();
+        assert_eq!(editor.field_value_at(2), "*******");
+    }
+
+    #[test]
+    fn credential_delete_blocked_when_referenced_and_allowed_otherwise() {
+        let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h.username = "root".into();
+        h.credential_ref = Some("cred-used".into());
+        let (mut a, dir, cfg_path) = cred_app(vec![h]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            v.set("cred-used", Credential::with_password("生产", "root", "pw"));
+            v.set("cred-free", Credential::with_password("备用", "ops", "pw2"));
+            v.save().unwrap();
+        }
+        a.open_credential_manager();
+        assert_eq!(
+            a.modal.as_ref().map(|m| match m {
+                Modal::CredentialManager(m) => m.entries.iter().map(|r| r.ref_count).collect::<Vec<_>>(),
+                _ => vec![],
+            }),
+            Some(vec![0, 1])
+        );
+        // 选中有引用的凭证（cred-used 按 id 排序在前）。
+        match a.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => assert_eq!(m.entries[m.selected].id, "cred-free"),
+            _ => panic!(),
+        }
+        // 先选中第二行 cred-used，按 d 被阻止并提示引用数。
+        a.handle_key(ch('j'));
+        a.handle_key(ch('d'));
+        match a.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert!(m.delete_target.is_none(), "被引用的凭证不应进入删除确认");
+                let err = m.error.as_deref().unwrap_or("");
+                assert!(err.contains("1 台主机引用"), "{err}");
+                assert!(err.contains("无法删除"), "{err}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = a.delete_credential("cred-used").unwrap_err();
+        assert!(err.contains("引用"), "{err}");
+        assert!(a.vault.as_ref().unwrap().get("cred-used").is_some());
+        // 删除未被引用的凭证：d → 确认框 → y → Action::DeleteCredential。
+        a.handle_key(ch('g'));
+        a.handle_key(ch('d'));
+        match a.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert_eq!(m.delete_target.as_deref(), Some("cred-free"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Esc 取消删除确认，回到列表。
+        a.handle_key(key(KeyCode::Esc));
+        match a.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => assert!(m.delete_target.is_none()),
+            other => panic!("{other:?}"),
+        }
+        a.handle_key(ch('d'));
+        let actions = a.handle_key(ch('y'));
+        let id = match actions.as_slice() {
+            [Action::DeleteCredential { id }] => id.clone(),
+            other => panic!("期望 DeleteCredential：{other:?}"),
+        };
+        a.delete_credential(&id).unwrap();
+        assert!(a.vault.as_ref().unwrap().get("cred-free").is_none());
+        assert!(matches!(a.modal, Some(Modal::CredentialManager(_))));
+        let _ = (dir, cfg_path);
+    }
+
+    #[test]
+    fn credential_edit_updates_password_clear_toggle_and_syncs_hosts() {
+        let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h.username = "old".into();
+        h.credential_ref = Some("cred-1".into());
+        let (mut a, dir, cfg_path) = cred_app(vec![h]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            let mut c = Credential::with_password("生产", "root", "oldpw");
+            c.key_passphrase = Some("oldkp".into());
+            v.set("cred-1", c);
+            v.save().unwrap();
+        }
+        // 编辑：改用户名（host.username 同步）+ 新密码。
+        let editor = CredentialEditorModal {
+            id: Some("cred-1".into()),
+            name: "生产".into(),
+            username: "deploy".into(),
+            password: "newpw".into(),
+            key_passphrase: String::new(),
+            clear_password: false,
+            clear_key_passphrase: false,
+            field: 0,
+            editing: false,
+            error: None,
+            return_to: CredentialReturn::Close,
+        };
+        a.save_credential(editor, &cfg_path).unwrap();
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v.username("cred-1"), Some("deploy"));
+        assert_eq!(v.password("cred-1"), Some("newpw"));
+        assert_eq!(v.key_passphrase("cred-1"), Some("oldkp"), "口令留空应保持原口令");
+        assert_eq!(a.hosts[0].username, "deploy", "修改凭证用户名应同步引用它的主机");
+        let loaded = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.hosts[0].username, "deploy");
+        // 显式清除密码并清空口令开关。
+        let editor = CredentialEditorModal {
+            id: Some("cred-1".into()),
+            name: "生产".into(),
+            username: "deploy".into(),
+            password: String::new(),
+            key_passphrase: String::new(),
+            clear_password: true,
+            clear_key_passphrase: true,
+            field: 0,
+            editing: false,
+            error: None,
+            return_to: CredentialReturn::Close,
+        };
+        a.save_credential(editor, &cfg_path).unwrap();
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert!(v.password("cred-1").is_none());
+        assert!(v.key_passphrase("cred-1").is_none());
+        assert_eq!(v.username("cred-1"), Some("deploy"));
+    }
+
+    #[test]
+    fn host_editor_choose_existing_credential_syncs_username_and_ref() {
+        let (mut a, dir, cfg_path) = cred_app(vec![]);
+        let id = {
+            let v = a.vault.as_mut().unwrap();
+            let id = v.add_credential(Credential::with_password("生产机", "deploy", "pw"));
+            v.save().unwrap();
+            id
+        };
+        let mut m = HostEditorModal::for_new_host("local");
+        m.draft.name = "web".into();
+        m.draft.host = "10.0.0.9".into();
+        m.field = HOST_CREDENTIAL_FIELD;
+        m.editing = false;
+        a.modal = Some(Modal::HostEditor(m));
+        // Enter 打开凭证选择列表。
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::CredentialChooser(c)) => {
+                assert_eq!(c.items.len(), 3);
+                assert_eq!(c.items[0].label, "生产机（deploy）");
+                assert_eq!(c.items[1].choice, CredentialChoice::New);
+                assert_eq!(c.items[2].choice, CredentialChoice::None);
+            }
+            other => panic!("应打开凭证选择列表：{other:?}"),
+        }
+        // Enter 选择第一项已有凭证。
+        a.handle_key(key(KeyCode::Enter));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert_eq!(h.draft.credential_ref.as_deref(), Some(id.as_str()));
+                assert_eq!(h.draft.username, "deploy", "选择凭证应自动同步用户名");
+                assert_eq!(h.credential_name.as_deref(), Some("生产机"));
+                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "生产机");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Ctrl+S 保存主机 → config.toml 里 credential_ref 指向该凭证。
+        let actions = a.handle_key(ctrl('s'));
+        let (draft, is_new) = match actions.as_slice() {
+            [Action::SaveHost { draft, is_new }] => (draft.clone(), *is_new),
+            other => panic!("{other:?}"),
+        };
+        a.save_host(draft, is_new, &cfg_path).unwrap();
+        let loaded = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.hosts[0].credential_ref.as_deref(), Some(id.as_str()));
+        assert_eq!(loaded.hosts[0].username, "deploy");
+        // 重新打开编辑显示已绑定凭证名；未绑定显示（无）。
+        let cred_name = a.host_credential(&a.hosts[0]).map(|c| c.name.clone());
+        let edit = HostEditorModal::for_existing(&a.hosts[0], cred_name);
+        assert_eq!(edit.field_value_at(HOST_CREDENTIAL_FIELD), "生产机");
+        let mut unbound = a.hosts[0].clone();
+        unbound.credential_ref = None;
+        let edit2 = HostEditorModal::for_existing(&unbound, None);
+        assert_eq!(edit2.field_value_at(HOST_CREDENTIAL_FIELD), "（无）");
+        // 选择“不使用凭证 / 手动输入”清除引用。
+        let mut m = edit;
+        m.field = HOST_CREDENTIAL_FIELD;
+        m.editing = false;
+        a.modal = Some(Modal::HostEditor(m));
+        a.handle_key(key(KeyCode::Enter));
+        // 最后一项是不使用（已有凭证 + 新建凭证… + 不使用凭证）。
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert!(h.draft.credential_ref.is_none());
+                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "（无）");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = dir;
+    }
+
+    #[test]
+    fn host_editor_inline_new_credential_binds_after_save() {
+        let (mut a, dir, cfg_path) = cred_app(vec![]);
+        let mut m = HostEditorModal::for_new_host("root");
+        m.draft.name = "web".into();
+        m.draft.host = "10.0.0.7".into();
+        m.field = HOST_CREDENTIAL_FIELD;
+        m.editing = false;
+        a.modal = Some(Modal::HostEditor(m));
+        a.handle_key(key(KeyCode::Enter));
+        // 空凭据库：第一项就是「新建凭证…」。
+        match a.modal.as_ref() {
+            Some(Modal::CredentialChooser(c)) => {
+                assert_eq!(c.items[0].choice, CredentialChoice::New);
+                assert_eq!(c.items[1].choice, CredentialChoice::None);
+            }
+            other => panic!("{other:?}"),
+        }
+        a.handle_key(key(KeyCode::Enter));
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert!(e.id.is_none());
+                assert_eq!(e.name, "web", "内联新建预填主机名");
+                assert_eq!(e.username, "root", "内联新建预填主机用户名");
+                assert!(matches!(e.return_to, CredentialReturn::HostEditor(_)));
+            }
+            other => panic!("应打开新建凭证编辑框：{other:?}"),
+        }
+        // 改名为 web-cred，进入用户名和密码字段填写。
+        for _ in 0.."web".chars().count() {
+            a.handle_key(key(KeyCode::Backspace));
+        }
+        for c in "web-cred".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        // 用户名预填了主机用户名 root，先清空再输入 ops。
+        for _ in 0.."root".chars().count() {
+            a.handle_key(key(KeyCode::Backspace));
+        }
+        for c in "ops".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        for c in "inline-pw".chars() {
+            a.handle_key(ch(c));
+        }
+        let actions = a.handle_key(ctrl('s'));
+        let editor = match actions.into_iter().next() {
+            Some(Action::SaveCredential { editor }) => *editor,
+            other => panic!("{other:?}"),
+        };
+        let cred_id = a.save_credential(editor, &cfg_path).unwrap();
+        assert!(cred_id.starts_with("cred-"));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert_eq!(h.draft.credential_ref.as_deref(), Some(cred_id.as_str()));
+                assert_eq!(h.draft.username, "ops", "内联新建后自动填好用户名");
+                assert_eq!(h.credential_name.as_deref(), Some("web-cred"));
+                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "web-cred");
+            }
+            other => panic!("保存凭证后应回到主机编辑框：{other:?}"),
+        }
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v.password(&cred_id), Some("inline-pw"));
+        assert_eq!(v.username(&cred_id), Some("ops"));
+        // 再保存主机。
+        let actions = a.handle_key(ctrl('s'));
+        let (draft, is_new) = match actions.as_slice() {
+            [Action::SaveHost { draft, is_new }] => (draft.clone(), *is_new),
+            other => panic!("{other:?}"),
+        };
+        a.save_host(draft, is_new, &cfg_path).unwrap();
+        let loaded = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.hosts[0].credential_ref.as_deref(), Some(cred_id.as_str()));
+        assert_eq!(loaded.hosts[0].username, "ops");
+    }
+
+    #[test]
+    fn host_draft_validate_allows_empty_username_only_with_credential() {
+        let mut d = HostDraft {
+            id: String::new(),
+            name: "web".into(),
+            host: "10.0.0.7".into(),
+            port: "22".into(),
+            username: "  ".into(),
+            auth: AuthKind::Password,
+            private_key_path: String::new(),
+            note: String::new(),
+            key_passphrase_ref: None,
+            credential_ref: None,
+        };
+        assert!(d.validate().unwrap_err().contains("用户名"));
+        d.credential_ref = Some("cred-1".into());
+        assert!(d.validate().is_ok(), "绑定凭证时主机不必单独填用户名");
+    }
+
+    #[tokio::test]
+    async fn credential_picker_shows_name_username_orders_bound_first_and_never_autosends() {
+        let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h.username = "local".into();
+        h.credential_ref = Some("cred-b".into());
+        let (mut a, dir, _cfg) = cred_app(vec![h]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            v.set("cred-a", Credential::with_password("备用", "ops", "pw-a"));
+            v.set("cred-b", Credential::with_password("生产", "deploy", "pw-b"));
+            v.set("cred-nopw", Credential::named("仅口令", "keyuser"));
+            v.save().unwrap();
+        }
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let target = CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: Some(tx) };
+        a.open_credential_picker(target, "选择密码（SSH 认证）");
+        match a.modal.as_ref() {
+            Some(Modal::Credentials(c)) => {
+                let labels: Vec<&str> = c.items.iter().map(|i| i.label.as_str()).collect();
+                assert_eq!(labels[0], "生产（deploy）", "绑定凭证应排在最前：{labels:?}");
+                assert!(labels.contains(&"备用（ops）"));
+                assert!(!labels.iter().any(|l| l.contains("仅口令")), "没有密码的凭证不列入密码选择");
+                assert_eq!(*labels.last().unwrap(), "手动输入密码…");
+                assert_eq!(c.selected, 0, "绑定凭证默认选中");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 打开弹窗绝不自动发送密码：reply 通道还没有收到任何东西。
+        assert!(rx.try_recv().is_err(), "弹窗打开时绝不能自动发送密码");
+        // 模拟用户显式选择第一条绑定凭证。
+        let item = match a.modal.take() {
+            Some(Modal::Credentials(c)) => c.items[c.selected].clone(),
+            _ => panic!(),
+        };
+        let cred = a.vault.as_ref().unwrap().get("cred-b").unwrap().clone();
+        a.apply_credential(CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: None }, None, None)
+            .await;
+        assert!(matches!(item.source, CredentialSource::Vault(ref id) if id == "cred-b"));
+        let reply =
+            CredentialReply { username: Some(cred.username.clone()), password: cred.password.clone() };
+        // 直接通过另一个 oneshot 验证 apply_credential 的协议层回复内容。
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        a.apply_credential(
+            CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: Some(tx2) },
+            cred.password.clone(),
+            Some(cred.username.clone()),
+        )
+        .await;
+        let got = rx2.await.unwrap().unwrap();
+        assert_eq!(got, reply);
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn unified_password_roundtrip_through_oneshot() {
+        let (mut a, _dir, _cfg) = cred_app(vec![]);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a.apply_credential(
+            CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: Some(tx) },
+            Some("once-pw".into()),
+            Some("user".into()),
+        )
+        .await;
+        let got = rx.await.unwrap().unwrap();
+        assert_eq!(got.username.as_deref(), Some("user"));
+        assert_eq!(got.password.as_deref(), Some("once-pw"));
+        let dbg = format!("{got:?}");
+        assert!(!dbg.contains("once-pw"), "Debug 输出不应包含密码明文：{dbg}");
+    }
+
+    #[test]
+    fn sidebar_p_edits_bound_credential_or_creates_named_credential_not_host_id_entry() {
+        let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h.username = "root".into();
+        let (mut a, dir, cfg_path) = cred_app(vec![h]);
+        // 未绑定：p 打开新建凭证编辑框，保存后绑定新 cred-... id。
+        a.open_host_password_editor("h1");
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert!(e.id.is_none());
+                assert_eq!(e.username, "root");
+                assert_eq!(e.field, 2);
+                assert!(e.editing);
+                assert!(matches!(e.return_to, CredentialReturn::HostPassword { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        // 输入密码并保存。
+        for c in "p-flow-pw".chars() {
+            a.handle_key(ch(c));
+        }
+        let actions = a.handle_key(ctrl('s'));
+        let editor = match actions.into_iter().next() {
+            Some(Action::SaveCredential { editor }) => *editor,
+            other => panic!("{other:?}"),
+        };
+        let id = a.save_credential(editor, &cfg_path).unwrap();
+        assert!(id.starts_with("cred-"));
+        assert_eq!(a.hosts[0].credential_ref.as_deref(), Some(id.as_str()));
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert!(v.get("h1").is_none(), "不应再按 host_id 旧式条目写入密码");
+        assert_eq!(v.password(&id), Some("p-flow-pw"));
+        assert_eq!(a.effective_username(&a.hosts[0]), "root");
+        // 已绑定：再次 p 打开同一凭证编辑（密码留空保持原密码）。
+        a.open_host_password_editor("h1");
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert_eq!(e.id.as_deref(), Some(id.as_str()));
+                assert!(e.password.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        for c in "p-flow-pw2".chars() {
+            a.handle_key(ch(c));
+        }
+        let actions = a.handle_key(ctrl('s'));
+        let editor = match actions.into_iter().next() {
+            Some(Action::SaveCredential { editor }) => *editor,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(a.save_credential(editor, &cfg_path).unwrap(), id, "不应新建条目");
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v.password(&id), Some("p-flow-pw2"));
+    }
+
+    #[test]
+    fn legacy_host_id_credential_still_works_and_edits_in_place() {
+        let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h.username = "root".into();
+        h.credential_ref = Some("h1".into());
+        let (mut a, dir, cfg_path) = cred_app(vec![h]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            let mut c = Credential::new("root@1.1.1.1");
+            c.password = Some("legacy-pw".into());
+            v.set("h1", c);
+            v.save().unwrap();
+        }
+        assert_eq!(a.effective_username(&a.hosts[0]), "root", "旧条目无 username 时回退 host.username");
+        a.open_host_password_editor("h1");
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditor(e)) => {
+                assert_eq!(e.id.as_deref(), Some("h1"));
+                assert_eq!(e.name, "root@1.1.1.1");
+                assert_eq!(e.username, "root", "旧条目空用户名编辑时预填主机用户名");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 密码留空保持旧密码。
+        let editor = match a.modal.take() {
+            Some(Modal::CredentialEditor(mut e)) => {
+                e.editing = false;
+                e
+            }
+            _ => panic!(),
+        };
+        a.save_credential(editor, &cfg_path).unwrap();
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert!(v.get("h1").is_some());
+        assert_eq!(v.password("h1"), Some("legacy-pw"));
+        assert_eq!(v.username("h1"), Some("root"));
+    }
+
+    #[test]
+    fn key_passphrase_uses_bound_credential_and_keeps_legacy_ref() {
+        let mut h1 = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h1.username = "root".into();
+        h1.credential_ref = Some("cred-1".into());
+        let mut h2 = HostConfig::new("h2", "beta", "2.2.2.2");
+        h2.username = "root".into();
+        let mut h3 = HostConfig::new("h3", "gamma", "3.3.3.3");
+        h3.username = "root".into();
+        h3.key_passphrase_ref = Some("h3".into());
+        let (mut a, dir, cfg_path) = cred_app(vec![h1, h2, h3]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            v.set("cred-1", Credential::with_password("生产", "root", "pw"));
+            v.set("h3", {
+                let mut c = Credential::new("old key");
+                c.key_passphrase = Some("old-kp".into());
+                c
+            });
+            v.save().unwrap();
+        }
+        // 绑定凭证的主机：口令写入该凭证，优先于旧 key_passphrase_ref。
+        a.save_key_passphrase("h1", "bound-kp".into(), &cfg_path).unwrap();
+        assert_eq!(a.key_passphrase_for_host(&a.hosts[0]).as_deref(), Some("bound-kp"));
+        // 无绑定也无旧 ref：新建命名条目（不是 host_id 条目）并写 host.key_passphrase_ref。
+        a.save_key_passphrase("h2", "new-kp".into(), &cfg_path).unwrap();
+        let new_ref = a.hosts[1].key_passphrase_ref.clone().expect("应写入 key_passphrase_ref");
+        assert!(new_ref.starts_with("cred-"), "{new_ref}");
+        assert_eq!(a.key_passphrase_for_host(&a.hosts[1]).as_deref(), Some("new-kp"));
+        // 旧 host_id ref 条目仍可读取并原地更新。
+        assert_eq!(a.key_passphrase_for_host(&a.hosts[2]).as_deref(), Some("old-kp"));
+        a.save_key_passphrase("h3", "old-kp2".into(), &cfg_path).unwrap();
+        assert_eq!(a.hosts[2].key_passphrase_ref.as_deref(), Some("h3"));
+        assert_eq!(a.key_passphrase_for_host(&a.hosts[2]).as_deref(), Some("old-kp2"));
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert!(v.get("h2").is_none(), "不应按 host_id 写入私钥口令");
+        assert_eq!(v.key_passphrase(&new_ref), Some("new-kp"));
+        assert_eq!(v.key_passphrase("h3"), Some("old-kp2"));
+        let loaded = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.hosts[1].key_passphrase_ref.as_deref(), Some(new_ref.as_str()));
+    }
+
+    #[test]
+    fn global_c_key_triggers_manage_credentials_from_any_focus() {
+        for focus in [Focus::Terminal, Focus::Sidebar, Focus::Sftp] {
+            let mut a = app_with_sftp();
+            a.focus = focus;
+            let actions = a.handle_key(ch('C'));
+            assert!(
+                matches!(actions.as_slice(), [Action::ManageCredentials]),
+                "焦点 {focus:?} 下 C 应打开凭证管理：{actions:?}"
+            );
+        }
+        // 终端模式下 C 作为普通输入发给远端/无会话时不触发管理命令。
+        let mut a = app();
+        a.mode = Mode::Terminal;
+        let actions = a.handle_key(ch('C'));
+        assert!(!matches!(actions.as_slice(), [Action::ManageCredentials]));
+    }
+
+    #[test]
+    fn host_menu_has_manage_credentials_command() {
+        let mut a = app();
+        let actions = a.activate_menu_item(
+            MenuKind::Host,
+            crate::menu::menu_item_index(MenuKind::Host, MenuCommand::ManageCredentials).unwrap(),
+        );
+        assert!(matches!(actions.as_slice(), [Action::ManageCredentials]), "{actions:?}");
+    }
+
+    #[test]
+    fn credential_can_be_shared_by_multiple_hosts_and_rename_keeps_references() {
+        let mut h1 = HostConfig::new("h1", "alpha", "1.1.1.1");
+        h1.username = "old1".into();
+        h1.credential_ref = Some("cred-1".into());
+        let mut h2 = HostConfig::new("h2", "beta", "2.2.2.2");
+        h2.username = "old2".into();
+        h2.credential_ref = Some("cred-1".into());
+        let (mut a, dir, cfg_path) = cred_app(vec![h1, h2]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            v.set("cred-1", Credential::with_password("共享", "ops", "common-pw"));
+            v.save().unwrap();
+        }
+        assert_eq!(a.credential_ref_count("cred-1"), 2);
+        assert_eq!(a.effective_username(&a.hosts[0]), "ops");
+        assert_eq!(a.effective_username(&a.hosts[1]), "ops");
+        // 重命名不影响两台主机的引用。
+        let editor = CredentialEditorModal {
+            id: Some("cred-1".into()),
+            name: "共享-改名".into(),
+            username: "ops".into(),
+            password: String::new(),
+            key_passphrase: String::new(),
+            clear_password: false,
+            clear_key_passphrase: false,
+            field: 0,
+            editing: false,
+            error: None,
+            return_to: CredentialReturn::Close,
+        };
+        a.save_credential(editor, &cfg_path).unwrap();
+        assert_eq!(a.hosts[0].credential_ref.as_deref(), Some("cred-1"));
+        assert_eq!(a.hosts[1].credential_ref.as_deref(), Some("cred-1"));
+        // 改用户名对两台主机都生效并持久化。
+        let editor = CredentialEditorModal {
+            id: Some("cred-1".into()),
+            name: "共享-改名".into(),
+            username: "ops2".into(),
+            password: "new-shared".into(),
+            key_passphrase: String::new(),
+            clear_password: false,
+            clear_key_passphrase: false,
+            field: 0,
+            editing: false,
+            error: None,
+            return_to: CredentialReturn::Close,
+        };
+        a.save_credential(editor, &cfg_path).unwrap();
+        let loaded = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.hosts[0].username, "ops2");
+        assert_eq!(loaded.hosts[1].username, "ops2");
+        let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v.get("cred-1").unwrap().name, "共享-改名");
+        assert_eq!(v.password("cred-1"), Some("new-shared"));
+        // 被两台主机引用时阻止删除并提示 2 台。
+        let err = a.delete_credential("cred-1").unwrap_err();
+        assert!(err.contains("2 台主机引用"), "{err}");
     }
 }

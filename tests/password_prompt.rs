@@ -5,7 +5,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use windterm_tui::app::{App, CredentialTarget, Modal};
+use windterm_tui::app::{App, CredentialSource, CredentialTarget, Modal};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
 use windterm_tui::vault::{Credential, Vault};
@@ -79,27 +79,25 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
     let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
 
-    let req =
-        ConnectRequest { host: host_for(&sshd), password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let mut session_host = host_for(&sshd);
+    session_host.credential_ref = Some("cred-z".into());
+    let req = ConnectRequest { host: session_host, password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     // 准备一个带凭据的保险库。
     let dir = tempfile::tempdir().unwrap();
     let vpath = dir.path().join("vault.bin");
     let mut vault = Vault::create(&vpath, "master-password").unwrap();
-    vault.set(
-        "cred-1",
-        Credential {
-            label: "root@test".into(),
-            password: Some(TEST_PASSWORD.to_string()),
-            key_passphrase: None,
-        },
-    );
+    // 故意让绑定凭证的 id 排在后面，验证弹窗会把它置顶并默认选中。
+    vault.set("cred-a", Credential::with_password("其他", "other", TEST_PASSWORD));
+    vault.set("cred-z", Credential::with_password("root@test", "root", TEST_PASSWORD));
     vault.save().unwrap();
     let vault = Vault::open(&vpath, "master-password").unwrap();
 
     let mut cfg = AppConfig::default();
-    cfg.hosts.push(host_for(&sshd));
+    let mut host = host_for(&sshd);
+    host.credential_ref = Some("cred-z".into());
+    cfg.hosts.push(host);
     let mut app = App::new(cfg, Some(vault));
 
     let session_id = session.id;
@@ -129,11 +127,10 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     match &app.modal {
         Some(Modal::Credentials(c)) => {
             assert!(!c.items.is_empty(), "凭据列表为空");
-            assert!(
-                c.items.iter().any(|i| i.label == "root@test"),
-                "凭据列表里没有已保存的凭据：{:?}",
-                c.items
-            );
+            assert_eq!(c.items[0].label, "root@test（root）", "绑定凭证应置顶并显示 名称（用户名）");
+            assert_eq!(c.selected, 0, "绑定凭证应默认选中");
+            assert_eq!(c.items[1].label, "其他（other）");
+            assert_eq!(c.items.last().unwrap().label, "手动输入密码…");
         }
         other => panic!("期望凭据选择弹窗，实际：{other:?}"),
     }
@@ -143,9 +140,9 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     assert!(!app.detect_password_prompt(), "同一个密码提示不应重复弹出");
 
     // 选中凭据 → 发送密码。
-    let password = app.vault.as_ref().and_then(|v| v.password("cred-1")).map(|s| s.to_string());
+    let password = app.vault.as_ref().and_then(|v| v.password("cred-z")).map(|s| s.to_string());
     assert_eq!(password.as_deref(), Some(TEST_PASSWORD));
-    app.apply_credential(CredentialTarget::ShellPrompt { session: 0 }, password).await;
+    app.apply_credential(CredentialTarget::ShellPrompt { session: 0 }, password, None).await;
 
     // 远端应收到正确的密码。
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -176,4 +173,129 @@ fn prompt_regex_matches_expected_lines() {
     assert!(re.is_match("[sudo] password for root:"));
     assert!(!re.is_match("regular output line"));
     assert!(!re.is_match("password is not asked here"));
+}
+
+fn bound_credential_host(sshd: &TestSshd, host_id: &str, username: &str, cred_id: &str) -> HostConfig {
+    let mut h = HostConfig::new(host_id, "credhost", sshd.host());
+    h.port = sshd.port;
+    h.username = username.to_string();
+    h.auth = AuthKind::Password;
+    h.credential_ref = Some(cred_id.to_string());
+    h
+}
+
+/// 绑定命名凭证的主机：用凭证用户名 + 密码认证；协议层仍弹窗，用户显式选择后才发送。
+#[tokio::test]
+async fn bound_named_credential_authenticates_with_credential_username_and_password() {
+    let user = "wtuicredtest1";
+    common::create_test_user(user).expect("创建临时用户失败");
+    let sshd = TestSshd::start(true, Some(user)).expect("启动临时 sshd");
+    let dir = tempfile::tempdir().unwrap();
+    let vpath = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&vpath, "master-password").unwrap();
+    let cred_id = vault.add_credential(Credential::with_password("生产机", user, TEST_PASSWORD));
+    vault.save().unwrap();
+    let vault = Vault::open(&vpath, "master-password").unwrap();
+
+    let host = bound_credential_host(&sshd, "h-cred", "wrong-host-user", &cred_id);
+    let mut cfg = AppConfig::default();
+    cfg.hosts.push(host.clone());
+    let mut app = App::new(cfg, Some(vault));
+
+    // 与 main.rs do_connect 一致：凭证用户名非空时优先于 host.username；不自动带密码。
+    let prepared = app.prepare_host_for_connect(&host);
+    assert_eq!(prepared.username, user, "应使用凭证里的 username");
+    let req = ConnectRequest { host: prepared, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
+    let connect_task = tokio::spawn(ssh::connect(req, None, tx, 1));
+
+    // 协议层需要密码 → NeedCredential 事件。
+    let (host_id, reply) = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(SshEvent::NeedCredential { host_id, reply })) => break (host_id, reply),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("SSH 任务提前结束"),
+            Err(_) => panic!("等待 NeedCredential 超时"),
+        }
+    };
+    let target = CredentialTarget::ProtocolAuth { host_id, reply: Some(reply) };
+    app.open_credential_picker(target, "选择密码（SSH 认证）");
+    let (item, pick_target) = match app.modal.take() {
+        Some(Modal::Credentials(c)) => {
+            assert_eq!(c.selected, 0, "绑定凭证默认选中");
+            assert_eq!(c.items[0].label, format!("生产机（{user}）"));
+            assert_eq!(c.items.last().unwrap().label, "手动输入密码…");
+            (c.items[0].clone(), c.target)
+        }
+        other => panic!("期望凭据选择弹窗：{other:?}"),
+    };
+    // 弹窗打开时仍未发送凭据：连接任务还在等待用户显式选择。
+    assert!(!connect_task.is_finished(), "打开弹窗时绝不能自动完成认证");
+    assert!(matches!(item.source, CredentialSource::Vault(ref id) if id == &cred_id));
+    let cred = app.vault.as_ref().unwrap().get(&cred_id).unwrap().clone();
+    app.apply_credential(pick_target, cred.password.clone(), Some(cred.username.trim().to_string())).await;
+    let session = tokio::time::timeout(Duration::from_secs(15), connect_task)
+        .await
+        .expect("连接超时")
+        .unwrap()
+        .expect("凭证用户名 + 密码认证应成功");
+    assert_eq!(session.host.username, user);
+    session.close().await;
+    common::remove_test_user(user);
+}
+
+/// 旧 host_id 凭据兼容：凭证条目没有 username（空），回退到 host.username；仍能被密码弹窗选中。
+#[tokio::test]
+async fn legacy_host_id_credential_still_authenticates_with_host_username() {
+    let user = "wtuilegacytest1";
+    common::create_test_user(user).expect("创建临时用户失败");
+    let sshd = TestSshd::start(true, Some(user)).expect("启动临时 sshd");
+    let dir = tempfile::tempdir().unwrap();
+    let vpath = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&vpath, "master-password").unwrap();
+    let mut legacy = Credential::new("legacy@oldhost");
+    legacy.password = Some(TEST_PASSWORD.to_string());
+    vault.set("legacy-host", legacy);
+    vault.save().unwrap();
+    let vault = Vault::open(&vpath, "master-password").unwrap();
+
+    let host = bound_credential_host(&sshd, "legacy-host", user, "legacy-host");
+    let mut cfg = AppConfig::default();
+    cfg.hosts.push(host.clone());
+    let mut app = App::new(cfg, Some(vault));
+    let prepared = app.prepare_host_for_connect(&host);
+    assert_eq!(prepared.username, user, "旧条目空 username 应回退到 host.username");
+    let req = ConnectRequest { host: prepared, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
+    let connect_task = tokio::spawn(ssh::connect(req, None, tx, 1));
+    let (host_id, reply) = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(SshEvent::NeedCredential { host_id, reply })) => break (host_id, reply),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("SSH 任务提前结束"),
+            Err(_) => panic!("等待 NeedCredential 超时"),
+        }
+    };
+    let target = CredentialTarget::ProtocolAuth { host_id, reply: Some(reply) };
+    app.open_credential_picker(target, "选择密码（SSH 认证）");
+    let (item, pick_target) = match app.modal.take() {
+        Some(Modal::Credentials(c)) => {
+            assert_eq!(c.selected, 0);
+            assert_eq!(c.items[0].label, "legacy@oldhost", "旧条目没有 username 时只显示名称");
+            (c.items[0].clone(), c.target)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(item.source, CredentialSource::Vault(ref id) if id == "legacy-host"));
+    let cred = app.vault.as_ref().unwrap().get("legacy-host").unwrap().clone();
+    let username = if cred.username.trim().is_empty() { None } else { Some(cred.username.clone()) };
+    app.apply_credential(pick_target, cred.password.clone(), username).await;
+    let session = tokio::time::timeout(Duration::from_secs(15), connect_task)
+        .await
+        .expect("连接超时")
+        .unwrap()
+        .expect("旧 host_id 凭据应兼容可用");
+    assert_eq!(session.host.username, user);
+    session.close().await;
+    common::remove_test_user(user);
 }

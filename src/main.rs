@@ -16,14 +16,14 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use windterm_tui::app::{
-    Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostDraft, HostEditorModal,
-    Modal, SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
+    Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostEditorModal, Modal,
+    SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::config::AppConfig;
 use windterm_tui::sftp::SftpClient;
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
 use windterm_tui::ui;
-use windterm_tui::vault::{Credential, Vault};
+use windterm_tui::vault::Vault;
 use windterm_tui::{config_path, prompt, vault_path};
 
 /// 类 WindTerm 的 TUI SSH 客户端。
@@ -381,13 +381,8 @@ async fn exec_action(
         }
         Action::EditHost => {
             if let Some(h) = app.hosts.get(app.selected_host).cloned() {
-                app.modal = Some(Modal::HostEditor(HostEditorModal {
-                    draft: HostDraft::from_host(&h),
-                    field: 0,
-                    editing: false,
-                    is_new: false,
-                    error: None,
-                }));
+                let credential_name = app.host_credential(&h).map(|c| c.name.clone());
+                app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&h, credential_name)));
             }
         }
         Action::DeleteHost => {
@@ -404,15 +399,12 @@ async fn exec_action(
         Action::ImportSshConfig => {
             import_ssh_config(app);
         }
+        Action::ManageCredentials => {
+            app.open_credential_manager();
+        }
         Action::SetHostPassword => {
             if let Some(h) = app.hosts.get(app.selected_host).cloned() {
-                app.modal = Some(Modal::TextInput(TextInputModal {
-                    title: "设置登录密码".into(),
-                    hint: "输入该主机的 SSH 登录密码（加密保存到凭据库）".into(),
-                    input: String::new(),
-                    target: TextTarget::SetHostPassword { host_id: h.id },
-                    error: None,
-                }));
+                app.open_host_password_editor(&h.id);
             }
         }
         Action::SetHostKeyPassphrase => {
@@ -425,6 +417,12 @@ async fn exec_action(
                     error: None,
                 }));
             }
+        }
+        Action::SaveCredential { editor } => {
+            let _ = app.save_credential(*editor, cfg_path);
+        }
+        Action::DeleteCredential { id } => {
+            let _ = app.delete_credential(&id);
         }
         Action::SubmitMasterPassword { .. } => {
             app.set_status("主密码只能在启动时输入", StatusKind::Error);
@@ -440,8 +438,20 @@ async fn exec_action(
                 }));
             }
             CredentialSource::Vault(id) => {
-                let password = app.vault.as_ref().and_then(|v| v.password(&id)).map(|s| s.to_string());
-                app.apply_credential(target, password).await;
+                let (password, username) = app
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.get(&id))
+                    .map(|c| {
+                        let username = if c.username.trim().is_empty() {
+                            None
+                        } else {
+                            Some(c.username.trim().to_string())
+                        };
+                        (c.password.clone(), username)
+                    })
+                    .unwrap_or((None, None));
+                app.apply_credential(target, password, username).await;
             }
         },
         Action::CancelCredential { target } => {
@@ -563,59 +573,10 @@ async fn submit_text_input(
 ) {
     match target {
         TextTarget::ManualPassword { target } => {
-            app.apply_credential(*target, if input.is_empty() { None } else { Some(input) }).await;
-        }
-        TextTarget::SetHostPassword { host_id } => {
-            let label = app
-                .hosts
-                .iter()
-                .find(|h| h.id == host_id)
-                .map(|h| h.target())
-                .unwrap_or_else(|| host_id.clone());
-            let Some(vault) = app.vault.as_mut() else {
-                app.set_status("未启用凭据库，无法保存密码", StatusKind::Error);
-                return;
-            };
-            let mut cred = vault.get(&host_id).cloned().unwrap_or_else(|| Credential::new(label.clone()));
-            cred.label = label;
-            cred.password = Some(input);
-            vault.set(&host_id, cred);
-            match vault.save() {
-                Ok(()) => {
-                    if let Some(h) = app.hosts.iter_mut().find(|h| h.id == host_id) {
-                        h.credential_ref = Some(host_id.clone());
-                    }
-                    let _ = app.save_config(cfg_path);
-                    app.set_status("密码已保存到凭据库", StatusKind::Success);
-                }
-                Err(e) => app.set_status(format!("保存凭据失败: {e}"), StatusKind::Error),
-            }
+            app.apply_credential(*target, if input.is_empty() { None } else { Some(input) }, None).await;
         }
         TextTarget::SetHostKeyPassphrase { host_id } => {
-            let label = app
-                .hosts
-                .iter()
-                .find(|h| h.id == host_id)
-                .map(|h| format!("{} 私钥口令", h.target()))
-                .unwrap_or_else(|| host_id.clone());
-            let Some(vault) = app.vault.as_mut() else {
-                app.set_status("未启用凭据库，无法保存私钥口令", StatusKind::Error);
-                return;
-            };
-            let mut cred = vault.get(&host_id).cloned().unwrap_or_else(|| Credential::new(label.clone()));
-            cred.label = label;
-            cred.key_passphrase = Some(input);
-            vault.set(&host_id, cred);
-            match vault.save() {
-                Ok(()) => {
-                    if let Some(h) = app.hosts.iter_mut().find(|h| h.id == host_id) {
-                        h.key_passphrase_ref = Some(host_id.clone());
-                    }
-                    let _ = app.save_config(cfg_path);
-                    app.set_status("私钥口令已保存到凭据库", StatusKind::Success);
-                }
-                Err(e) => app.set_status(format!("保存凭据失败: {e}"), StatusKind::Error),
-            }
+            let _ = app.save_key_passphrase(&host_id, input, cfg_path);
         }
         TextTarget::SftpMkdir { session } => {
             let dir = current_dir(app, session);
@@ -668,15 +629,13 @@ fn do_connect(
     password: Option<String>,
     ssh_tx: &mpsc::UnboundedSender<SshEvent>,
 ) {
-    let Some(host) = app.config.host(host_id).cloned() else {
+    let Some(host_cfg) = app.hosts.iter().find(|h| h.id == host_id).cloned() else {
         app.set_status("找不到该主机", StatusKind::Error);
         return;
     };
-    let key_passphrase = host
-        .key_passphrase_ref
-        .as_ref()
-        .and_then(|r| app.vault.as_ref().and_then(|v| v.password(r)))
-        .map(|s| s.to_string());
+    // 绑定凭证的用户名（非空时）优先于 host.username；私钥口令优先取绑定凭证里的。
+    let host = app.prepare_host_for_connect(&host_cfg);
+    let key_passphrase = app.key_passphrase_for_host(&host_cfg);
     let known = app.config.known_hosts.get(&host.known_hosts_key()).cloned();
     let (cols, rows) = app.term_size;
     let req = ConnectRequest { host, password, key_passphrase, cols: cols.max(20), rows: rows.max(5) };

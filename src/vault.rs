@@ -29,11 +29,18 @@ pub const DEFAULT_M_COST: u32 = 19 * 1024;
 pub const DEFAULT_T_COST: u32 = 2;
 pub const DEFAULT_P_COST: u32 = 1;
 
-/// 单条凭据。
+/// 单条命名凭证：名称 + 用户名 + 可选密码 / 私钥口令。
+///
+/// 向后兼容旧凭据库：旧格式只有 `label` / `password` / `key_passphrase` 字段，
+/// 反序列化时 `label` 会被当作 `name` 读入，缺失的 `username` 补为空字符串。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credential {
-    /// 展示用标签，例如 `root@10.0.0.1`。
-    pub label: String,
+    /// 凭证名称（用户可命名，不能为空；重命名不影响主机引用）。
+    #[serde(default, alias = "label")]
+    pub name: String,
+    /// 登录用户名（旧条目可能为空，回退到主机配置的 username）。
+    #[serde(default)]
+    pub username: String,
     /// 登录密码（可选）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
@@ -43,8 +50,39 @@ pub struct Credential {
 }
 
 impl Credential {
-    pub fn new(label: impl Into<String>) -> Self {
-        Self { label: label.into(), password: None, key_passphrase: None }
+    /// 仅指定名称的新凭证。
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into(), username: String::new(), password: None, key_passphrase: None }
+    }
+
+    /// 指定名称 + 用户名的新凭证。
+    pub fn named(name: impl Into<String>, username: impl Into<String>) -> Self {
+        Self { name: name.into(), username: username.into(), password: None, key_passphrase: None }
+    }
+
+    /// 带密码的命名凭证。
+    pub fn with_password(
+        name: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            username: username.into(),
+            password: Some(password.into()),
+            key_passphrase: None,
+        }
+    }
+
+    /// 展示用标签：`名称（用户名）`；用户名为空时只显示名称。
+    pub fn display_label(&self) -> String {
+        let name = self.name.trim();
+        let user = self.username.trim();
+        if user.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}（{user}）")
+        }
     }
 
     /// 是否有任何可用秘密。
@@ -203,8 +241,14 @@ impl Vault {
             // 不泄露任何与明文相关的信息。
             anyhow!("主密码错误，无法解密凭据库")
         })?;
-        let vault_plain: VaultPlain =
+        let mut vault_plain: VaultPlain =
             serde_json::from_slice(&plain).map_err(|_| anyhow!("凭据库内容解析失败"))?;
+        // 旧条目可能没有名称：用条目 id（旧版通常是 host id）补齐，用户名保持空字符串。
+        for (id, cred) in vault_plain.entries.iter_mut() {
+            if cred.name.trim().is_empty() {
+                cred.name = id.clone();
+            }
+        }
         Ok(Vault {
             path: path.to_path_buf(),
             m_cost: header.m_cost,
@@ -270,6 +314,59 @@ impl Vault {
         self.entries.get(id).and_then(|c| c.password.as_deref())
     }
 
+    /// 取出某条凭据的用户名。
+    pub fn username(&self, id: &str) -> Option<&str> {
+        self.entries.get(id).map(|c| c.username.as_str())
+    }
+
+    /// 取出某条凭据的私钥口令。
+    pub fn key_passphrase(&self, id: &str) -> Option<&str> {
+        self.entries.get(id).and_then(|c| c.key_passphrase.as_deref())
+    }
+
+    /// 凭证名称是否已被其他条目占用（排除 `except_id`）。
+    pub fn name_exists(&self, name: &str, except_id: Option<&str>) -> bool {
+        let target = name.trim();
+        self.entries.iter().any(|(id, c)| Some(id.as_str()) != except_id && c.name.trim() == target)
+    }
+
+    /// 校验并重命名凭证，返回错误信息（中文）。
+    pub fn rename(&mut self, id: &str, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("凭证名称不能为空".to_string());
+        }
+        if self.name_exists(trimmed, Some(id)) {
+            return Err("凭证名称已存在，请使用其他名称".to_string());
+        }
+        let Some(cred) = self.entries.get_mut(id) else {
+            return Err("找不到该凭证".to_string());
+        };
+        cred.name = trimmed.to_string();
+        Ok(())
+    }
+
+    /// 新增一条凭证并返回生成的 `cred-...` 唯一 id（不落盘，需要显式 [`Vault::save`]）。
+    pub fn add_credential(&mut self, cred: Credential) -> String {
+        let id = self.generate_credential_id();
+        self.entries.insert(id.clone(), cred);
+        id
+    }
+
+    /// 生成不与现有条目冲突的 `cred-...` id。
+    pub fn generate_credential_id(&self) -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let base = format!("cred-{nanos}");
+        let mut candidate = base.clone();
+        let mut n = 2u64;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("{base}-{n}");
+            n += 1;
+        }
+        candidate
+    }
+
     /// 写入 / 覆盖一条凭据（不落盘，需要显式 [`Vault::save`]）。
     pub fn set(&mut self, id: impl Into<String>, cred: Credential) {
         self.entries.insert(id.into(), cred);
@@ -309,16 +406,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.bin");
         let mut v = Vault::create(&path, "master-pw").unwrap();
-        v.set(
-            "cred-1",
-            Credential { label: "root@host".into(), password: Some("s3cret".into()), key_passphrase: None },
-        );
+        v.set("cred-1", Credential::with_password("生产机", "root", "s3cret"));
         v.save().unwrap();
 
         let v2 = Vault::open(&path, "master-pw").unwrap();
         assert_eq!(v2.len(), 1);
         assert_eq!(v2.password("cred-1"), Some("s3cret"));
-        assert_eq!(v2.get("cred-1").unwrap().label, "root@host");
+        let cred = v2.get("cred-1").unwrap();
+        assert_eq!(cred.name, "生产机");
+        assert_eq!(cred.username, "root");
+        assert_eq!(cred.display_label(), "生产机（root）");
     }
 
     #[test]
@@ -326,7 +423,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.bin");
         let mut v = Vault::create(&path, "right").unwrap();
-        v.set("c", Credential { label: "l".into(), password: Some("p".into()), key_passphrase: None });
+        v.set("c", Credential::with_password("l", "u", "p"));
         v.save().unwrap();
 
         let err = Vault::open(&path, "wrong").unwrap_err().to_string();
@@ -338,10 +435,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.bin");
         let mut v = Vault::create(&path, "master").unwrap();
-        v.set(
-            "c",
-            Credential { label: "l".into(), password: Some("TOPSECRETPW".into()), key_passphrase: None },
-        );
+        v.set("c", Credential::with_password("l", "u", "TOPSECRETPW"));
         v.save().unwrap();
         let raw = std::fs::read(&path).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("TOPSECRETPW"));
@@ -395,5 +489,149 @@ mod tests {
         let path = dir.path().join("vault.bin");
         std::fs::write(&path, b"not a vault").unwrap();
         assert!(Vault::open(&path, "x").is_err());
+    }
+
+    #[test]
+    fn credential_crud_named_rename_and_username_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut v = Vault::create(&path, "master").unwrap();
+
+        let id = v.add_credential(Credential::with_password("deploy", "root", "pw-one"));
+        assert!(id.starts_with("cred-"), "新凭证 id 应以 cred- 开头：{id}");
+        assert_eq!(v.username(&id), Some("root"));
+        assert_eq!(v.password(&id), Some("pw-one"));
+        assert_eq!(v.get(&id).unwrap().display_label(), "deploy（root）");
+
+        // 重命名不影响 id / 用户名 / 密码。
+        v.rename(&id, "生产服务器").unwrap();
+        assert_eq!(v.get(&id).unwrap().name, "生产服务器");
+        assert_eq!(v.password(&id), Some("pw-one"));
+
+        // 修改用户名和密码。
+        let mut updated = v.get(&id).unwrap().clone();
+        updated.username = "admin".into();
+        updated.password = Some("pw-two".into());
+        updated.key_passphrase = Some("kp".into());
+        v.set(&id, updated);
+        v.save().unwrap();
+
+        let mut v2 = Vault::open(&path, "master").unwrap();
+        let cred = v2.get(&id).unwrap();
+        assert_eq!(cred.name, "生产服务器");
+        assert_eq!(cred.username, "admin");
+        assert_eq!(cred.password.as_deref(), Some("pw-two"));
+        assert_eq!(cred.key_passphrase.as_deref(), Some("kp"));
+        assert_eq!(v2.key_passphrase(&id), Some("kp"));
+
+        // 名称唯一性校验。
+        let id2 = v2.add_credential(Credential::named("备份机", "ops"));
+        let err = v2.rename(&id2, "生产服务器").unwrap_err();
+        assert!(err.contains("已存在"), "{err}");
+        let err = v2.rename(&id2, "   ").unwrap_err();
+        assert!(err.contains("不能为空"), "{err}");
+        assert!(v2.rename("missing", "x").unwrap_err().contains("找不到"));
+
+        // 删除。
+        let removed = v2.remove(&id);
+        assert!(removed.is_some());
+        assert!(v2.get(&id).is_none());
+    }
+
+    #[test]
+    fn credential_json_roundtrip_uses_name_and_accepts_legacy_label() {
+        let cred = Credential::with_password("alpha", "root", "pw");
+        let json = serde_json::to_string(&cred).unwrap();
+        assert!(json.contains("\"name\":\"alpha\""), "{json}");
+        assert!(json.contains("\"username\":\"root\""), "{json}");
+        assert!(!json.contains("\"label\""), "新格式不应再写出 label：{json}");
+        let back: Credential = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cred);
+
+        // 旧格式条目（只有 label / password / key_passphrase，没有 username）。
+        let legacy: Credential =
+            serde_json::from_str(r#"{"label":"root@oldhost","password":"oldpw","key_passphrase":"oldkp"}"#)
+                .unwrap();
+        assert_eq!(legacy.name, "root@oldhost");
+        assert_eq!(legacy.username, "");
+        assert_eq!(legacy.password.as_deref(), Some("oldpw"));
+        assert_eq!(legacy.key_passphrase.as_deref(), Some("oldkp"));
+        assert_eq!(legacy.display_label(), "root@oldhost");
+    }
+
+    /// 用旧版明文 JSON 结构手工加密写出一个旧格式凭据库。
+    fn write_plain_vault(path: &Path, master: &str, plain_json: &str) {
+        let (m, t, p) = test_params();
+        let salt = random_bytes::<SALT_LEN>();
+        let key = derive_key(master.as_bytes(), &salt, m, t, p).unwrap();
+        let header = Header {
+            version: VERSION,
+            m_cost: m,
+            t_cost: t,
+            p_cost: p,
+            salt,
+            nonce: random_bytes::<NONCE_LEN>(),
+        };
+        let cipher = ChaCha20Poly1305::new(&Key::from(key));
+        let ciphertext = cipher.encrypt(&Nonce::from(header.nonce), plain_json.as_bytes()).unwrap();
+        let mut buf = header.encode();
+        buf.extend_from_slice(&ciphertext);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn legacy_vault_format_loads_and_can_be_resaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        // 旧格式：按 host_id 作为 key，字段只有 label / password / key_passphrase。
+        let legacy_json = r#"{
+            "entries": {
+                "alpha": {"label": "root@10.0.0.1", "password": "legacy-pw"},
+                "alpha-key": {"label": "alpha 私钥口令", "key_passphrase": "legacy-kp"},
+                "old-host": {"password": "only-pw"}
+            }
+        }"#;
+        write_plain_vault(&path, "master-pw", legacy_json);
+
+        let mut v = Vault::open(&path, "master-pw").unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v.get("old-host").unwrap().name, "old-host", "缺少名称的旧条目用 id 补齐");
+        assert_eq!(v.username("old-host"), Some(""));
+        let alpha = v.get("alpha").unwrap();
+        assert_eq!(alpha.name, "root@10.0.0.1");
+        assert_eq!(alpha.username, "");
+        assert_eq!(v.password("alpha"), Some("legacy-pw"));
+        assert_eq!(v.key_passphrase("alpha"), None);
+        assert_eq!(v.get("alpha-key").unwrap().key_passphrase.as_deref(), Some("legacy-kp"));
+        assert_eq!(v.key_passphrase("alpha-key"), Some("legacy-kp"));
+
+        // 给旧条目补用户名后保存再读，新格式仍可正常读取。
+        let mut updated = alpha.clone();
+        updated.username = "root".into();
+        v.set("alpha", updated);
+        v.rename("alpha-key", "alpha 私钥口令改").unwrap();
+        v.save().unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("legacy-pw"));
+        assert!(!String::from_utf8_lossy(&raw).contains("legacy-kp"));
+
+        let v2 = Vault::open(&path, "master-pw").unwrap();
+        assert_eq!(v2.get("alpha").unwrap().name, "root@10.0.0.1");
+        assert_eq!(v2.username("alpha"), Some("root"));
+        assert_eq!(v2.password("alpha"), Some("legacy-pw"));
+        assert_eq!(v2.get("alpha-key").unwrap().name, "alpha 私钥口令改");
+        assert_eq!(v2.key_passphrase("alpha-key"), Some("legacy-kp"));
+    }
+
+    #[test]
+    fn database_debug_never_prints_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut v = Vault::create(&path, "master").unwrap();
+        v.set("c", Credential::with_password("l", "u", "MY-SECRET-PW"));
+        let dbg = format!("{v:?}");
+        assert!(!dbg.contains("MY-SECRET-PW"), "{dbg}");
+        assert!(!dbg.contains("master"), "{dbg}");
+        assert!(dbg.contains("entries"), "{dbg}");
     }
 }

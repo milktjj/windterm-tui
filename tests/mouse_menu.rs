@@ -633,9 +633,10 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         editing: true,
         is_new: false,
         error: None,
+        credential_name: None,
     }));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 7, "7 个字段行都应可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 8, "8 个字段行都应可点");
     let field_user = row_rect(&app, 3);
     let actions = click_rect(&mut app, field_user);
     assert!(actions.is_empty());
@@ -667,6 +668,7 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         editing: false,
         is_new: false,
         error: None,
+        credential_name: None,
     }));
     let _ = render(&mut app, 100, 24);
     let cancel = button_rect(&app, ModalButton::Cancel);
@@ -813,7 +815,7 @@ fn host_and_sftp_context_menus_have_expected_item_count() {
     assert_eq!(menu_items(MenuKind::HostContext).len(), 6);
     assert_eq!(menu_items(MenuKind::SftpContext).len(), 7);
     assert_eq!(menu_items(MenuKind::Session).len(), 3);
-    assert_eq!(menu_items(MenuKind::Host).len(), 6);
+    assert_eq!(menu_items(MenuKind::Host).len(), 7);
     assert_eq!(menu_items(MenuKind::View).len(), 3);
     assert_eq!(menu_items(MenuKind::Help).len(), 2);
 }
@@ -848,4 +850,321 @@ fn host_editor_mouse_save_validates_and_keeps_modal_on_error() {
     let actions = click_rect(&mut app, save);
     assert!(matches!(actions.as_slice(), [Action::SaveHost { .. }]), "{actions:?}");
     assert!(app.modal.is_none());
+}
+
+// ---- 6. 命名凭证管理 / 编辑器 / 选择器（键盘 + 鼠标） ---------------------
+
+fn app_with_vault_creds() -> (App, tempfile::TempDir) {
+    use windterm_tui::vault::{Credential, Vault};
+    let dir = tempfile::tempdir().unwrap();
+    let vpath = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&vpath, "master").unwrap();
+    vault.set("cred-1", Credential::with_password("生产", "deploy", "pw-1"));
+    let mut c2 = Credential::with_password("备用", "ops", "pw-2");
+    c2.key_passphrase = Some("kp-2".into());
+    vault.set("cred-2", c2);
+    vault.save().unwrap();
+    let mut cfg = AppConfig::default();
+    let mut h1 = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h1.username = "deploy".into();
+    h1.credential_ref = Some("cred-1".into());
+    cfg.hosts.push(h1);
+    (App::new(cfg, Some(vault)), dir)
+}
+
+#[test]
+fn credential_manager_mouse_click_rows_buttons_and_delete_policy() {
+    let (mut app, _dir) = app_with_vault_creds();
+    app.open_credential_manager();
+    let _ = render(&mut app, 100, 24);
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    for needle in ["凭证管理", "生产", "deploy", "已存***", "引用:1", "备用", "ops", "引用:0"] {
+        assert!(text.contains(needle), "凭证管理弹窗缺少 `{needle}`：\n{text}");
+    }
+    assert!(!text.contains("pw-1") && !text.contains("pw-2"), "不应显示密码明文：\n{text}");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 2, "两条凭证行都应可点");
+
+    // 点击第 2 行选中备用（未被引用）。
+    let row1 = row_rect(&app, 1);
+    let actions = click_rect(&mut app, row1);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::CredentialManager(m)) => assert_eq!(m.selected, 1),
+        other => panic!("{other:?}"),
+    }
+
+    // 点击「删除」→ 进入删除确认；点击「取消」→ 回到列表。
+    let _ = render(&mut app, 100, 24);
+    let del = button_rect(&app, ModalButton::Delete);
+    let actions = click_rect(&mut app, del);
+    assert!(actions.is_empty());
+    let _ = render(&mut app, 100, 24);
+    match app.modal.as_ref() {
+        Some(Modal::CredentialManager(m)) => assert_eq!(m.delete_target.as_deref(), Some("cred-2")),
+        other => panic!("{other:?}"),
+    }
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("确定要删除凭证"), "应显示删除确认：\n{text}");
+    let cancel = button_rect(&app, ModalButton::Cancel);
+    let actions = click_rect(&mut app, cancel);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::CredentialManager(m)) => {
+            assert!(m.delete_target.is_none());
+            assert!(m.error.is_none());
+        }
+        other => panic!("取消删除后应回到凭证管理列表：{other:?}"),
+    }
+
+    // 点击被引用的生产（第 1 行）→ 删除被阻止并显示引用数。
+    let _ = render(&mut app, 100, 24);
+    let row0 = row_rect(&app, 0);
+    click_rect(&mut app, row0);
+    let _ = render(&mut app, 100, 24);
+    let del = button_rect(&app, ModalButton::Delete);
+    let actions = click_rect(&mut app, del);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::CredentialManager(m)) => {
+            assert!(m.delete_target.is_none(), "被引用凭证不应进入删除确认");
+            assert!(m.error.as_deref().unwrap_or("").contains("1 台主机引用"), "{:?}", m.error);
+        }
+        other => panic!("{other:?}"),
+    }
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("无法删除"), "应显示阻止删除提示：\n{text}");
+
+    // 删除未被引用的备用：确认按钮产生 DeleteCredential。
+    let _ = render(&mut app, 100, 24);
+    let row1 = row_rect(&app, 1);
+    click_rect(&mut app, row1);
+    let _ = render(&mut app, 100, 24);
+    let del = button_rect(&app, ModalButton::Delete);
+    click_rect(&mut app, del);
+    let _ = render(&mut app, 100, 24);
+    let ok = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, ok);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::DeleteCredential { id }] if id == "cred-2"
+    ));
+    assert!(app.modal.is_none(), "确认删除后模态框交给主循环处理");
+
+    // 点击「新建」打开凭证编辑框；点击「取消」回到凭证管理列表。
+    app.open_credential_manager();
+    let _ = render(&mut app, 100, 24);
+    let new_btn = button_rect(&app, ModalButton::New);
+    let actions = click_rect(&mut app, new_btn);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::CredentialEditor(_))));
+    let _ = render(&mut app, 100, 24);
+    let cancel = button_rect(&app, ModalButton::Cancel);
+    let actions = click_rect(&mut app, cancel);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::CredentialManager(_))), "取消编辑应回到凭证管理");
+}
+
+#[test]
+fn credential_editor_mouse_pwd_mask_validation_and_save() {
+    use windterm_tui::vault::Vault;
+    let (mut app, dir) = app_with_vault_creds();
+    let cfg_path = dir.path().join("config.toml");
+    app.open_credential_manager();
+    let _ = render(&mut app, 100, 24);
+    let new_btn = button_rect(&app, ModalButton::New);
+    click_rect(&mut app, new_btn);
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 4, "新建时 4 个字段行可点");
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    for needle in ["新建凭证", "名称", "用户名", "密码", "私钥口令"] {
+        assert!(text.contains(needle), "新建凭证弹窗缺少 `{needle}`：\n{text}");
+    }
+
+    // 点击密码行选中字段，Enter 进入编辑，输入明文密码后屏幕必须是掩码。
+    let pwd_row = row_rect(&app, 2);
+    click_rect(&mut app, pwd_row);
+    match app.modal.as_ref() {
+        Some(Modal::CredentialEditor(e)) => {
+            assert_eq!(e.field, 2);
+            assert!(!e.editing);
+        }
+        other => panic!("{other:?}"),
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    for c in "MOUSEPW123".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(!text.contains("MOUSEPW123"), "密码绝不能明文显示：\n{text}");
+    assert!(text.contains("**********"), "密码应显示为 * 掩码：\n{text}");
+
+    // 直接点击保存：名称/用户名为空，校验失败保留弹窗并显示中文错误。
+    let save = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, save);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::CredentialEditor(e)) => {
+            assert!(e.error.as_deref().unwrap_or("").contains("凭证名称不能为空"), "{:?}", e.error);
+            assert_eq!(e.field, 2);
+        }
+        other => panic!("校验失败应保留编辑框：{other:?}"),
+    }
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("错误") && text.contains("凭证名称不能为空"), "{text}");
+
+    // 填好名称/用户名后点击保存。
+    if let Some(Modal::CredentialEditor(e)) = app.modal.as_mut() {
+        e.name = "新凭证".into();
+        e.username = "admin".into();
+        e.editing = false;
+    }
+    let _ = render(&mut app, 100, 24);
+    let save = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, save);
+    let editor = match actions.into_iter().next() {
+        Some(Action::SaveCredential { editor }) => *editor,
+        other => panic!("期望 SaveCredential：{other:?}"),
+    };
+    let id = app.save_credential(editor, &cfg_path).unwrap();
+    let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
+    assert_eq!(v.password(&id), Some("MOUSEPW123"));
+    assert_eq!(v.username(&id), Some("admin"));
+    assert!(app.status.as_ref().unwrap().text.find("MOUSEPW123").is_none());
+
+    // 编辑已有凭证：显示 6 个字段（含清除开关），并渲染掩码占位提示。
+    app.open_credential_manager();
+    let _ = render(&mut app, 100, 24);
+    let row0 = row_rect(&app, 0);
+    click_rect(&mut app, row0);
+    let _ = render(&mut app, 100, 24);
+    let edit = button_rect(&app, ModalButton::Edit);
+    click_rect(&mut app, edit);
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 6, "编辑时含清除开关共 6 行");
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("清除已存密码"), "{text}");
+    assert!(text.contains("清除已存口令"), "{text}");
+    assert!(text.contains("留空保持原密码"), "{text}");
+    assert!(!text.contains("pw-1"), "编辑框不应显示旧密码：\n{text}");
+}
+
+#[test]
+fn host_editor_credential_row_click_opens_chooser_and_mouse_selects() {
+    let (mut app, _dir) = app_with_vault_creds();
+    let host = HostConfig::new("new", "web", "10.0.0.9");
+    app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&host, None)));
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 8, "8 个字段行可点");
+    let cred_row = row_rect(&app, 7);
+    let actions = click_rect(&mut app, cred_row);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::CredentialChooser(_))), "点击凭证行应打开选择列表");
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("生产（deploy）"), "选择列表缺少凭证：\n{text}");
+    assert!(text.contains("新建凭证…"), "选择列表缺少新建：\n{text}");
+    assert!(text.contains("不使用凭证 / 手动输入"), "选择列表缺少不使用：\n{text}");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 4, "2 条凭证 + 新建 + 不使用");
+
+    // 鼠标点击第一条已有凭证行：回到主机编辑器并自动填用户名 / 凭证名。
+    let row0 = row_rect(&app, 0);
+    let actions = click_rect(&mut app, row0);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::HostEditor(h)) => {
+            assert_eq!(h.draft.credential_ref.as_deref(), Some("cred-1"));
+            assert_eq!(h.draft.username, "deploy");
+            assert_eq!(h.credential_name.as_deref(), Some("生产"));
+            assert_eq!(h.field_value_at(7), "生产");
+        }
+        other => panic!("点击凭证行应回到主机编辑器：{other:?}"),
+    }
+
+    // 再次打开选择列表：点击「新建凭证…」行 → 内联新建凭证编辑框。
+    let _ = render(&mut app, 100, 24);
+    let cred_row = row_rect(&app, 7);
+    click_rect(&mut app, cred_row);
+    let _ = render(&mut app, 100, 24);
+    let new_row = row_rect(&app, 2); // cred-1, cred-2, 新建凭证…
+    click_rect(&mut app, new_row);
+    match app.modal.as_ref() {
+        Some(Modal::CredentialEditor(e)) => {
+            assert!(matches!(e.return_to, windterm_tui::app::CredentialReturn::HostEditor(_)));
+            assert_eq!(e.username, "deploy", "内联新建预填主机当前用户名");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 打开选择列表点击取消：回到主机编辑器而不是关闭。
+    if let Some(Modal::CredentialEditor(e)) = app.modal.as_mut() {
+        e.return_to = windterm_tui::app::CredentialReturn::Manager;
+    }
+    app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&host, None)));
+    let _ = render(&mut app, 100, 24);
+    let cred_row = row_rect(&app, 7);
+    click_rect(&mut app, cred_row);
+    let _ = render(&mut app, 100, 24);
+    let cancel = button_rect(&app, ModalButton::Cancel);
+    let actions = click_rect(&mut app, cancel);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::HostEditor(_))));
+}
+
+#[test]
+fn top_host_menu_has_manage_credentials_item() {
+    let mut app = app_with_hosts();
+    let _ = render(&mut app, 100, 24);
+    open_bar_menu(&mut app, MenuKind::Host, 100, 24);
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("凭证管理…"), "主机菜单缺少凭证管理入口：\n{text}");
+    let actions = click_menu_command(&mut app, MenuCommand::ManageCredentials);
+    assert!(matches!(actions.as_slice(), [Action::ManageCredentials]), "{actions:?}");
+}
+
+#[test]
+fn password_text_input_modals_render_masked() {
+    let mut app = app_with_hosts();
+    app.modal = Some(Modal::TextInput(TextInputModal {
+        title: "手动输入密码".into(),
+        hint: "输入密码后回车".into(),
+        input: "manual-secret".into(),
+        target: TextTarget::ManualPassword { target: Box::new(protocol_target()) },
+        error: None,
+    }));
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(!text.contains("manual-secret"), "手动密码输入框必须掩码：\n{text}");
+    assert!(text.contains(&"*".repeat("manual-secret".len())), "应显示 * 掩码：\n{text}");
+
+    app.modal = Some(Modal::TextInput(TextInputModal {
+        title: "设置私钥口令".into(),
+        hint: "输入口令".into(),
+        input: "kp-secret".into(),
+        target: TextTarget::SetHostKeyPassphrase { host_id: "h1".into() },
+        error: None,
+    }));
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(!text.contains("kp-secret"), "私钥口令输入框必须掩码：\n{text}");
+    assert!(text.contains(&"*".repeat("kp-secret".len())), "{text}");
+
+    // 证据弹窗：名称（用户名）展示与新增按钮。
+    let items = vec![
+        CredentialItem {
+            id: "cred-1".into(),
+            label: "生产（deploy）".into(),
+            source: CredentialSource::Vault("cred-1".into()),
+        },
+        CredentialItem {
+            id: "__manual__".into(),
+            label: "手动输入密码…".into(),
+            source: CredentialSource::Manual,
+        },
+    ];
+    app.modal = Some(Modal::Credentials(CredentialsModal {
+        title: "选择密码".into(),
+        items,
+        selected: 0,
+        target: protocol_target(),
+    }));
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("生产（deploy）"), "{text}");
+    assert!(text.contains("手动输入密码…"), "{text}");
 }

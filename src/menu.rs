@@ -33,6 +33,7 @@ pub enum MenuCommand {
     EditHost,
     DeleteHost,
     ImportSshConfig,
+    ManageCredentials,
     SetHostPassword,
     SetHostKeyPassphrase,
     ConnectHost,
@@ -75,6 +76,7 @@ const HOST_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "编辑", command: MenuCommand::EditHost },
     MenuItemDef { label: "删除", command: MenuCommand::DeleteHost },
     MenuItemDef { label: "导入 ~/.ssh/config", command: MenuCommand::ImportSshConfig },
+    MenuItemDef { label: "凭证管理…", command: MenuCommand::ManageCredentials },
     MenuItemDef { label: "设置登录密码", command: MenuCommand::SetHostPassword },
     MenuItemDef { label: "设置私钥口令", command: MenuCommand::SetHostKeyPassphrase },
 ];
@@ -163,6 +165,7 @@ mod tests {
         assert!(menu_item_index(MenuKind::Session, MenuCommand::Quit).is_some());
         assert!(menu_item_index(MenuKind::Host, MenuCommand::NewHost).is_some());
         assert!(menu_item_index(MenuKind::Host, MenuCommand::ImportSshConfig).is_some());
+        assert!(menu_item_index(MenuKind::Host, MenuCommand::ManageCredentials).is_some());
         assert!(menu_item_index(MenuKind::Host, MenuCommand::SetHostPassword).is_some());
         assert!(menu_item_index(MenuKind::Host, MenuCommand::SetHostKeyPassphrase).is_some());
         assert!(menu_item_index(MenuKind::View, MenuCommand::ToggleSidebar).is_some());

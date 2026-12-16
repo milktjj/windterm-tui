@@ -205,6 +205,7 @@ fn host_editor_modal_renders_fields() {
         editing: false,
         is_new: false,
         error: None,
+        credential_name: None,
     }));
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
@@ -322,6 +323,7 @@ fn host_editor_error_is_rendered() {
         editing: false,
         is_new: false,
         error: Some("主机地址不能为空".into()),
+        credential_name: None,
     }));
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
@@ -674,4 +676,54 @@ fn status_bar_handles_cjk_messages_and_tiny_widths_without_panicking() {
             );
         }
     }
+}
+
+#[test]
+fn help_modal_documents_credentials_management_and_masks() {
+    let mut app = app_with_hosts();
+    app.modal = Some(Modal::Help);
+    let buf = render(&mut app, 120, 40);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("C 凭证管理"), "帮助缺少凭证管理单键：\n{text}");
+    assert!(text.contains("p 设置登录密码"), "帮助缺少 p 说明：\n{text}");
+    assert!(text.contains("P 设置私钥口令"), "帮助缺少 P 说明：\n{text}");
+    assert!(text.contains("凭证管理：n 新建"), "帮助缺少凭证管理操作说明：\n{text}");
+    assert!(text.contains("确认框"), "帮助最后一行仍应可见：\n{text}");
+}
+
+#[test]
+fn sidebar_and_editor_use_credential_username_and_name() {
+    use windterm_tui::vault::{Credential, Vault};
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::create(&dir.path().join("vault.bin"), "master").unwrap();
+    vault.set("cred-1", Credential::with_password("生产机", "deploy", "pw"));
+    let mut cfg = AppConfig::default();
+    let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h.username = "stale".into();
+    h.credential_ref = Some("cred-1".into());
+    cfg.hosts.push(h);
+    let mut app = App::new(cfg, Some(vault));
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("deploy@10.0.0.1:22"), "侧栏应按凭证用户名展示：\n{text}");
+    assert!(!text.contains("stale@10.0.0.1"), "不应再显示过期的 host.username：\n{text}");
+
+    // 主机编辑器渲染「凭证」字段并显示已绑定凭证名。
+    let host = app.hosts[0].clone();
+    app.modal = Some(Modal::HostEditor(windterm_tui::app::HostEditorModal::for_existing(
+        &host,
+        Some("生产机".into()),
+    )));
+    let buf = render(&mut app, 120, 32);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("凭证"), "主机编辑器缺少凭证字段：\n{text}");
+    assert!(text.contains("生产机"), "主机编辑器应显示绑定凭证名：\n{text}");
+
+    // 未绑定显示（无）。
+    let mut unbound = host;
+    unbound.credential_ref = None;
+    app.modal = Some(Modal::HostEditor(windterm_tui::app::HostEditorModal::for_existing(&unbound, None)));
+    let buf = render(&mut app, 120, 32);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("（无）"), "未绑定应显示（无）：\n{text}");
 }
