@@ -392,8 +392,15 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
-/// 绘制状态栏。
+/// 状态栏统一背景色。
+const STATUS_BG: Color = Color::Rgb(24, 24, 24);
+
+/// 绘制状态栏：整条一行、连续背景，固定字段、状态消息与右侧提示合并进同一个 Line。
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
     let host_text = match app.active_session() {
         Some(s) => format!("{} ({})", s.host.name, s.host.target()),
         None => match app.hosts.get(app.selected_host) {
@@ -461,8 +468,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     };
-    let hint_reserved = hint.map(|h| UnicodeWidthStr::width(h) as u16 + 1).unwrap_or(0);
-    let left_width = area.width.saturating_sub(hint_reserved);
+    let hint_w = hint.map(|h| UnicodeWidthStr::width(h) as u16).unwrap_or(0);
+    // 右提示与状态内容之间至少保留 1 列填充。
+    let hint_reserved = if hint.is_some() { hint_w + 1 } else { 0 };
 
     if let Some(status) = &app.status {
         let color = match status.kind {
@@ -470,8 +478,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             crate::app::StatusKind::Success => Color::Green,
             crate::app::StatusKind::Error => Color::Red,
         };
-        // 为状态消息预留 "  " 分隔符，剩余宽度不足时截断并加省略号。
-        let max_text = left_width.saturating_sub(fixed_used).saturating_sub(2) as usize;
+        // 为状态消息预留 "  " 分隔符，剩余宽度不足时按显示宽度截断并加省略号。
+        let max_text =
+            area.width.saturating_sub(hint_reserved).saturating_sub(fixed_used).saturating_sub(2) as usize;
         if max_text > 0 {
             let text = truncate_to_width(&status.text, max_text);
             spans.push(Span::raw("  "));
@@ -479,19 +488,23 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let line = Line::from(spans);
-    let p = Paragraph::new(line).style(Style::default().bg(Color::Rgb(24, 24, 24)));
-    let left_area = Rect { width: left_width.max(1).min(area.width), ..area };
-    frame.render_widget(p, left_area);
-
-    // 右侧提示（只有在不与左侧状态内容重叠、且空间足够时才绘制）。
-    if let Some(hint) = hint {
-        let hint_w = UnicodeWidthStr::width(hint) as u16;
-        let hint_area = Rect { x: area.x + area.width - hint_w - 1, y: area.y, width: hint_w + 1, height: 1 };
-        if hint_area.x > area.x && hint_area.x >= area.x + left_area.width {
-            frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), hint_area);
-        }
+    // 用填充空格把右侧提示顶到最右，使整行宽度恰好等于 area.width（同一背景无缺口）。
+    let content_used: u16 = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16)
+        .sum::<u16>()
+        .saturating_add(hint_w);
+    let padding = area.width.saturating_sub(content_used);
+    if padding > 0 {
+        spans.push(Span::raw(" ".repeat(padding as usize)));
     }
+    if let Some(hint) = hint {
+        spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+    }
+
+    let line = Line::from(spans);
+    let p = Paragraph::new(line).style(Style::default().bg(STATUS_BG));
+    frame.render_widget(p, area);
 }
 
 /// 按显示宽度截断字符串；被截断时末尾追加 `…`。

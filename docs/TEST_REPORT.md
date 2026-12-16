@@ -9,7 +9,7 @@
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（172 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（177 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 172 个测试
+cargo test                        # 177 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -57,7 +57,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
 | 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 34.24s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 172 passed / 0 failed（见 §5 汇总） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 177 passed / 0 failed（见 §5 汇总） |
 | 1.4 | 静态检查 | `cargo clippy --all-targets` | ✅ 通过 | **0 warning**（修复了 `collapsible_if`、`matches!`、`derivable_impls`、`unnecessary_map_or`、`while_let_on_iterator`、`manual_checked_div`、未使用导入等 17 处） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
 | 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`/`q`、新建主机保存、命令/终端模式切换与远端输出） |
@@ -283,7 +283,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.3.5 | **选中后发送正确密码** | 同上 | ✅ | 选中凭据后远端收到 `GOT:wtui-once-9f2b7c` |
 | 3.3.6 | 提示正则行为 | `prompt_regex_matches_expected_lines` | ✅ | 命中 `Password:` / `user@host's password: ` / `请输入密码：` / `[sudo] password for root:`；不命中普通输出行与 `password is not asked here` |
 
-### 3.4 界面 `tests/ui_tests.rs`（18 个测试 / 18 个验证点，ratatui `TestBackend`）
+### 3.4 界面 `tests/ui_tests.rs`（23 个测试 / 23 个验证点，ratatui `TestBackend`）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -306,6 +306,11 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.4.16 | **状态过期后界面恢复右侧提示** | `status_bar_restores_hint_after_status_expires` | ✅ | 有“已保存”时仍保留 `q=退出`；过期后状态消失，`?=帮助`/`q=退出` 仍在 |
 | 3.4.17 | **未连接触发 SFTP 提示，过期后恢复** | `sftp_hint_when_unconnected_expires_and_restores_bar` | ✅ | 按 `s` → `ToggleSftp`、面板未开；显示“请先连接到一个主机”且固定字段/提示保留；存活期内仍在；过期后提示消失、右提示完整 |
 | 3.4.18 | 窄窗口按原逻辑省略右提示不崩溃 | `narrow_status_bar_omits_hint_without_panicking` | ✅ | 80 列有状态消息时固定字段仍在、不显示 `q=退出` |
+| 3.4.19 | **状态栏整行统一背景、右提示右对齐** | `status_bar_row_has_unified_background_and_right_aligned_hint` | ✅ | 120 列无状态：末行显示宽度恰为 120、以 `q=退出 ` 结尾；除固定字段标签底色外整行（含右提示与填充空格）背景均为 `Rgb(24,24,24)`，最右单元格为统一背景 |
+| 3.4.20 | **无状态消息也填满整行背景** | `status_bar_without_status_fills_whole_row_with_background` | ✅ | 无状态消息时末行宽度恰为 120、固定字段与完整右提示齐全、最右单元格与整行背景统一 |
+| 3.4.21 | **长状态消息 + 宽窗口单行不重叠** | `status_bar_long_status_stays_on_one_line_without_overlapping_hint` | ✅ | 120 列长中文消息：末行恰为 120 列，固定字段保留，消息以 `…` 截断，紧凑提示 ` ?=帮助 ` 右对齐，省略号列早于提示起始列，右提示区保持统一背景 |
+| 3.4.22 | **窄窗口无右提示但整行背景一致** | `narrow_status_bar_omits_hint_but_keeps_whole_row_background` | ✅ | 80/90 列：末行宽度等于窗口宽度、无 `?=帮助`/`q=退出`、最右单元格为统一背景、整行无 Reset 缺口 |
+| 3.4.23 | **CJK 宽度与极小宽度不 panic** | `status_bar_handles_cjk_messages_and_tiny_widths_without_panicking` | ✅ | 100 列中文长消息按显示宽度截断为 100 列并带 `…`、背景统一；宽度 0/1/2/3/5/10/40/90/91 渲染均不 panic，≥10 列时状态行填满整行 |
 
 > 说明：界面文本断言使用“按显示宽度跳过宽字符占位格”的提取函数（`tests/ui_tests.rs::lines`），
 > 因此中文不会被误拆成 `主 机`。
@@ -401,15 +406,15 @@ running 5 tests
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
 
      Running tests/ui_tests.rs
-running 18 tests
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+running 23 tests
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
 
    Doc-tests windterm_tui
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-**合计：172 个测试，172 通过，0 失败。**
+**合计：177 个测试，177 通过，0 失败。**
 
 静态检查：
 
@@ -478,7 +483,7 @@ $ cargo fmt --check
 在 Debian 12 / rustc 1.100.1 环境下：
 
 * `cargo build --release` ✅
-* `cargo test` → **172 passed / 0 failed** ✅
+* `cargo test` → **177 passed / 0 failed** ✅
 * `cargo clippy --all-targets` → **0 warning** ✅
 * `cargo fmt --check` → **通过** ✅
 * `python3 scripts/pty_smoke.py`（调试版与发布版）→ **通过** ✅
@@ -508,6 +513,13 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 未连接按 `s` 仍不打开 SFTP 面板，只显示可过期的临时提示。`cargo test` 共 **172 个测试全部通过**
 （`--lib` 116 个 + 集成 56 个），`cargo clippy --all-targets -- -D warnings` 0 warning，
 `cargo fmt --check` 通过，`cargo build --release` 成功。详细说明见 §10。
+
+**本轮（item 8）** 把底部状态栏重写为单一 `Line` / 单一 `Paragraph` 整体绘制：固定字段、状态消息与
+右侧快捷键提示合并到同一条 `Line`，中间用填充空格把提示顶到最右，整行统一背景 `Rgb(24,24,24)`
+连续填满，删除原来的左右分块 `Rect` 与第二个 `Paragraph`；窄窗口（≤90 列）省略右提示、状态过期逻辑
+保持不变的规则全部保留。`cargo test` 共 **177 个测试全部通过**（`--lib` 116 个 + 集成 61 个），
+`cargo clippy --all-targets -- -D warnings` 0 warning，`cargo fmt --check` 通过，
+`cargo build --release` 成功，`scripts/pty_smoke.py` 通过。详细说明见 §11。
 
 ---
 
@@ -615,3 +627,36 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
   过期后提示恢复、未连接 SFTP 提示出现与过期消失、窄窗口省略提示不崩溃）。
 * 计数：`cargo test` 实跑 **172 passed / 0 failed**（`--lib` 116、`mouse_menu.rs` 27、`ui_tests.rs` 18、
   `password_prompt.rs` 4、`ssh_integration.rs` 5、`sftp_integration.rs` 2）。
+
+---
+
+## 11. 本轮变更（item 8：状态栏整体单行绘制）
+
+### 11.1 改动摘要
+
+* **单一 Line / 单一 Paragraph**：`src/ui.rs::draw_status` 不再拆成左侧 `left_area` + 右侧 `hint_area`
+  两个 `Rect` / 两个 `Paragraph`。固定字段 spans、状态消息（含 `"  "` 分隔符、按类型着色的前景色）
+  与右侧快捷键提示合并进同一个 `Line`，只调用一次 `frame.render_widget(Paragraph, area)` 覆盖整个 `area`。
+* **统一背景与右对齐**：整条 `Paragraph` 使用统一 `style(Style::default().bg(STATUS_BG))`
+  （`STATUS_BG = Color::Rgb(24, 24, 24)`），右提示 span 只指定 `fg(Color::DarkGray)` 继承同一背景；
+  计算已用显示宽度后用 `Span::raw(" ".repeat(padding))` 把右提示顶到最右，整行宽度恰为 `area.width`，
+  无缺口、不换行、不溢出。无状态消息时同样填满整行背景。
+* **宽度规则（Unicode 显示宽度）**：保留 `UnicodeWidthStr` / `truncate_to_width` 与既有条件——
+  窄窗口（`area.width <= 90`）省略右提示；宽度足够时优先完整提示 ` ?=帮助  b=侧栏  s=SFTP  q=退出 `，
+  有状态消息且完整提示放不下时退化为紧凑提示 ` ?=帮助 `，仍预留 1 列间隔；状态消息按剩余宽度截断并追加 `…`；
+  固定字段标签保留原前景/背景配色。`area.width == 0 || area.height == 0` 直接返回，极小宽度安全裁剪不 panic。
+* **未改动**：状态消息自动过期（item 7 的 `App::expire_status` / TTL）、业务逻辑、SSH/SFTP 行为均未改动。
+* **文档**：`README.md` 状态栏表格与测试计数同步为整体绘制的说明及 177 个测试 / `ui_tests` 23 个。
+
+### 11.2 新增测试
+
+* 界面测试（`tests/ui_tests.rs`，+5）：3.4.19–3.4.23
+  （整行统一背景与右对齐提示、无状态消息整行背景、长状态消息单行不重叠、窄窗口无提示仍整行背景、
+  CJK 宽度与极小宽度不 panic）。
+* 计数：`cargo test` 实跑 **177 passed / 0 failed**（`--lib` 116、`mouse_menu.rs` 27、`ui_tests.rs` 23、
+  `password_prompt.rs` 4、`ssh_integration.rs` 5、`sftp_integration.rs` 2）；原 172 个测试全部保持通过。
+* 质量检查（本轮实跑）：
+  * `cargo clippy --all-targets -- -D warnings`：0 warning；
+  * `cargo fmt --check`：通过；
+  * `cargo build --release`：成功；
+  * `python3 scripts/pty_smoke.py`：全部通过。

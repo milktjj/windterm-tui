@@ -7,8 +7,10 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 use windterm_tui::app::{Action, App, Focus, Modal, Mode};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
@@ -44,6 +46,41 @@ fn lines(buf: &Buffer) -> Vec<String> {
             s
         })
         .collect()
+}
+
+const STATUS_BG: Color = Color::Rgb(24, 24, 24);
+
+/// 宽字符占位格（ratatui 会 reset 它），跳过它检查真正承载样式的单元格。
+fn is_wide_continuation(buf: &Buffer, x: u16, y: u16) -> bool {
+    x > 0 && UnicodeWidthStr::width(buf[(x - 1, y)].symbol()) == 2
+}
+
+/// 状态栏整行背景必须是统一的深色底（固定字段的彩色标签底除外），不能出现未绘制的 Reset 缺口。
+fn assert_status_row_background(buf: &Buffer) {
+    let area = buf.area();
+    let y = area.height - 1;
+    let badge_bgs = [Color::Cyan, Color::Green, Color::Magenta, Color::Yellow, Color::LightBlue];
+    for x in 0..area.width {
+        if is_wide_continuation(buf, x, y) {
+            continue;
+        }
+        let bg = buf[(x, y)].bg;
+        assert!(
+            bg == STATUS_BG || badge_bgs.contains(&bg),
+            "状态栏第 {x} 列背景应为统一背景 {STATUS_BG:?} 或固定字段标签色，实际 {bg:?}"
+        );
+    }
+}
+
+/// 状态栏最后一行文本（按显示宽度还原）。
+fn status_line(buf: &Buffer) -> String {
+    lines(buf).last().cloned().unwrap_or_default()
+}
+
+/// 字符串在状态行中从第几列开始（按显示宽度）。
+fn display_col(line: &str, needle: &str) -> usize {
+    let idx = line.find(needle).unwrap_or_else(|| panic!("状态行找不到 `{needle}`：{line}"));
+    UnicodeWidthStr::width(&line[..idx])
 }
 
 fn app_with_hosts() -> App {
@@ -518,4 +555,123 @@ fn narrow_status_bar_omits_hint_without_panicking() {
     let line = lines(&buf).last().cloned().unwrap_or_default();
     assert!(line.contains("主机"), "窄窗口固定字段仍应显示：{line}");
     assert!(!line.contains("q=退出"), "窄窗口应沿用原逻辑省略右提示：{line}");
+}
+
+#[test]
+fn status_bar_row_has_unified_background_and_right_aligned_hint() {
+    let mut app = app_with_hosts();
+    let buf = render(&mut app, 120, 24);
+    let line = status_line(&buf);
+    assert_eq!(UnicodeWidthStr::width(line.as_str()), 120, "状态栏应恰好填满整行：{line:?}");
+    assert!(line.ends_with("q=退出 "), "完整右提示应顶到最右：{line:?}");
+    assert_status_row_background(&buf);
+    // 右提示区域必须拥有与整条状态栏相同的背景，不能出现未绘制方块。
+    let hint = " ?=帮助  b=侧栏  s=SFTP  q=退出 ";
+    let hint_w = UnicodeWidthStr::width(hint) as u16;
+    let y = buf.area().height - 1;
+    for x in (buf.area().width - hint_w)..buf.area().width {
+        if is_wide_continuation(&buf, x, y) {
+            continue;
+        }
+        assert_eq!(buf[(x, y)].bg, STATUS_BG, "右提示第 {x} 列应保留状态栏背景");
+    }
+    // 提示与固定字段之间是连续的填充空格，同样是统一背景。
+    let fixed_end = display_col(&line, "模式") + UnicodeWidthStr::width("模式 命令");
+    let hint_start = 120 - hint_w as usize;
+    assert!(hint_start > fixed_end, "固定字段与右提示应分开：{line:?}");
+    for x in fixed_end..hint_start {
+        assert_eq!(buf[(x as u16, y)].symbol(), " ", "固定字段与右提示之间应以空格填充（列 {x}）");
+        assert_eq!(buf[(x as u16, y)].bg, STATUS_BG, "填充列 {x} 应保持统一背景");
+    }
+}
+
+#[test]
+fn status_bar_without_status_fills_whole_row_with_background() {
+    let mut app = app_with_hosts();
+    assert!(app.status.is_none());
+    let buf = render(&mut app, 120, 24);
+    let line = status_line(&buf);
+    assert_eq!(UnicodeWidthStr::width(line.as_str()), 120, "无状态消息也应填满整行：{line:?}");
+    assert!(line.contains("主机") && line.contains("模式"), "固定字段缺失：{line:?}");
+    assert!(line.contains("q=退出") && line.contains("?=帮助"), "无状态消息时右提示应完整：{line:?}");
+    assert_eq!(buf[(119, 23)].bg, STATUS_BG, "最右单元格应为统一背景");
+    assert_status_row_background(&buf);
+}
+
+#[test]
+fn status_bar_long_status_stays_on_one_line_without_overlapping_hint() {
+    let mut app = app_with_hosts();
+    app.set_status(
+        "这是一条非常非常长的状态消息，用来验证状态文本会按宽度截断而不会挤掉右侧的快捷键提示或覆盖左侧字段",
+        windterm_tui::app::StatusKind::Info,
+    );
+    let buf = render(&mut app, 120, 24);
+    let line = status_line(&buf);
+    assert_eq!(UnicodeWidthStr::width(line.as_str()), 120, "长消息也应恰好填满一行：{line:?}");
+    assert!(line.contains("主机") && line.contains("模式"), "固定字段应保留：{line:?}");
+    assert!(line.contains("这是一条") && line.contains('…'), "状态消息应按宽度截断并带省略号：{line:?}");
+    assert!(!line.contains("覆盖左侧字段"), "状态消息不应完整溢出：{line:?}");
+    assert!(line.ends_with("?=帮助 "), "右提示应保留并右对齐（紧凑模式）：{line:?}");
+    let compact = " ?=帮助 ";
+    let compact_w = UnicodeWidthStr::width(compact);
+    let hint_start = 120 - compact_w;
+    let msg_col = display_col(&line, "这是一条");
+    let ellipsis_col = display_col(&line, "…");
+    assert!(msg_col > display_col(&line, "模式"), "状态消息不应覆盖固定字段：{line:?}");
+    assert!(ellipsis_col < hint_start, "状态消息结束列应早于右提示起始列：{line:?}");
+    assert_status_row_background(&buf);
+    let y = buf.area().height - 1;
+    for x in (hint_start as u16)..120 {
+        if is_wide_continuation(&buf, x, y) {
+            continue;
+        }
+        assert_eq!(buf[(x, y)].bg, STATUS_BG, "紧凑右提示第 {x} 列应为统一背景");
+    }
+}
+
+#[test]
+fn narrow_status_bar_omits_hint_but_keeps_whole_row_background() {
+    for width in [80u16, 90u16] {
+        let mut app = app_with_hosts();
+        app.set_status("正在连接 10.0.0.1 ...", windterm_tui::app::StatusKind::Info);
+        let buf = render(&mut app, width, 24);
+        let line = status_line(&buf);
+        assert_eq!(
+            UnicodeWidthStr::width(line.as_str()),
+            width as usize,
+            "{width} 列状态栏应填满整行：{line:?}"
+        );
+        assert!(line.contains("主机"), "{width} 列固定字段仍应显示：{line:?}");
+        assert!(!line.contains("?=帮助") && !line.contains("q=退出"), "{width} 列应省略右提示：{line:?}");
+        assert_eq!(buf[(width - 1, 23)].bg, STATUS_BG, "{width} 列最右单元格应为统一背景");
+        assert_status_row_background(&buf);
+    }
+}
+
+#[test]
+fn status_bar_handles_cjk_messages_and_tiny_widths_without_panicking() {
+    let mut app = app_with_hosts();
+    app.set_status(
+        "中文宽字符状态消息：目录 /远程/路径/很长的中文名称，用于检查 CJK 显示宽度与截断边界",
+        windterm_tui::app::StatusKind::Error,
+    );
+    let buf = render(&mut app, 100, 24);
+    let line = status_line(&buf);
+    assert_eq!(UnicodeWidthStr::width(line.as_str()), 100, "CJK 状态栏应恰好 100 列：{line:?}");
+    assert!(line.contains('…'), "长 CJK 消息应截断加省略号：{line:?}");
+    assert_status_row_background(&buf);
+
+    // 宽度 0 / 极小宽度不得 panic。
+    for width in [0u16, 1, 2, 3, 5, 10, 40, 90, 91] {
+        let mut app = app_with_hosts();
+        app.set_status("中文状态", windterm_tui::app::StatusKind::Info);
+        let buf = render(&mut app, width, 24);
+        if width >= 10 {
+            assert_eq!(
+                UnicodeWidthStr::width(status_line(&buf).as_str()),
+                width as usize,
+                "{width} 列状态栏应恰好填满整行"
+            );
+        }
+    }
 }
