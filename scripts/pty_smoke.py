@@ -306,6 +306,23 @@ def main():
             return 1
         log("PASS-1 主机列表已渲染（能看到 smokehost）")
 
+        # 鼠标菜单：点击顶部菜单条「帮助」（第 1 行，第 20 列）展开下拉，
+        # 再点击第一项「帮助/按键说明」（下拉第一行）打开帮助弹窗。
+        # SGR 鼠标序列使用 1-based 列/行；0 表示左键按下。
+        def sgr_click(col0, row0):
+            return f"\x1b[<0;{col0 + 1};{row0 + 1}M\x1b[<0;{col0 + 1};{row0 + 1}m".encode()
+
+        os.write(fd, sgr_click(19, 0))
+        pump(0.5)
+        os.write(fd, sgr_click(20, 2))
+        if not wait_for("全局快捷键", 5):
+            log("失败：点击菜单条「帮助」→「帮助/按键说明」没有打开帮助弹窗")
+            log(repr(strip_ansi(bytes(captured))[-2000:]))
+            return 1
+        log("PASS-1b 顶部菜单条鼠标点击展开下拉并触发帮助弹窗")
+        os.write(fd, b"\x1b")
+        pump(0.5)
+
         # Ctrl+O（leader）→ f：切换焦点到侧栏
         os.write(fd, b"\x0f")
         time.sleep(0.3)

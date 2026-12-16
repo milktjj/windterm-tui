@@ -9,7 +9,7 @@
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（114 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（143 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 114 个测试
+cargo test                        # 143 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -56,16 +56,16 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | # | 检查项 | 命令 | 结果 | 证据 |
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
-| 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 34.40s`，产物 `target/release/wtui`（12.1 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 114 passed / 0 failed（见 §5 汇总） |
+| 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 34.24s`，产物 `target/release/wtui`（13 MB） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 143 passed / 0 failed（见 §5 汇总） |
 | 1.4 | 静态检查 | `cargo clippy --all-targets` | ✅ 通过 | **0 warning**（修复了 `collapsible_if`、`matches!`、`derivable_impls`、`unnecessary_map_or`、`while_let_on_iterator`、`manual_checked_div`、未使用导入等 17 处） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
-| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过） |
+| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版通过；新增 SGR 鼠标点击菜单条 → 打开帮助弹窗的端到端验证） |
 | 1.7 | **跨平台可编译**（macOS 分支） | 把 `cfg(target_os = "macos")` 临时改成 `linux` 后 `cargo check --all-targets` | ✅ 通过 | macOS 的 `pbcopy`/`pbpaste` 分支在 Linux 上也能编译（无未使用/未定义符号）；本机没有 macOS 目标链，未做真机测试（见 §7.9） |
 
 ---
 
-## 2. 单元测试（93 个测试，`cargo test --lib`）
+## 2. 单元测试（96 个测试，`cargo test --lib`）
 
 > 与 §3 一样，下表编号是**验证点**。少数验证点不是独立的 `#[test]`，而是靠代码结构
 > 或人工检查确认的（例如 2.1.8 的内存 `zeroize`、2.3.12 的模块解耦）。
@@ -206,9 +206,17 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 2.8.6 | Linux 命令优先级 | `linux_command_lists_are_prioritised` | ✅ | 复制/粘贴候选里都包含 `xclip`（Wayland 下优先 `wl-copy`/`wl-paste`） |
 | 2.8.7 | 平台后端选择 | `cfg(target_os = "macos")` | ✅ | macOS 走 `pbcopy`/`pbpaste`；其它平台走 `wl-copy`/`xclip`/`xsel` + OSC 52 兜底（**Linux 测试不依赖 macOS 命令**） |
 
+### 2.9 菜单定义 `src/menu.rs`（3 个测试 / 3 个验证点）
+
+| # | 功能点 | 测试方法 | 结果 | 证据摘要 |
+| --- | --- | --- | --- | --- |
+| 2.9.1 | 每个菜单都有菜单项 | `menu::tests::every_menu_has_items` | ✅ | 顶部 4 个菜单与主机 / SFTP 两个上下文菜单都不为空 |
+| 2.9.2 | **顶部菜单覆盖需求命令** | `menu::tests::top_menus_cover_required_commands` | ✅ | 会话含重连/断开/退出；主机含新建/编辑/删除/导入/设置登录密码/设置私钥口令；视图含侧栏、SFTP、切换焦点；帮助含帮助说明 |
+| 2.9.3 | **上下文菜单覆盖需求命令** | `menu::tests::context_menus_cover_required_commands` | ✅ | 主机右键含连接/编辑/删除/设置登录密码/设置私钥口令/复制地址；SFTP 右键含下载/上传/重命名/删除/新建目录/刷新/隐藏文件开关 |
+
 ---
 
-## 3. 集成测试（21 个测试）
+## 3. 集成测试（47 个测试）
 
 > 全部基于**本机临时 sshd**（见 §0 夹具说明）。
 >
@@ -273,6 +281,41 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 > 说明：界面文本断言使用“按显示宽度跳过宽字符占位格”的提取函数（`tests/ui_tests.rs::lines`），
 > 因此中文不会被误拆成 `主 机`。
 
+### 3.5 鼠标菜单与弹窗点击 `tests/mouse_menu.rs`（26 个测试 / 26 个验证点，ratatui `TestBackend`）
+
+> 全部基于真实布局：`TestBackend` 渲染一帧 → 读取 `App.layout` 记录的矩形 →
+> 合成 crossterm 鼠标事件（`MouseEventKind::Down(Left/Right)`、`CONTROL` 修饰键）打在矩形中心 →
+> 断言产生的 `Action` 与状态变化；每次交互后重新渲染更新布局。
+
+| # | 功能点 | 测试方法 | 结果 | 证据摘要 |
+| --- | --- | --- | --- | --- |
+| 3.5.1 | **菜单条只占 1 行且不遮挡状态栏** | `menu_bar_is_one_row_and_does_not_cover_status_bar` | ✅ | 屏幕包含 会话/主机/视图/帮助；`menu_bar.height==1`、终端从 y=1 开始、状态栏 y=23 且仍显示 `Ctrl+O` |
+| 3.5.2 | **点击菜单条展开下拉，点击菜单项触发 Action** | `clicking_menu_bar_opens_dropdown_and_item_triggers_action` | ✅ | 点击“视图”菜单条 → 记录菜单弹层与 3 个菜单项矩形，屏幕出现下拉项；点击“显示/隐藏 SFTP”产生 `Action::ToggleSftp` |
+| 3.5.3 | 主机菜单“新建”触发 `NewHost` | `host_menu_new_host_triggers_action` | ✅ | 点击“主机”→“新建”产生 `Action::NewHost`；下拉含导入/设置登录密码/设置私钥口令等项 |
+| 3.5.4 | 会话菜单重连/断开/退出 | `session_menu_actions_and_quit` | ✅ | 分别产生 `Reconnect`、`Disconnect`；点击“退出”设置 `quit=true` |
+| 3.5.5 | 视图菜单侧栏开关与切换焦点 | `view_menu_sidebar_toggle_and_cycle_focus_work_directly` | ✅ | 点击后 `sidebar_visible` 变为 false（重绘后 `layout.sidebar==None`）；切换焦点从终端循环到侧栏 |
+| 3.5.6 | 帮助菜单打开帮助/关于弹窗 | `help_menu_opens_help_and_about_modals` | ✅ | “帮助/按键说明” → `Modal::Help`；“关于” → `Modal::Message` |
+| 3.5.7 | **点击菜单外关闭且不穿透** | `clicking_outside_menu_closes_it_without_triggering_underlying_click` | ✅ | 菜单打开时点击主机行：菜单关闭、无动作、`selected_host` 保持 0（不误选主机） |
+| 3.5.8 | 再次点击同一菜单名关闭 | `clicking_same_menu_title_toggles_menu_closed` | ✅ | 点击已展开的“帮助”菜单名 → `menu==None` |
+| 3.5.9 | **Esc 关闭菜单** | `esc_closes_menu` | ✅ | 菜单打开时按 `Esc` → `menu==None`，无动作 |
+| 3.5.10 | **键盘操作菜单** | `menu_keyboard_navigation_arrows_enter_and_left_right` | ✅ | `↓` 选中第二项、`Enter` 触发 `ToggleSftp`；`→` 从“会话”切到“主机”、`Enter` 触发 `NewHost` |
+| 3.5.11 | **主机行右键菜单与“编辑”** | `host_row_right_click_opens_context_menu_and_edit_triggers_action` | ✅ | 右键第 2 行：选中 `selected_host==1`、菜单为 `HostContext`、锚点为点击坐标；点击“编辑”产生 `Action::EditHost` |
+| 3.5.12 | 主机右键连接/删除 | `host_context_menu_connect_and_delete_trigger_actions` | ✅ | 右键主机 0 点“连接”产生 `Connect{host_id:"h1"}`；右键主机 1 点“删除”产生 `DeleteHost` |
+| 3.5.13 | **Ctrl+左键等价右键** | `ctrl_left_click_on_host_row_is_equivalent_to_right_click` | ✅ | Ctrl+左键打开 `HostContext` 并选中主机；再次 Ctrl+左键不误触发连接；点击“设置登录密码”产生 `SetHostPassword` |
+| 3.5.14 | **复制地址复用剪贴板** | `host_context_copy_address_uses_clipboard` | ✅ | 注入测试剪贴板：点击“复制地址”后剪贴板收到 `root@10.0.0.1:22`，状态栏显示“已复制地址…” |
+| 3.5.15 | **SFTP 行右键菜单项触发动作** | `sftp_row_right_click_menu_items_trigger_file_actions` | ✅ | 右键 SFTP 行后依次点击 下载/上传/重命名/删除/新建目录/刷新，分别产生对应 `Action::Sftp*`（下载携带选中文件路径 `/home/user/a.txt`） |
+| 3.5.16 | SFTP 右键选中行与隐藏文件开关 | `sftp_row_right_click_selects_row_and_toggles_hidden_files` | ✅ | 右键第 2 行更新 `panel.selected==1`；点击“隐藏文件开关”翻转 `show_hidden` 并产生 `SftpRefresh` |
+| 3.5.17 | **确认框确定/取消可点击** | `confirm_modal_ok_and_cancel_buttons_are_clickable` | ✅ | 点击“确定”→ `Action::ConfirmAction(DeleteHost("h1"))` 且关闭；点击“取消”→ 无动作并关闭 |
+| 3.5.18 | **凭据列表单击行即选中并确认** | `credentials_modal_row_click_selects_and_confirms` | ✅ | 点击“手动输入密码…”行 → `PickCredential(Manual)`；点击已保存凭据行 → `Vault("cred1")`；点击“取消” → `CancelCredential` |
+| 3.5.19 | **主机编辑字段行与保存/取消按钮** | `host_editor_modal_rows_and_save_cancel_buttons_are_clickable` | ✅ | 7 个字段行可点；点击第 4 行后 `field==3` 且 `editing==false`；点击“保存”产生 `SaveHost{draft.username:"root",is_new:false}`；点击“取消”无动作关闭 |
+| 3.5.20 | 文本输入与帮助弹窗按钮 | `text_input_and_help_modals_have_clickable_buttons` | ✅ | 输入框点击“确定”→ `SubmitTextInput{input:"mydir", target:SftpMkdir{session:3}}`；点击“取消”关闭；帮助弹窗点击“关闭”关闭 |
+| 3.5.21 | 弹窗点击不穿透底层 | `clicks_outside_modal_do_not_leak_to_underlying_ui` | ✅ | 确认框打开时点击主机行：`selected_host` 不变、确认框仍在 |
+| 3.5.22 | **resize 后菜单命中位置正确** | `menu_hit_rects_follow_terminal_resize` | ✅ | 100×24 打开视图菜单后缩到 60×16 重绘：弹层不越界，按新矩形点击仍触发 `ToggleSftp` |
+| 3.5.23 | **resize 后模态框按钮位置正确** | `modal_button_rects_follow_terminal_resize` | ✅ | 确认框在 100×24 → 60×16 重绘后：模态框不越界，点击新的“确定”按钮仍触发确认动作 |
+| 3.5.24 | **原有主机单击/双击回归** | `existing_host_click_and_double_click_still_work_with_menu_bar` | ✅ | 加入菜单条后单击只选中、双击仍产生 `Connect{host_id:"h1"}` |
+| 3.5.25 | **原有滚轮/终端拖选回归** | `terminal_mouse_wheel_and_drag_are_not_intercepted_by_menu_features` | ✅ | 终端区滚轮产生 `Action::None`；按下/拖动/抬起流程通过且不误开菜单 |
+| 3.5.26 | 上下文菜单项数量 | `host_and_sftp_context_menus_have_expected_item_count` | ✅ | 主机右键 6 项、SFTP 右键 7 项、会话 3 项、主机 6 项、视图 3 项、帮助 2 项 |
+
 ---
 
 ## 4. 真实二进制 PTY 冒烟测试
@@ -284,9 +327,10 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 4.1 | 启动临时 sshd（`127.0.0.1:<随机高位端口>`） | ✅ | 日志：`[pty-smoke] 临时 sshd 已启动：127.0.0.1:56379` |
 | 4.2 | 生成指向该 sshd 的 `config.toml`，用 **PTY** 启动真实二进制 `wtui --no-vault --config …`（40×120） | ✅ | — |
 | 4.3 | **抓屏断言主机列表已渲染** | ✅ | 日志：`PASS-1 主机列表已渲染（能看到 smokehost）`；抓到的画面含 `┌ 主机 ─…┐` 与 `smokehost  root@127.0.0.1:…` |
-| 4.4 | 发送 `Ctrl+O`（leader）→ `f`（切换焦点到侧栏）→ `Enter`（连接） | ✅ | 日志：`PASS-2 已发送连接按键`；状态栏出现 `正在连接 root@127.0.0.1:…` |
-| 4.5 | 在会话里执行 `echo PTY_SMOKE_OK`，**抓屏**验证 | ✅ | 日志：`PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）` |
-| 4.6 | 退出（`Ctrl+O` → `q`）并清理 | ✅ | 日志：`全部通过`；脚本 `finally` 中杀掉进程、结束 sshd、删除临时目录 |
+| 4.4 | **鼠标点击菜单条**：发送 SGR 鼠标点击顶部“帮助”菜单（第 1 行第 20 列）展开下拉，再点击第一项“帮助/按键说明”（第 3 行第 21 列） | ✅ | 日志：`PASS-1b 顶部菜单条鼠标点击展开下拉并触发帮助弹窗`；抓屏出现帮助弹窗内容“全局快捷键”，随后 `Esc` 关闭 |
+| 4.5 | 发送 `Ctrl+O`（leader）→ `f`（切换焦点到侧栏）→ `Enter`（连接） | ✅ | 日志：`PASS-2 已发送连接按键`；状态栏出现 `正在连接 root@127.0.0.1:…` |
+| 4.6 | 在会话里执行 `echo PTY_SMOKE_OK`，**抓屏**验证 | ✅ | 日志：`PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）` |
+| 4.7 | 退出（`Ctrl+O` → `q`）并清理 | ✅ | 日志：`全部通过`；脚本 `finally` 中杀掉进程、结束 sshd、删除临时目录 |
 
 命令：
 
@@ -301,24 +345,28 @@ python3 scripts/pty_smoke.py --binary target/release/wtui   # 发布版（同样
 
 ```
      Running unittests src/lib.rs
-running 93 tests
-test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+running 96 tests
+test result: ok. 96 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
 
      Running unittests src/main.rs
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
+     Running tests/mouse_menu.rs
+running 26 tests
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
      Running tests/password_prompt.rs
 running 4 tests
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.42s
 
      Running tests/sftp_integration.rs
 running 2 tests
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
 
      Running tests/ssh_integration.rs
 running 5 tests
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
 
      Running tests/ui_tests.rs
 running 10 tests
@@ -329,7 +377,7 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-**合计：114 个测试，114 通过，0 失败。**
+**合计：143 个测试，143 通过，0 失败。**
 
 静态检查：
 
@@ -349,7 +397,7 @@ $ cargo fmt --check
 | --- | --- | --- | --- |
 | 1. 布局：左终端 + 右可折叠侧栏（主机名 + `user@host:port`） | `src/ui.rs::compute_layout` / `draw_sidebar` | 3.4.1、3.4.8、2.2.5 | ✅ |
 | 2. 主机增删改 + 保存用户名/密码/私钥路径/口令 + 配置与凭据分离 + 导入 `~/.ssh/config` | `src/app.rs`（主机编辑弹窗）、`src/vault.rs`、`src/ssh_config.rs` | 2.2.2、2.2.3、2.1.3、2.6.3、2.6.4、3.4.6 | ✅ |
-| 3. 双击连接（鼠标捕获、500 ms 判定）、Enter 连接、断开/重连、多会话切换 | `src/app.rs::handle_mouse` / `handle_key`、`src/main.rs::exec_action` | 2.5.1–2.5.5、2.5.8、3.4.3、3.4.4、3.4.9、4.3–4.5 | ✅ |
+| 3. 双击连接（鼠标捕获、500 ms 判定）、Enter 连接、断开/重连、多会话切换 | `src/app.rs::handle_mouse` / `handle_key`、`src/main.rs::exec_action` | 2.5.1–2.5.5、2.5.8、3.4.3、3.4.4、3.4.9、4.3–4.6 | ✅ |
 | 4. 凭据加密保存（Argon2id + AEAD、0600、无明文、无密码也能用） | `src/vault.rs`、`src/main.rs::unlock_vault` | 2.1.1–2.1.8 | ✅ |
 | 5. 密码弹窗（协议层 + 远端 shell 提示、可配置正则、覆盖 sudo/su/嵌套 ssh、绝不自动发送、Esc 取消、不重复弹） | `src/app.rs::detect_password_prompt` / `open_credential_picker` / `apply_credential`、`src/main.rs` | 3.3.3–3.3.6、2.2.6、2.5.6 | ✅ |
 | 6. 终端渲染（alacritty_terminal、damage 脏行、颜色/样式/宽字符/alt screen/光标、resize + window-change、回滚） | `src/term.rs` | 2.4.1–2.4.12、3.1.2–3.1.5 | ✅ |
@@ -360,6 +408,11 @@ $ cargo fmt --check
 | 11. **真正的复制 / 粘贴**（鼠标拖选 + 高亮；`Ctrl+Shift+C/V` 与 `Cmd+C/V`；剪贴板后端可替换；macOS `pbcopy`、Linux `wl-copy`/`xclip`/`xsel`、失败退 OSC 52；粘贴按远端 bracketed paste 模式决定是否加标记；无显示环境不崩溃） | `src/clipboard.rs`、`src/term.rs`、`src/app.rs`、`src/main.rs::exec_action` | 2.4.13–2.4.18、2.8.1–2.8.7、2.5.16–2.5.22、2.3.14 | ✅ |
 | 12. **可配置回滚键**（本地回滚键组 / 是否同时发给远端 / 行滚动键组；MacBook 无 PgUp/PgDn 时可用） | `src/config.rs`、`src/app.rs::scroll_action`、`README.md` §4.6 | 2.5.23–2.5.26、2.7.1–2.7.7 | ✅ |
 | 13. **macOS 适配**（Command/SUPER 组合不误触发终端输入编码；Option/Alt 的 ESC 前缀保留；README “macOS 说明”章节；跨平台可编译，Linux 测试不依赖 macOS 命令） | `src/keys.rs`、`src/clipboard.rs`、`README.md` §4.7 | 2.3.5、2.3.13、2.8.5–2.8.7、2.5.18–2.5.19 | ✅ |
+| 14. **顶部菜单条 + 下拉菜单**（会话 / 主机 / 视图 / 帮助；覆盖层 Clear + 边框；鼠标点击执行、方向键 + Enter、Esc 关闭、点击外部关闭；旧 leader 快捷键与状态栏提示保持不变） | `src/menu.rs`、`src/app.rs::handle_mouse` / `handle_menu_key` / `activate_menu_item`、`src/ui.rs::draw_menu_bar` / `draw_menu_dropdown` | 2.9.1–2.9.3、3.5.1–3.5.10、4.4 | ✅ |
+| 15. **右键上下文菜单**（主机行：连接/编辑/删除/设置登录密码/设置私钥口令/复制地址；SFTP 行：下载/上传/重命名/删除/新建目录/刷新/隐藏文件开关；crossterm `MouseButton::Right`；Ctrl+左键等价入口；复制地址复用剪贴板后端） | `src/menu.rs`、`src/app.rs::handle_mouse` / `open_host_context_menu` / `open_sftp_context_menu` / `copy_host_address`、`src/ui.rs::draw_menu_dropdown` | 2.9.3、3.5.11–3.5.16、3.5.26 | ✅ |
+| 16. **弹窗内可点击控件**（确认框确定/取消；凭据列表单击行即选中并确认，含手动输入行；主机编辑字段行与保存/取消按钮；文本输入确定/取消；帮助/关于关闭按钮；点击弹窗外不穿透） | `src/app.rs::handle_modal_mouse`、`src/ui.rs::draw_modal`（返回 `ModalLayout` 按钮/行矩形） | 3.5.17–3.5.21 | ✅ |
+| 17. **命中测试与坐标 / resize**（菜单条 / 菜单项 / 弹窗按钮 / 弹窗行矩形记录在 `Layout` 中；终端 resize 后按新尺寸重算） | `src/app.rs::Layout` / `ModalLayout`、`src/ui.rs::compute_layout` / `draw_modal` | 3.5.22、3.5.23 | ✅ |
+| 18. **外层终端兼容说明**（README 鼠标操作列表、右键被 macOS Terminal.app 截走时用菜单条或 Ctrl+左键替代、外层终端鼠标捕获取代原生拖选） | `README.md` §4.2、§4.5、§4.7、§4.8、§7、§9 | 文档核对 | ✅ |
 
 ---
 
@@ -373,9 +426,12 @@ $ cargo fmt --check
 | 7.4 | `PgUp`/`PgDn`/`Home` 默认被本地回滚占用 | 可在 `config.toml` 里改键组，或用 `send_scrollback_to_remote = true` 让它们既本地回滚也发给远端；`<leader> PgUp/PgDn` 始终发送真实按键 |
 | 7.5 | 多主机并发连接的 UI | 支持多会话与 `Tab` 切换（已测切换逻辑），但未做“每个会话独立滚动历史/独立状态栏”的复杂布局 |
 | 7.6 | 端口转发 / ssh-agent / 串口 | 未实现（不在 MVP 需求内） |
-| 7.7 | 真实双击 / 拖选的鼠标事件注入 | 自动化测试用**合成鼠标事件**打到真实布局坐标上（3.4.3、2.5.27）；PTY 冒烟测试用键盘路径连接，**没有**在 PTY 里注入 SGR 鼠标拖选序列做端到端验证 |
+| 7.7 | 真实双击 / 拖选的鼠标事件注入 | 自动化测试用**合成鼠标事件**打到真实布局坐标上（3.4.3、2.5.27、3.5.x）；PTY 冒烟测试已通过 SGR 鼠标序列验证“点击菜单条 → 下拉项 → 打开帮助弹窗”（4.4），但**没有**在 PTY 里注入 SGR 鼠标拖选 / 右键序列做端到端验证 |
 | 7.8 | macOS 上 `Cmd+C`/`Cmd+V` 可能被外层终端截走 | Terminal.app 等终端会先处理 `Cmd+C`（当成发 `SIGINT`）。此时请用 `Ctrl+Shift+C`/`Ctrl+Shift+V`（已在 README §4.7 说明） |
 | 7.9 | macOS 剪贴板后端未在真机验证 | 本次改动在 Linux 上完成与验证；macOS 分支（`pbcopy`/`pbpaste`）通过 `cfg(target_os = "macos")` 编译期选择，**未在 macOS 真机上跑过测试** |
+| 7.10 | macOS Terminal.app 可能截走右键 | 外层终端可能先处理右键/双指事件；此时请用顶部菜单条对应命令或 **Ctrl+左键** 打开上下文菜单（README §4.8 已说明，测试中 Ctrl+左键等价路径已覆盖） |
+| 7.11 | 鼠标捕获接管外层终端原生拖选 | `EnableMouseCapture` 生效时，外层终端原生拖选/右键菜单被本程序接管；复制请用内置拖选 + `Ctrl+Shift+C`/`Cmd+C`，需要原生选择时多数终端可按住 `Shift` 拖选（取决于外层终端） |
+| 7.12 | 弹窗文本输入仍依赖键盘 | 鼠标只负责字段切换、列表选择与按钮点击；主机编辑 / 文本输入框里的文字仍通过键盘输入 |
 
 ---
 
@@ -384,7 +440,7 @@ $ cargo fmt --check
 在 Debian 12 / rustc 1.100.1 环境下：
 
 * `cargo build --release` ✅
-* `cargo test` → **114 passed / 0 failed** ✅
+* `cargo test` → **143 passed / 0 failed** ✅
 * `cargo clippy --all-targets` → **0 warning** ✅
 * `cargo fmt --check` → **通过** ✅
 * `python3 scripts/pty_smoke.py`（调试版与发布版）→ **通过** ✅
@@ -393,3 +449,6 @@ $ cargo fmt --check
 （可配置 leader、真正的复制/粘贴、可配置回滚键、macOS 适配与文档）也都有对应验证点；
 §7 中列出的限制项均为**已知取舍**，未发现被隐瞒的失败用例，
 也没有任何测试被跳过（`ignored` 数量为 0）。
+
+本轮新增的“鼠标点击的 GUI 式菜单”（顶部菜单条 + 下拉菜单、主机 / SFTP 右键上下文菜单、
+Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新、外层终端兼容说明与文档）也都有对应验证点。

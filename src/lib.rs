@@ -3,6 +3,7 @@ pub mod clipboard;
 pub mod config;
 pub mod keybind;
 pub mod keys;
+pub mod menu;
 pub mod prompt;
 pub mod sftp;
 pub mod ssh;

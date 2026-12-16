@@ -12,15 +12,39 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::{Position, Rect};
 use regex::Regex;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{AppConfig, AuthKind, HostConfig, DEFAULT_LEADER};
 use crate::keybind::{parse_leader, parse_specs, KeySpec};
 use crate::keys::encode_key;
+use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
 use crate::ssh::SshSession;
 use crate::vault::{Credential, Vault};
+
+/// 弹窗里可点击按钮的类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalButton {
+    /// 确定 / 保存 / 提交。
+    Confirm,
+    /// 取消。
+    Cancel,
+    /// 关闭（帮助 / 消息弹窗）。
+    Close,
+}
+
+/// 模态框的命中测试矩形（每帧绘制时更新）。
+#[derive(Debug, Clone, Default)]
+pub struct ModalLayout {
+    /// 模态框整体区域。
+    pub rect: Rect,
+    /// 可点击按钮及其矩形。
+    pub buttons: Vec<(Rect, ModalButton)>,
+    /// 可点击的行及其下标（凭据列表项 / 主机编辑字段）。
+    pub rows: Vec<(Rect, usize)>,
+}
 
 /// 界面布局（每帧计算，供命中测试使用）。
 #[derive(Debug, Clone, Default)]
@@ -33,10 +57,31 @@ pub struct Layout {
     pub sftp: Option<ratatui::layout::Rect>,
     /// 状态栏区域。
     pub status: ratatui::layout::Rect,
+    /// 顶部菜单条区域。
+    pub menu_bar: Rect,
+    /// 顶部菜单条每一项的矩形。
+    pub menu_bar_items: Vec<(Rect, MenuKind)>,
+    /// 当前展开的下拉菜单 / 上下文菜单区域。
+    pub menu_popup: Option<Rect>,
+    /// 下拉菜单每一项的矩形（第二项为菜单内下标）。
+    pub menu_items: Vec<(Rect, usize)>,
+    /// 模态框命中测试区域（没有模态框时为 `None`）。
+    pub modal: Option<ModalLayout>,
     /// 主机列表每一项的矩形（与 `hosts` 下标对应）。
-    pub host_rows: Vec<(ratatui::layout::Rect, usize)>,
+    pub host_rows: Vec<(Rect, usize)>,
     /// SFTP 列表每一项的矩形。
-    pub sftp_rows: Vec<(ratatui::layout::Rect, usize)>,
+    pub sftp_rows: Vec<(Rect, usize)>,
+}
+
+/// 当前展开的菜单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenMenu {
+    /// 菜单种类。
+    pub kind: MenuKind,
+    /// 键盘高亮 / 当前选中的菜单项下标。
+    pub selected: usize,
+    /// 右键上下文菜单的弹出坐标；顶部菜单条的下拉菜单为 `None`。
+    pub anchor: Option<(u16, u16)>,
 }
 
 /// 焦点区域。
@@ -279,6 +324,8 @@ pub struct App {
     /// 当前激活会话在 `sessions` 中的下标。
     pub active: Option<usize>,
     pub modal: Option<Modal>,
+    /// 当前展开的菜单（顶部菜单条下拉或右键上下文菜单）。
+    pub menu: Option<OpenMenu>,
     pub status: Option<Status>,
     /// 密码提示匹配正则。
     pub prompt_re: Regex,
@@ -352,6 +399,7 @@ impl App {
             sessions: Vec::new(),
             active: None,
             modal: None,
+            menu: None,
             status: None,
             prompt_re,
             last_prompt: None,
@@ -440,6 +488,179 @@ impl App {
         None
     }
 
+    /// 命中测试：鼠标位置落在顶部菜单条的哪个菜单上。
+    pub fn hit_test_menu_bar(&self, col: u16, row: u16) -> Option<MenuKind> {
+        for (rect, kind) in &self.layout.menu_bar_items {
+            if rect.contains(Position::new(col, row)) {
+                return Some(*kind);
+            }
+        }
+        None
+    }
+
+    /// 打开顶部菜单条的下拉菜单。
+    pub fn open_bar_menu(&mut self, kind: MenuKind) {
+        self.menu = Some(OpenMenu { kind, selected: 0, anchor: None });
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.force_redraw = true;
+    }
+
+    /// 在指定坐标打开右键上下文菜单。
+    pub fn open_context_menu(&mut self, kind: MenuKind, col: u16, row: u16) {
+        self.menu = Some(OpenMenu { kind, selected: 0, anchor: Some((col, row)) });
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.force_redraw = true;
+    }
+
+    /// 关闭当前菜单并清空菜单命中区域。
+    pub fn close_menu(&mut self) {
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.force_redraw = true;
+    }
+
+    /// 循环切换焦点：终端 → 侧栏 → SFTP → 终端。
+    pub fn cycle_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Terminal => {
+                if self.sftp_visible {
+                    Focus::Sftp
+                } else {
+                    Focus::Sidebar
+                }
+            }
+            Focus::Sidebar => {
+                if self.sftp_visible {
+                    Focus::Sftp
+                } else {
+                    Focus::Terminal
+                }
+            }
+            Focus::Sftp => Focus::Terminal,
+        };
+        self.force_redraw = true;
+    }
+
+    /// 执行菜单项对应的命令，返回需要主循环执行的动作。
+    pub fn activate_menu_item(&mut self, kind: MenuKind, idx: usize) -> Vec<Action> {
+        let Some(def) = menu_items(kind).get(idx).copied() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        match def.command {
+            MenuCommand::Reconnect => actions.push(Action::Reconnect),
+            MenuCommand::Disconnect => actions.push(Action::Disconnect),
+            MenuCommand::Quit => self.quit = true,
+            MenuCommand::NewHost => actions.push(Action::NewHost),
+            MenuCommand::EditHost => actions.push(Action::EditHost),
+            MenuCommand::DeleteHost => actions.push(Action::DeleteHost),
+            MenuCommand::ImportSshConfig => actions.push(Action::ImportSshConfig),
+            MenuCommand::SetHostPassword => actions.push(Action::SetHostPassword),
+            MenuCommand::SetHostKeyPassphrase => actions.push(Action::SetHostKeyPassphrase),
+            MenuCommand::ConnectHost => {
+                if let Some(h) = self.hosts.get(self.selected_host) {
+                    let host_id = h.id.clone();
+                    self.focus = Focus::Terminal;
+                    actions.push(Action::Connect { host_id, password: None });
+                }
+            }
+            MenuCommand::CopyHostAddress => self.copy_host_address(),
+            MenuCommand::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.force_redraw = true;
+            }
+            MenuCommand::ToggleSftp => actions.push(Action::ToggleSftp),
+            MenuCommand::CycleFocus => self.cycle_focus(),
+            MenuCommand::ShowHelp => self.modal = Some(Modal::Help),
+            MenuCommand::ShowAbout => {
+                self.modal = Some(Modal::Message {
+                    title: "关于".to_string(),
+                    body: format!(
+                        "windterm-tui {} —— 类 WindTerm 的 TUI SSH/SFTP 客户端。",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                });
+            }
+            MenuCommand::SftpDownload => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    if let Some(e) = panel.entries.get(panel.selected) {
+                        actions.push(Action::SftpDownload { session: panel.session, remote: e.path.clone() });
+                    }
+                }
+            }
+            MenuCommand::SftpUpload => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    actions.push(Action::SftpUpload { session: panel.session });
+                }
+            }
+            MenuCommand::SftpRename => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    actions.push(Action::SftpRename { session: panel.session });
+                }
+            }
+            MenuCommand::SftpRemove => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    actions.push(Action::SftpRemove { session: panel.session });
+                }
+            }
+            MenuCommand::SftpMkdir => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    actions.push(Action::SftpMkdir { session: panel.session });
+                }
+            }
+            MenuCommand::SftpRefresh => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    actions.push(Action::SftpRefresh { session: panel.session });
+                }
+            }
+            MenuCommand::SftpToggleHidden => {
+                let session = if let Some(panel) = self.sftp.as_mut() {
+                    panel.show_hidden = !panel.show_hidden;
+                    panel.session
+                } else {
+                    return actions;
+                };
+                actions.push(Action::SftpRefresh { session });
+            }
+        }
+        actions
+    }
+
+    /// 把当前主机地址（`user@host:port`）复制到剪贴板。
+    fn copy_host_address(&mut self) {
+        let Some(host) = self.hosts.get(self.selected_host) else {
+            self.set_status("没有选中的主机", StatusKind::Error);
+            return;
+        };
+        let addr = host.target();
+        match self.clipboard.copy(&addr) {
+            Ok(()) => self.set_status(format!("已复制地址 {addr}"), StatusKind::Success),
+            Err(e) => self.set_status(format!("复制地址失败：{e}"), StatusKind::Error),
+        }
+    }
+
+    /// 右键或 Ctrl+单击主机行：选中该主机并打开上下文菜单。
+    fn open_host_context_menu(&mut self, idx: usize, col: u16, row: u16) {
+        self.selected_host = idx;
+        self.focus = Focus::Sidebar;
+        self.last_click = None;
+        self.mouse_anchor = None;
+        self.open_context_menu(MenuKind::HostContext, col, row);
+    }
+
+    /// 右键或 Ctrl+单击 SFTP 行：选中该行并打开上下文菜单。
+    fn open_sftp_context_menu(&mut self, idx: usize, col: u16, row: u16) {
+        if let Some(panel) = self.sftp.as_mut() {
+            panel.selected = idx;
+        }
+        self.focus = Focus::Sftp;
+        self.mouse_anchor = None;
+        self.open_context_menu(MenuKind::SftpContext, col, row);
+    }
+
     /// 处理一个事件，返回需要执行的动作。
     pub fn handle_event(&mut self, event: Event) -> Vec<Action> {
         match event {
@@ -469,11 +690,43 @@ impl App {
 
     /// 处理鼠标事件。
     pub fn handle_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
+        // 模态框打开时，鼠标只作用于模态框（不穿透到底层界面）。
+        if self.modal.is_some() {
+            return self.handle_modal_mouse(m);
+        }
+        // 菜单打开时，鼠标按下先路由给菜单（点击外部关闭、点击菜单项执行）。
+        if self.menu.is_some() && matches!(m.kind, MouseEventKind::Down(_)) {
+            return self.handle_menu_mouse(m);
+        }
+
         let mut actions = Vec::new();
         match m.kind {
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(idx) = self.hit_test_host(m.column, m.row) {
+                    self.open_host_context_menu(idx, m.column, m.row);
+                } else if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
+                    self.open_sftp_context_menu(idx, m.column, m.row);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 // 终端区域：点击定位、拖动选择文本。
                 self.mouse_anchor = None;
+                if let Some(kind) = self.hit_test_menu_bar(m.column, m.row) {
+                    // 点击顶部菜单条：打开下拉菜单。
+                    self.open_bar_menu(kind);
+                    return actions;
+                }
+                // Ctrl+左键等价于右键（外层终端截走右键时的替代入口）。
+                if m.modifiers.contains(KeyModifiers::CONTROL) {
+                    if let Some(idx) = self.hit_test_host(m.column, m.row) {
+                        self.open_host_context_menu(idx, m.column, m.row);
+                        return actions;
+                    }
+                    if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
+                        self.open_sftp_context_menu(idx, m.column, m.row);
+                        return actions;
+                    }
+                }
                 if let Some(idx) = self.hit_test_host(m.column, m.row) {
                     self.selected_host = idx;
                     let now = Instant::now();
@@ -494,7 +747,7 @@ impl App {
                         panel.selected = idx;
                     }
                     self.focus = Focus::Sftp;
-                } else if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
+                } else if self.layout.terminal.contains(Position::new(m.column, m.row)) {
                     self.focus = Focus::Terminal;
                     // 单击清空旧选区，拖动时再建立新选区。
                     self.mouse_anchor = self.terminal_cell(&m);
@@ -524,7 +777,7 @@ impl App {
                 self.force_redraw = true;
             }
             MouseEventKind::ScrollUp => {
-                if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
+                if self.layout.terminal.contains(Position::new(m.column, m.row)) {
                     if let Some(s) = self.active_session_mut() {
                         s.term.scroll_display(3);
                     }
@@ -532,7 +785,7 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.layout.terminal.contains(ratatui::layout::Position::new(m.column, m.row)) {
+                if self.layout.terminal.contains(Position::new(m.column, m.row)) {
                     if let Some(s) = self.active_session_mut() {
                         s.term.scroll_display(-3);
                     }
@@ -541,6 +794,154 @@ impl App {
             }
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {}
             _ => {}
+        }
+        actions
+    }
+
+    /// 菜单打开时的鼠标处理。
+    fn handle_menu_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
+        let MouseEventKind::Down(button) = m.kind else {
+            return Vec::new();
+        };
+        if !matches!(button, MouseButton::Left | MouseButton::Right) {
+            return Vec::new();
+        }
+        let pos = Position::new(m.column, m.row);
+
+        // 1) 点击菜单项：执行对应命令并关闭菜单。
+        if let Some((_, idx)) = self.layout.menu_items.iter().find(|(r, _)| r.contains(pos)) {
+            let idx = *idx;
+            let Some(menu) = self.menu.take() else {
+                return Vec::new();
+            };
+            self.layout.menu_popup = None;
+            self.layout.menu_items.clear();
+            self.force_redraw = true;
+            return self.activate_menu_item(menu.kind, idx);
+        }
+
+        // 2) 点击菜单条上的菜单名：切换 / 关闭下拉菜单。
+        if button == MouseButton::Left {
+            if let Some(kind) = self.hit_test_menu_bar(m.column, m.row) {
+                let same_bar_open =
+                    matches!(&self.menu, Some(open) if open.kind == kind && open.anchor.is_none());
+                if same_bar_open {
+                    self.close_menu();
+                } else {
+                    self.open_bar_menu(kind);
+                }
+                return Vec::new();
+            }
+        }
+
+        // 3) 点击菜单弹层内部（边框等非菜单项位置）：保持打开。
+        if self.layout.menu_popup.map(|r| r.contains(pos)).unwrap_or(false) {
+            return Vec::new();
+        }
+
+        // 4) 点击菜单外任意处：关闭菜单，且不触发底层控件。
+        self.close_menu();
+        Vec::new()
+    }
+
+    /// 模态框打开时的鼠标处理（只响应左键按下）。
+    fn handle_modal_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return actions;
+        }
+        let pos = Position::new(m.column, m.row);
+        let Some(ml) = self.layout.modal.clone() else {
+            return actions;
+        };
+        let button = ml.buttons.iter().find(|(r, _)| r.contains(pos)).map(|(_, b)| *b);
+        let row = ml.rows.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| *i);
+        if button.is_none() && row.is_none() {
+            // 点击模态框外或空白处：不穿透到底层界面。
+            return actions;
+        }
+        let Some(modal) = self.modal.take() else {
+            return actions;
+        };
+        match modal {
+            Modal::MasterPassword(m) => {
+                self.modal = Some(Modal::MasterPassword(m));
+            }
+            Modal::Confirm(c) => match button {
+                Some(ModalButton::Confirm) => actions.push(Action::ConfirmAction(c.action)),
+                Some(ModalButton::Cancel | ModalButton::Close) => {}
+                None => {
+                    self.modal = Some(Modal::Confirm(c));
+                }
+            },
+            Modal::Credentials(mut c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            if let Some(item) = c.items.get(c.selected).cloned() {
+                                actions.push(Action::PickCredential { item, target: c.target });
+                            } else {
+                                self.modal = Some(Modal::Credentials(c));
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {
+                            actions.push(Action::CancelCredential { target: c.target });
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    if idx < c.items.len() {
+                        // 单击某行：选中并立即确认（等价于键盘选中后按 Enter）。
+                        c.selected = idx;
+                        let item = c.items[idx].clone();
+                        let target = c.target;
+                        actions.push(Action::PickCredential { item, target });
+                    } else {
+                        self.modal = Some(Modal::Credentials(c));
+                    }
+                } else {
+                    self.modal = Some(Modal::Credentials(c));
+                }
+            }
+            Modal::HostEditor(mut h) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {}
+                    }
+                } else if let Some(idx) = row {
+                    if idx < HOST_FIELDS.len() {
+                        // 单击字段行：切换选中字段并结束文本编辑（按 Enter 再进入编辑）。
+                        h.field = idx;
+                        h.editing = false;
+                        self.modal = Some(Modal::HostEditor(h));
+                    } else {
+                        self.modal = Some(Modal::HostEditor(h));
+                    }
+                } else {
+                    self.modal = Some(Modal::HostEditor(h));
+                }
+            }
+            Modal::TextInput(t) => match button {
+                Some(ModalButton::Confirm) => {
+                    actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
+                }
+                Some(ModalButton::Cancel | ModalButton::Close) => {}
+                None => {
+                    self.modal = Some(Modal::TextInput(t));
+                }
+            },
+            Modal::Help => {
+                if button.is_none() {
+                    self.modal = Some(Modal::Help);
+                }
+            }
+            Modal::Message { title, body } => {
+                if button.is_none() {
+                    self.modal = Some(Modal::Message { title, body });
+                }
+            }
         }
         actions
     }
@@ -567,6 +968,9 @@ impl App {
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
+        if self.menu.is_some() {
+            return self.handle_menu_key(key);
+        }
 
         // leader 键（可配置，默认 Ctrl+O；旧默认 Ctrl+Space 仍可通过配置启用）。
         if self.leader.matches(&key) {
@@ -588,6 +992,60 @@ impl App {
             Focus::Sidebar => self.handle_sidebar_key(key),
             Focus::Sftp => self.handle_sftp_key(key),
             Focus::Terminal => self.handle_terminal_key(key),
+        }
+    }
+
+    /// 菜单打开时的键盘处理：方向键选择、Enter 执行、Esc 关闭。
+    fn handle_menu_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(menu) = self.menu.clone() else {
+            return Vec::new();
+        };
+        let item_count = menu_items(menu.kind).len();
+        match key.code {
+            KeyCode::Esc => {
+                self.close_menu();
+                Vec::new()
+            }
+            KeyCode::Up => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.selected = m.selected.saturating_sub(1);
+                }
+                self.force_redraw = true;
+                Vec::new()
+            }
+            KeyCode::Down => {
+                if let Some(m) = self.menu.as_mut() {
+                    if m.selected + 1 < item_count {
+                        m.selected += 1;
+                    }
+                }
+                self.force_redraw = true;
+                Vec::new()
+            }
+            KeyCode::Left | KeyCode::Right => {
+                // 顶部菜单条：左右方向键在相邻菜单间切换。
+                if menu.anchor.is_none() {
+                    if let Some(pos) = BAR_MENUS.iter().position(|k| *k == menu.kind) {
+                        let next = if key.code == KeyCode::Right {
+                            (pos + 1) % BAR_MENUS.len()
+                        } else {
+                            (pos + BAR_MENUS.len() - 1) % BAR_MENUS.len()
+                        };
+                        self.open_bar_menu(BAR_MENUS[next]);
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let Some(open) = self.menu.take() else {
+                    return Vec::new();
+                };
+                self.layout.menu_popup = None;
+                self.layout.menu_items.clear();
+                self.force_redraw = true;
+                self.activate_menu_item(open.kind, open.selected)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1064,6 +1522,9 @@ impl App {
     /// 打开凭据选择弹窗。
     pub fn open_credential_picker(&mut self, target: CredentialTarget, title: &str) {
         let items = self.credential_items();
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
         self.modal = Some(Modal::Credentials(CredentialsModal {
             title: title.to_string(),
             items,

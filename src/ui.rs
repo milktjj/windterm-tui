@@ -18,22 +18,41 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, Layout, Modal};
+use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout};
+use crate::menu::{self, BAR_MENUS};
 use crate::term::CursorShape;
 
 /// 计算布局。
 pub fn compute_layout(area: Rect, app: &App) -> Layout {
     let mut layout = Layout::default();
     if area.width < 10 || area.height < 3 {
+        layout.menu_bar = Rect { x: area.x, y: area.y, width: area.width, height: area.height.min(1) };
         layout.terminal = area;
         layout.status = area;
         return layout;
     }
 
+    let menu_height = 1u16;
+    layout.menu_bar = Rect { x: area.x, y: area.y, width: area.width, height: menu_height };
+
+    // 顶部菜单条每一项的位置（中文按显示宽度占 2 列）。
+    let mut x = area.x;
+    for kind in BAR_MENUS {
+        let text = format!(" {} ", menu::menu_label(kind));
+        let w = UnicodeWidthStr::width(text.as_str()) as u16;
+        if x + w > area.x + area.width {
+            break;
+        }
+        layout.menu_bar_items.push((Rect::new(x, area.y, w, 1), kind));
+        x += w;
+    }
+
     let status_height = 1u16;
-    let body =
-        Rect { x: area.x, y: area.y, width: area.width, height: area.height.saturating_sub(status_height) };
+    let body_y = area.y + menu_height;
+    let body_height = area.height.saturating_sub(menu_height + status_height);
+    let body = Rect { x: area.x, y: body_y, width: area.width, height: body_height };
     layout.status = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(status_height),
@@ -99,13 +118,59 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
         }
     }
 
+    // 展开的菜单（顶部下拉或右键上下文菜单）的位置和菜单项矩形。
+    if let Some(menu) = &app.menu {
+        let items = menu::menu_items(menu.kind);
+        if !items.is_empty() {
+            let max_label = items.iter().map(|it| UnicodeWidthStr::width(it.label) as u16).max().unwrap_or(0);
+            let popup_w = (max_label + 4).max(12).min(area.width);
+            let needed_h = items.len() as u16 + 2;
+            let (mut px, mut py) =
+                match (menu.anchor, layout.menu_bar_items.iter().find(|(_, k)| *k == menu.kind)) {
+                    (Some((ax, ay)), _) => (ax, ay),
+                    (None, Some((bar_rect, _))) => (bar_rect.x, bar_rect.y + bar_rect.height),
+                    (None, None) => (area.x, area.y + menu_height),
+                };
+            let max_h = if menu.anchor.is_none() {
+                area.height.saturating_sub(menu_height).max(1)
+            } else {
+                area.height.max(1)
+            };
+            let popup_h = needed_h.min(max_h);
+            if px + popup_w > area.x + area.width {
+                px = (area.x + area.width).saturating_sub(popup_w).max(area.x);
+            }
+            if px < area.x {
+                px = area.x;
+            }
+            if py + popup_h > area.y + area.height {
+                py = (area.y + area.height).saturating_sub(popup_h).max(area.y);
+            }
+            if py < area.y {
+                py = area.y;
+            }
+            let popup = Rect::new(px, py, popup_w, popup_h);
+            layout.menu_popup = Some(popup);
+            let inner_y = popup.y + 1;
+            let inner_h = popup.height.saturating_sub(2);
+            let item_x = popup.x + 1;
+            let item_w = popup.width.saturating_sub(2);
+            for i in 0..items.len() {
+                if i as u16 >= inner_h {
+                    break;
+                }
+                layout.menu_items.push((Rect::new(item_x, inner_y + i as u16, item_w, 1), i));
+            }
+        }
+    }
+
     layout
 }
 
 /// 绘制整个界面。
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let layout = compute_layout(area, app);
+    let mut layout = compute_layout(area, app);
 
     draw_terminal(frame, app, &layout);
     if let Some(sb) = layout.sidebar {
@@ -114,16 +179,70 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(sp) = layout.sftp {
         draw_sftp(frame, app, sp);
     }
+    draw_menu_bar(frame, app, &layout);
     draw_status(frame, app, layout.status);
+    draw_menu_dropdown(frame, app, &layout);
 
     let modal = app.modal.take();
     if let Some(ref m) = modal {
-        draw_modal(frame, m, area, &app.leader_label());
+        layout.modal = Some(draw_modal(frame, m, area, &app.leader_label()));
+    } else {
+        layout.modal = None;
     }
     app.modal = modal;
 
     app.layout = layout;
     app.force_redraw = false;
+}
+
+/// 绘制顶部菜单条。
+fn draw_menu_bar(frame: &mut Frame, app: &App, layout: &Layout) {
+    let area = layout.menu_bar;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let bg = Style::default().bg(Color::Rgb(32, 32, 40));
+    frame.render_widget(Paragraph::new("").style(bg), area);
+    let active_kind = app.menu.as_ref().filter(|m| m.anchor.is_none()).map(|m| m.kind);
+    for (rect, kind) in &layout.menu_bar_items {
+        let text = format!(" {} ", menu::menu_label(*kind));
+        let style = if Some(*kind) == active_kind {
+            Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)
+        } else {
+            bg.fg(Color::White)
+        };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), *rect);
+    }
+}
+
+/// 绘制展开的下拉菜单 / 右键上下文菜单（覆盖层）。
+fn draw_menu_dropdown(frame: &mut Frame, app: &App, layout: &Layout) {
+    let Some(menu) = &app.menu else {
+        return;
+    };
+    let Some(popup) = layout.menu_popup else {
+        return;
+    };
+    let defs = menu::menu_items(menu.kind);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
+    frame.render_widget(block, popup);
+    for (rect, idx) in &layout.menu_items {
+        let Some(def) = defs.get(*idx) else {
+            continue;
+        };
+        let selected = *idx == menu.selected;
+        let style = if selected {
+            Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(Color::Rgb(24, 24, 24)).fg(Color::White)
+        };
+        let line = Line::from(Span::styled(format!(" {}", def.label), style));
+        frame.render_widget(Paragraph::new(line).style(style), *rect);
+    }
 }
 
 /// 绘制终端内容。
@@ -334,9 +453,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// 绘制模态框。
-fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
-    let (title, body, height) = match modal {
+/// 绘制模态框，并返回按钮 / 行等可点击区域的命中矩形。
+fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) -> ModalLayout {
+    let mut buttons: Vec<(&'static str, ModalButton)> = Vec::new();
+    let (title, lines) = match modal {
         Modal::MasterPassword(m) => (
             " 主密码 ".to_string(),
             vec![
@@ -355,7 +475,6 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
                     Style::default().fg(Color::Yellow),
                 )),
             ],
-            6,
         ),
         Modal::Credentials(c) => {
             let mut lines = Vec::new();
@@ -368,10 +487,11 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "↑/↓ 选择  Enter 确认  Esc 取消",
+                "↑/↓ 选择  Enter 或单击行确认  Esc/取消 取消",
                 Style::default().fg(Color::DarkGray),
             )));
-            (format!(" {} ", c.title), lines, (c.items.len() as u16 + 4).min(18))
+            buttons.push(("取消", ModalButton::Cancel));
+            (format!(" {} ", c.title), lines)
         }
         Modal::HostEditor(h) => {
             let mut lines = Vec::new();
@@ -391,29 +511,38 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "↑/↓ 选字段  Enter 编辑  Ctrl+S 保存  Esc 取消",
+                "↑/↓ 选字段  Enter 编辑  Ctrl+S 保存  Esc 取消（可点击字段/按钮）",
                 Style::default().fg(Color::DarkGray),
             )));
-            (" 编辑主机 ".to_string(), lines, (crate::app::HOST_FIELDS.len() as u16 + 3))
+            buttons.push(("保存", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 编辑主机 ".to_string(), lines)
         }
-        Modal::Confirm(c) => (
-            " 确认 ".to_string(),
-            vec![Line::from(c.message.clone()), Line::from(""), Line::from("Enter/y 确认   Esc/n 取消")],
-            5,
-        ),
-        Modal::TextInput(t) => (
-            format!(" {} ", t.title),
-            vec![
-                Line::from(t.hint.clone()),
-                Line::from(""),
-                Line::from(Span::styled(
-                    if t.input.is_empty() { "（空）".to_string() } else { t.input.clone() },
-                    Style::default().fg(Color::Yellow),
-                )),
-            ],
-            6,
-        ),
+        Modal::Confirm(c) => {
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (
+                " 确认 ".to_string(),
+                vec![Line::from(c.message.clone()), Line::from(""), Line::from("Enter/y 确认   Esc/n 取消")],
+            )
+        }
+        Modal::TextInput(t) => {
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (
+                format!(" {} ", t.title),
+                vec![
+                    Line::from(t.hint.clone()),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        if t.input.is_empty() { "（空）".to_string() } else { t.input.clone() },
+                        Style::default().fg(Color::Yellow),
+                    )),
+                ],
+            )
+        }
         Modal::Help => {
+            buttons.push(("关闭", ModalButton::Close));
             let lines = vec![
                 Line::from(Span::styled(
                     format!("全局快捷键（{leader} 为 leader 键，可在 config.toml 里改）"),
@@ -433,7 +562,6 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
                 Line::from(format!("  {leader} q    退出")),
                 Line::from(format!("  {leader} ?    显示本帮助")),
                 Line::from(format!("  {leader} Tab  把 Tab 发送给远端")),
-                Line::from(""),
                 Line::from(Span::styled(
                     "会话与终端",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -447,13 +575,11 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
                 Line::from("  鼠标拖选         选择终端文本"),
                 Line::from("  鼠标滚轮         回滚查看"),
                 Line::from("  鼠标双击主机     连接"),
-                Line::from(""),
                 Line::from(Span::styled(
                     "侧栏（焦点在侧栏时）",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
                 Line::from("  ↑/↓ 或 j/k 选择，Enter 连接，a 新增，e 编辑，d 删除"),
-                Line::from(""),
                 Line::from(Span::styled(
                     "SFTP（焦点在 SFTP 时）",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -461,16 +587,25 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
                 Line::from("  Enter 进入目录/下载  u 上传  d 下载  n 新建目录"),
                 Line::from("  r 重命名  x 删除  h 显示隐藏文件  f 刷新"),
                 Line::from("  . 或 Backspace 上一级"),
+                Line::from(Span::styled(
+                    "鼠标（菜单 / 弹窗）",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  顶部菜单条：单击展开；右键或 Ctrl+单击 主机/SFTP 行：上下文菜单"),
+                Line::from("  弹窗：按钮和列表行可点击（确认 / 凭据 / 主机编辑 / 输入 / 帮助）"),
             ];
-            // 高度按内容行数计算，避免最后几行被裁掉。
-            let height = (lines.len() as u16 + 2).min(40);
-            (" 帮助 ".to_string(), lines, height)
+            (" 帮助 ".to_string(), lines)
         }
-        Modal::Message { title, body } => (format!(" {title} "), vec![Line::from(body.clone())], 5),
+        Modal::Message { title, body } => {
+            buttons.push(("关闭", ModalButton::Close));
+            (format!(" {title} "), vec![Line::from(body.clone())])
+        }
     };
 
     let width = 76.min(area.width.saturating_sub(4)).max(20);
-    let height = height.min(area.height.saturating_sub(2)).max(3);
+    let reserve_buttons: u16 = if buttons.is_empty() { 0 } else { 2 };
+    let desired_height = lines.len() as u16 + reserve_buttons + 2;
+    let height = desired_height.min(area.height.saturating_sub(2)).max(3);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -485,7 +620,60 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect, leader: &str) {
         .title(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
+
+    let reserve = reserve_buttons.min(inner.height);
+    let content_height = inner.height.saturating_sub(reserve);
+    let mut rows = Vec::new();
+    if content_height > 0 {
+        let content_area = Rect::new(inner.x, inner.y, inner.width, content_height);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), content_area);
+        match modal {
+            Modal::Credentials(c) => {
+                for i in 0..c.items.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::HostEditor(_) => {
+                for i in 0..crate::app::HOST_FIELDS.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut button_rects = Vec::new();
+    if !buttons.is_empty() && inner.height >= 2 {
+        let btn_y = inner.y + inner.height - 1;
+        let btn_area = Rect::new(inner.x, btn_y, inner.width, 1);
+        let mut spans: Vec<Span> = vec![Span::raw(" ")];
+        let mut x = inner.x + 1;
+        let max_x = inner.x + inner.width;
+        for (label, kind) in &buttons {
+            let text = format!("[ {label} ]");
+            let w = UnicodeWidthStr::width(text.as_str()) as u16;
+            if x + w > max_x {
+                break;
+            }
+            spans.push(Span::styled(
+                text,
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+            button_rects.push((Rect::new(x, btn_y, w, 1), *kind));
+            x += w;
+            spans.push(Span::raw("  "));
+            x += 2;
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), btn_area);
+    }
+
+    ModalLayout { rect, buttons: button_rects, rows }
 }
 
 /// 供测试使用的辅助：把若干行拼成字符串。
