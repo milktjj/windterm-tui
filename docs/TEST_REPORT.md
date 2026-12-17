@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui` |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-18（阶段 0 最新一轮） |
+| 测试时间 | 2026-12-18（阶段 1 最新一轮） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（282 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（349 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 282 个测试
+cargo test                        # 349 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -59,11 +59,11 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | # | 检查项 | 命令 | 结果 | 证据 |
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
-| 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 36.77s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 282 passed / 0 failed（见 §14 阶段 0 最新一轮） |
-| 1.4 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | **0 warning**（阶段 0 最新实跑；仅 Cargo.toml 既有 manifest warning） |
-| 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；阶段 0 后输出为空 |
-| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 通过 | 见 §4 与 §14（release 版本通过；临时 `HOME`/`XDG_CONFIG_HOME` 隔离；PASS-0a–PASS-4） |
+| 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized]`，产物 `target/release/wtui`（无编译警告） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | **349 passed / 0 failed**（见 §15 阶段 1 最新一轮） |
+| 1.4 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | **0 warning**；阶段 1 已删除 Cargo.toml 重复的 `homepage` 字段，manifest warning 也消除 |
+| 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
+| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 通过 | 见 §15.4（release 版本通过；临时 `HOME`/`XDG_CONFIG_HOME` 隔离；PASS-0a–PASS-4，含新增会话栏与 w 关闭确认 PASS-2d/PASS-3b） |
 | 1.7 | **跨平台可编译**（macOS 分支） | 把 `cfg(target_os = "macos")` 临时改成 `linux` 后 `cargo check --all-targets` | ✅ 通过 | macOS 的 `pbcopy`/`pbpaste` 分支在 Linux 上也能编译（无未使用/未定义符号）；本机没有 macOS 目标链，未做真机测试（见 §7.9） |
 
 ---
@@ -953,3 +953,79 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 4. `HostConfig.last_connected_at` 已加入并忽略相等比较；`GeneralConfig` 保活字段已加入但保活/自动重连行为留 R2（阶段 0 非主动断落 `Failed`，可 `R` 手动重连）。
 5. `[keybindings]` 配置解析与设置 UI 留 R8；阶段 0 只提供统一匹配器、`IntentId`、`KeyOverrides`、`resolve_bindings` 与冲突检测脚手架（默认空覆盖输出与既有完全一致）。
 6. 已知既有 Cargo manifest 提示：`Cargo.toml` 的 `package.homepage` 与 `package.repository` 相同产生 cargo warning（非 clippy 失败），本轮未改动依赖清单。
+
+---
+
+## 15. 阶段 1（R1 跳板机 / R14 代理 / R2 保活重连 / R3 会话栏）变更与测试
+
+实现日期：2026-12-18。代码基线：阶段 0 后 master `6404e64`。按 `docs/ROADMAP.md`（v3.1，§7 优先）
+依次完成 R1、R14、R2、R3 四项，每项独立 commit；未实现阶段 2+（转发/R4、SFTP 增强/R5、CLI/R9、改键/R8 等）。
+
+提交记录（本地 master，未 push）：
+
+| 顺序 | Commit | 内容 |
+| --- | --- | --- |
+| 0 | `faff4ee` | chore: 删除 `Cargo.toml` 与 `repository` 重复的 `homepage`，消除 cargo manifest 警告 |
+| 1 | `dd9b358` | feat(r1): 跳板机 ProxyJump 与 `~/.ssh/config` 增强导入 |
+| 2 | `552632a` | feat(r14): HTTP/SOCKS5 代理支持与代理凭据管理 |
+| 3 | `db61ac9` | feat(r2): 保活、连接超时、自动重连与凭据复用 |
+| 4 | `12d3762` | feat(r3): 可见会话栏、会话切换与关闭管理 |
+
+### 15.1 改动摘要
+
+| 条目 | 实现内容 |
+| --- | --- |
+| R1 跳板机 | `HostConfig.proxy_jump` 与 `validate_proxy_jump` / `resolve_proxy_jump`（自引用、缺失、循环、多跳中文错误）；主机编辑器「跳板机」字段与键盘/鼠标选择框；`ConnectRequest.jump`、`JumpConnect`、`JumpHandle`（随 `SshSession`/`SessionRecord` 存活与清理）；跳板与目标共用连接核心、`role=Jump` 凭据请求标题“跳板机 <name>”、`direct-tcpip` 通道；两跳各自 `HostKeyAccepted` 持久化 `host:port` 指纹，跳板不匹配带角色与名称；`~/.ssh/config` 支持 Host 多模式/通配符、HostName/Port/User/IdentityFile/ProxyJump/ProxyCommand，单跳 `user@host[:port]`/别名解析/`none`，按 host+port+user 创建或复用跳板机（KeyOrPassword），不覆盖已有 `proxy_jump`，跳过并报告多跳/嵌套/ProxyCommand，导入后保存 |
+| R14 代理 | 新模块 `src/proxy.rs`：严格 URL 解析（`http://` 80、`socks5://`/`socks5h://` 1080 远端解析、【::】 IPv6、禁止任何 `@`/userinfo 且错误不回显原串）；HTTP CONNECT（Basic、16 KiB 响应头上限、非 200 中文错误、407 结构化认证）；SOCKS5（无认证 0x00 / 用户名密码 0x02 子协商、ATYP 1/4/3、中文 reply code）；`HostConfig.proxy_url`/`proxy_auth_ref`、`GeneralConfig.ssh_proxy`/`ssh_proxy_auth_ref`；代理认证引用计入引用计数/删除阻止/凭证管理展示与校验；`proxy_connect_plan` 按“主机 proxy_url > general.ssh_proxy > 直连”和“主机 proxy_auth_ref > general.ssh_proxy_auth_ref”解析，缺失 ref 凭证给出中文错误；无 ref 时 `Modal::ProxyAuth`（`role=Proxy`，同时输入用户名+密码，仅存 `SessionCreds`，每 attempt 最多交互重试 1 次）；ProxyJump 仅跳板机走代理，目标 `proxy_url` 忽略并状态栏提示；`--proxy` CLI 留 R9 并文档说明；代理 URL/秘密不进入日志、错误或配置 |
+| R2 保活/超时/重连 | `build_client_config` 映射：`keepalive_interval_secs=0` → 关闭保活 + `inactivity_timeout=600s`；开启 → `keepalive_interval=Some` + `keepalive_max_misses.max(1)` + 无空闲超时（README 写明 russh `alive_timeouts > keepalive_max`，即 N 表示第 N+1 次超时）；`KeepaliveTimeout`/`InactivityTimeout` 经 `ClientHandler::disconnected` 映射；连接超时只覆盖网络/代理/握手，不限制凭据等待；`GeneralConfig.auto_reconnect`/`auto_reconnect_max_attempts`（0 关闭，1 最多重试 1 次）及校验；不可重试分类（认证/主机密钥/代理/配置/取消）；可取消 2 秒定时器 `AppEvent::ReconnectDue`、`Reconnecting`、同 SessionId attempt+1、清空终端/保留占位、耗尽落 `Failed` 保留最后错误；`X`/`w`/退出不自动重连并取消定时任务；手动 `R` 重置自动计数并 attempt+1（Live 先有界关闭）；自动重连仅复用 `SessionCreds`（密码/私钥口令/跳板/代理），缺失时重新发 `CredentialRequest`，不静默读取未选择过的 vault 密码；重连成功 SFTP 重载与转发重启预留钩子 |
+| R3 会话栏/会话管理 | `GeneralConfig.session_bar`（默认 true）；顶部菜单条下方 1 行会话栏（无记录、关闭配置或总高度 < 8 行自动隐藏）；chip `[n] name 符号 ✕` 按状态区分颜色与符号、活动高亮；宽度不足先保证活动 chip 可见，其余截断 `…`/省略；`Layout.session_chips`（chip 主体 + `close_rect`）随 resize 重算；鼠标单击 chip 切换（含非 Live 占位）、点 `✕` 或右键/Ctrl+左键“关闭会话”等价 `w`；命令模式 `1`–`9` 选第 N 条（keymap/help/keybar，IntentId `select_session`），终端模式数字照常发远端；`[`/`]` 保留并复用切换逻辑；`w` 对 Pending/Authenticating/Connected/Reconnecting 先确认，Failed/Disconnected 直接移除；确认后主循环有界关闭并清理记录/终端/任务/凭据请求/SFTP 单例、clamp active；切换显示对应记录终端或占位；SFTP 仅活动 Live 可用（非 Live 隐藏/禁用/焦点回终端，返回 Live 重载）；状态栏主机/状态/目录跟随活动记录；Session 菜单增加“关闭会话”；退出确认统计 Pending/Authenticating/Connected/Reconnecting |
+| 额外修复 | `Cargo.toml` 删除与 `repository` 重复的 `homepage` 字段；`cargo build` / clippy 无 manifest warning |
+
+### 15.2 测试套件计数（实跑）
+
+| 套件 | 数量 | 说明 |
+| --- | --- | --- |
+| `cargo test --lib` | **230** | 阶段 0 的 192 + 38（代理解析/校验/引用、跳板校验与导入、keepalive 映射/断开原因/自动重连状态、会话栏/数字切换/关闭确认、退出确认口径等） |
+| `cargo test --bin wtui` | **14** | 阶段 0 的 5 + 9（跳板、代理忽略警告、重连定时器/取消/恢复状态、手动 R 重置计数、不静默加载 vault 密码、关闭清理/确认/循环切换） |
+| `tests/jump_integration.rs` | **3** | 双 sshd 经跳板执行命令 + 双 TOFU 持久化 + 句柄存活；跳板密码 `role=Jump` 提示；跳板指纹不匹配角色/名称 |
+| `tests/proxy_integration.rs` | **6** | 模拟 HTTP CONNECT/SOCKS5：经代理连真实 sshd；Basic/407 交互重试一次/取消/不循环；非 200、大响应头、超时；SOCKS5 无认证/用户密码/错误码/域名；ProxyJump 仅跳板机走代理并忽略目标代理；userinfo 拒绝脱敏与 App 计划优先级 |
+| `tests/keepalive_integration.rs` | **4** | 真实 sshd 短保活（1s×2）不误断；连接超时不误杀密码凭据等待；加密私钥口令凭据请求且不被超时中止；自动重连状态流转到 Connected、重置自动计数并复用新会话 |
+| `tests/ssh_integration.rs` | **8** | 迁移新字段并保留既有覆盖（key 认证/resize/TOFU/GuardedStream 超时取消/事件模型） |
+| `tests/sftp_integration.rs` | **2** | 保留既有 SFTP 上传/下载/目录操作 |
+| `tests/password_prompt.rs` | **6** | 保留既有密码认证/凭据请求/命名凭证与随机 TestUser |
+| `tests/ui_tests.rs` | **39** | 阶段 0 的 34 + 5：会话栏显隐/高度/resize；符号颜色/活动高亮/截断/活动优先；鼠标点击切换与 ✕ 关闭/右键关闭；非 Live 隐藏 SFTP 与返回 Live 重载动作；切换显示各自终端/占位；终端模式数字转发 |
+| `tests/mouse_menu.rs` | **37** | 阶段 0 的 35 + 2：跳板机选择框鼠标操作；代理认证模态框鼠标输入/提交/取消；菜单项计数更新（Session 4 项 + SessionContext 1 项） |
+| **合计** | **349** | 原有测试全部保留通过；另有 doc-test 0 个 |
+
+### 15.3 新增 / 更新测试明细
+
+* **`src/proxy.rs`（4）**：`parse_http_socks_and_default_ports`、`parse_rejects_userinfo_without_echoing_secret`、`parse_rejects_bad_schemes_ports_paths_and_bare_ipv6`、`proxy_auth_debug_masks_password`。
+* **`src/config.rs`（+5）**：`proxy_jump_validation_rejects_self_missing_cycle_and_multi_hop`、`proxy_jump_roundtrips_and_is_part_of_equality`、`proxy_config_fields_roundtrip_and_equality`、`auto_reconnect_config_defaults_roundtrip_and_validation`、`session_bar_default_true_and_roundtrip`。
+* **`src/ssh_config.rs`（+6）**：`parse_reads_proxy_jump_and_proxy_command`、`import_single_jump_with_explicit_user_host_port_creates_jump_host`、`import_jump_alias_resolves_hostname_port_user_and_dedupes`、`import_does_not_overwrite_existing_proxy_jump`、`import_jump_none_leaves_proxy_jump_empty`、`import_skips_multi_hop_and_proxy_command_with_report`；并扩展多模式/通配符用例。
+* **`src/ssh.rs`（+3 及相关适配）**：`keepalive_client_config_mapping`、`failure_auto_reconnectable_classification`、`handler_disconnect_maps_keepalive_and_inactivity_timeouts`。
+* **`src/app.rs`（+14 及适配）**：跳板选择与保存校验、`jump_credential_prompt_title_and_storage_use_jump_role`、代理草稿/userinfo 校验、`proxy_auth_modal_enters_username_password_and_stores_only_in_session_creds`、`proxy_auth_modal_cancel_replies_none_and_submit_stores_session_creds`、`proxy_plan_priority_auth_ref_and_session_creds`、`proxy_auth_ref_counts_toward_ref_count_and_blocks_delete`、`host_editor_proxy_credential_chooser_sets_proxy_auth_ref`、`auto_reconnect_schedules_retries_and_exhausts`、`auto_reconnect_disabled_zero_or_non_retryable_fails_without_retry`、`auto_reconnect_records_sftp_reload_and_clears_sftp_panel`、`digit_keys_select_nth_session_in_command_mode`、`close_session_key_confirms_active_states_and_directly_removes_terminal_states`、`session_menu_and_chip_context_menu_request_close_for_target`、`switch_to_non_live_clears_sftp_singleton_and_moves_focus_to_terminal`、`quit_confirmation_counts_only_active_task_states`，以及凭据队列多请求/取消测试。
+* **`src/keymap.rs`（+1）**：`digit_session_binding_is_in_keybar_help_and_matches_1_to_9`。
+* **`src/main.rs`（+9）**：`import_ssh_config_with_jump_creates_jump_entry_and_saves`、`do_connect_warns_when_target_proxy_url_is_ignored_with_jump`、`auto_reconnect_timer_sends_due_event_and_can_be_aborted`、`reconnect_due_starts_new_attempt_and_resets_state`、`disconnect_and_manual_reconnect_cancel_timer_and_reset_auto_counter`、`do_connect_does_not_auto_load_vault_password_for_reconnect`、`close_session_by_id_aborts_tasks_cleans_sftp_and_clamps_active`、`confirm_close_session_action_removes_record`、`switch_active_session_cycles_and_wraps`。
+* **集成测试**：见 15.2 三个新文件；`tests/ssh_integration.rs` / `password_prompt.rs` / `ui_tests.rs` / `jump_integration.rs` / `proxy_integration.rs` / `keepalive_integration.rs` 中的测试密码均为一次性随机值或临时密钥，不打印秘密。
+* **`scripts/pty_smoke.py`**：新增 PASS-2d（连接后会话栏显示 `[1] smokehost`）与 PASS-3b（活动会话按 `w` 弹出关闭确认，Esc 取消后仍可 `q` 退出）。
+
+### 15.4 阶段 1 验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **349 passed / 0 failed**（230 lib + 14 bin + 3 jump + 4 keepalive + 37 mouse + 6 password + 6 proxy + 2 sftp + 8 ssh + 39 ui + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过（输出为空） |
+| 发布构建 | `cargo build --release` | ✅ 通过（无警告） |
+| PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 通过：PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3b/4（临时 HOME/XDG_CONFIG_HOME 与 `--config/--vault` 隔离） |
+
+### 15.5 与方案的差异 / 遗留
+
+1. **`--proxy` CLI 选项未实现**：按路线图属 R9 CLI 模式；当前代理仅通过 `host.proxy_url` / `general.ssh_proxy` 配置，README/配置注释已写明。
+2. **ProxyJump 仅单跳**：不支持链式多跳；`~/.ssh/config` 多跳/嵌套/ProxyCommand 跳过并报告。`HostKeyMismatch` 新增 `name: Option<String>`（跳板不匹配显示名称）；`HostDraft`/主机编辑器新增代理 URL/代理凭证/跳板三个字段（共 11 字段）。
+3. **代理握手**：HTTP 仅 CONNECT + Basic，响应头最大 16 KiB；`socks5://` 与 `socks5h://` 都按域名交代理远端解析（不做本地 DNS 特例）；无 `proxy_auth_ref` 时每个尝试最多交互重试 1 次；代理凭据只存内存 `SessionCreds`，不落盘。
+4. **keepalive 语义**：按 russh 实现 `alive_timeouts > keepalive_max`，`keepalive_max_misses=N` 表示第 N+1 次未响应才超时（README 已写明）；`interval=0` 时关闭保活并使用 600 秒 `inactivity_timeout`。
+5. **自动重连**：固定 2 秒延迟、不指数退避；仅复用 `SessionCreds`，缺失时重新弹凭据请求，不自动读取未选择过的 vault 密码；SFTP 重连恢复沿用单例面板（重连前可见则 Ready 后重新打开）；`on_session_reconnected_hooks` 为 R4 转发预留空钩子。
+6. **R3 SFTP 单例**：阶段 1 未实现 §7.2 的每会话 `SftpRuntime`（属 R5）；切换会话清理旧面板，返回 Live 且此前开启时重载（回 home 重新列目录），非 Live 时 SFTP 隐藏/禁用并收回焦点；关闭会话清理面板与客户端。
+7. **会话栏**：`Layout.session_bar` 为 `Option<Rect>`，`Layout.session_chips: Vec<SessionChipHit>`（`session_id/index/rect/close_rect`）；宽度不足时活动 chip 始终保留（可能重排到最左），其余按顺序截断/省略，行尾有空余列时绘制 `…`。
+8. **主程序状态**：`close_session_by_id` / `switch_active_session` 帮助函数在 `main.rs`（含真实 SFTP 重载异步流程）；`ConfirmAction::CloseSession(SessionId)` 与 `Action::CloseSession { session }` 统一走有界关闭 + 清理流程。

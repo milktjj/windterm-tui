@@ -320,3 +320,33 @@ async fn server_channel_open_forwarded_tcpip(&mut self, channel: Channel<Msg>, c
 4. `HostConfig.last_connected_at` 已在阶段 0 加入并参与同一次配置保存（相等比较忽略）；`GeneralConfig` 的保活字段已加入但保活/自动重连行为留到 R2。
 5. `IntentId` 仅覆盖命令模式 intents；模态/菜单/终端模式 intent 无 `IntentId`、不可覆盖；`[keybindings]` 配置解析/UI 留到 R8。
 6. 平台提示：`cargo check` 对 `Cargo.toml` 的 `package.homepage` 与 `repository` 重复仍有既有 manifest warning（非 clippy warning，`clippy --all-targets -- -D warnings` 通过）。
+
+---
+
+## 9. 阶段 1 实现记录（2026-12-18）
+
+阶段 1 按顺序实现 R1 → R14 → R2 → R3（每项独立 commit），不含阶段 2+ 功能；完整测试报告见 `docs/TEST_REPORT.md` §15。
+
+| 顺序 | Commit | 条目 |
+| --- | --- | --- |
+| 0 | `faff4ee` | 额外修复：删除 `Cargo.toml` 与 `repository` 重复的 `homepage` 字段，消除 cargo manifest 警告 |
+| 1 | `dd9b358` | R1 跳板机 ProxyJump 与 `~/.ssh/config` 增强导入 |
+| 2 | `552632a` | R14 HTTP/SOCKS5 代理与代理凭据管理 |
+| 3 | `db61ac9` | R2 连接超时、保活映射、自动重连与凭据复用 |
+| 4 | `12d3762` | R3 可见会话栏与会话管理 |
+
+**已实现要点**
+
+- **R1**：`HostConfig.proxy_jump` 校验/解析（自引用、缺失、循环、多跳中文错误）；主机编辑器“跳板机”字段与键盘/鼠标选择框；`JumpConnect`/`JumpHandle`、`direct-tcpip` 通道、跳板与目标共用连接核心、`role=Jump` 凭据请求标题“跳板机 <name>”；跳板句柄随会话存活、失败/关闭/重连清理；两跳各自按 `host:port` TOFU 持久化，跳板指纹不匹配带角色与名称；`~/.ssh/config` 支持 Host 多模式/通配符、HostName/Port/User/IdentityFile/ProxyJump/ProxyCommand，单跳 `user@host[:port]`/别名解析/`none`，按 host+port+user 创建或复用跳板机（`AuthKind::KeyOrPassword`），不覆盖已有 `proxy_jump`，跳过并报告多跳/嵌套/ProxyCommand，导入保存配置。
+- **R14**：`src/proxy.rs` 严格解析 `http://`（默认 80）/`socks5://` 与 `socks5h://`（默认 1080，域名远端解析），IPv6 `[::]`，任何 `@`/userinfo 直接拒绝且不回显；HTTP CONNECT Basic、16 KiB 响应头上限、非 200 中文错误、407 结构化认证；SOCKS5 无认证/用户名密码子协商与中文 reply code；`proxy_url`/`proxy_auth_ref`、`general.ssh_proxy`/`ssh_proxy_auth_ref`，引用计数/删除阻止/凭证管理展示/保存校验；按跳解析“主机 proxy_url > general.ssh_proxy > 直连”和“主机 proxy_auth_ref > general.ssh_proxy_auth_ref”；无 ref 时 `role=Proxy` 交互模态框同时输入用户名+密码，仅存 `SessionCreds`，每 attempt 最多交互重试 1 次；ProxyJump 仅跳板机走代理，目标 `proxy_url` 忽略并警告；秘密/URL 不进入日志、错误、状态栏、配置。
+- **R2**：`connect_timeout_secs` 仅覆盖 TCP/代理/握手，不限制凭据等待；keepalive 映射（`interval=0` 关闭并使用 600s 空闲超时；开启按 russh `alive_timeouts > keepalive_max`，README 写明 N 即第 N+1 次）；`KeepaliveTimeout`/`InactivityTimeout` 经 `ClientHandler::disconnected` 映射；`auto_reconnect`/`auto_reconnect_max_attempts`（0 关，1 最多一次），不可重试分类，2 秒可取消定时器、`Reconnecting`、同 SessionId attempt+1、空终端占位、耗尽 `Failed` 保留最后错误；`X`/`w`/退出不自动重连；手动 `R` 重置自动计数；自动重连仅复用 `SessionCreds`，缺失时重新提示凭据，不静默加载未选择过的 vault 密码；SFTP 重载与转发重启空钩子。
+- **R3**：`GeneralConfig.session_bar` 默认 true；会话栏在菜单条下方 1 行、无记录/关闭/<8 行隐藏；chip 按状态颜色/符号、活动高亮、宽度不足保证活动 chip 可见并截断 `…`；`Layout.session_chips`（chip/关闭 `✕`）resize 重算；鼠标点击 chip 切换（含非 Live 占位）、`✕`/右键“关闭会话”= `w`；命令模式 `1`–`9`（keymap/help/keybar，`select_session` IntentId）与 `[`/`]`，终端模式数字发远端；`w` 对 Pending/Authenticating/Connected/Reconnecting 确认、Failed/Disconnected 直接移除，确认后清理记录/终端/任务/凭据请求/SFTP 单例并 clamp active；SFTP 仅活动 Live 可用（非 Live 隐藏/禁用、焦点回终端，返回 Live 重载）；状态栏主机/状态/目录跟随活动记录；Session 菜单加“关闭会话”；退出确认统计 Pending/Authenticating/Connected/Reconnecting。
+
+**实现差异 / 遗留（详见 `docs/TEST_REPORT.md` §15.5）**
+
+1. `--proxy` 全局 CLI 选项按路线图留到 R9；当前仅通过 `host.proxy_url` / `general.ssh_proxy` 配置。
+2. ProxyJump 仅支持单跳；多跳/嵌套/`ProxyCommand` 在导入时跳过并报告。`HostKeyMismatch` 增加 `name: Option<String>`（跳板不匹配显示名称）；主机编辑器新增跳板机、代理 URL、代理凭证字段（共 11 字段）。
+3. HTTP 代理仅 CONNECT + Basic（响应头上限 16 KiB）；`socks5://` 与 `socks5h://` 均由代理远端解析域名；交互代理认证每 attempt 最多 1 次，不持久化代理凭据。
+4. 自动重连固定 2 秒可取消延迟、无指数退避；只复用 `SessionCreds`，缺失凭据重新提示。
+5. SFTP 仍为单例面板（每会话 `SftpRuntime` 属 R5）：切换清理并在返回 Live 时重载（回 home），关闭清理单例；重启转发钩子 `on_session_reconnected_hooks` 为空，等 R4 接入。
+6. `Layout.session_bar: Option<Rect>`、`Layout.session_chips: Vec<SessionChipHit>`（`session_id/index/rect/close_rect`）；窄宽度时活动 chip 始终保留（可能重排到最左），其余按序截断/省略，行尾有余列时绘制 `…`。

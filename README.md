@@ -161,12 +161,28 @@ scroll_line_keys = ["alt+up", "alt+down"]
 # 是否把上面的回滚键同时发给远端（false = 只在本地回滚）。
 send_scrollback_to_remote = false
 
-# 连接超时（秒，仅 TCP 建连 / SSH 握手；≥1，默认 15）。
+# 连接超时（秒，仅 TCP 建连 / 代理 / SSH 握手；不限制凭据等待；≥1，默认 15）。
 connect_timeout_secs = 15
 
-# 保活参数（默认值 30 / 3；阶段 0 仅保存字段，保活行为在 R2 启用）。
+# 保活参数（默认值 30 / 3）：
+# - keepalive_interval_secs > 0：每隔该秒数发送保活，连续未响应次数达到 keepalive_max_misses 后再
+#   一次未响应才判定 KeepaliveTimeout（russh 的阈值是 alive_timeouts > keepalive_max，即 N 对应第 N+1 次超时）；
+# - keepalive_interval_secs = 0：关闭保活，改用 600 秒无数据空闲超时（InactivityTimeout）。
 keepalive_interval_secs = 30
 keepalive_max_misses = 3
+
+# 非用户主动断开时是否自动重连（默认 false）；最多自动重连次数（0=不自动重连，1=最多重试 1 次）。
+auto_reconnect = false
+auto_reconnect_max_attempts = 1
+
+# 顶部会话栏（默认 true；高度 < 8 行时自动隐藏）。
+session_bar = true
+
+# 全局默认 SSH 代理（仅影响直接拨号的那一跳；不含 userinfo；支持 http:// / socks5:// / socks5h://）。
+# 优先级：主机 proxy_url > general.ssh_proxy > 直连。ProxyJump 场景下仅跳板机使用代理，目标 proxy_url 被忽略并提示。
+ssh_proxy = ""
+# 全局代理认证使用的命名凭证 id（主机 proxy_auth_ref 优先）；也可留空在连接时交互输入用户名+密码。
+# ssh_proxy_auth_ref = "proxy-cred"
 
 [known_hosts]
 "10.0.0.1:22" = "SHA256:xxxxxx"
@@ -182,7 +198,47 @@ private_key_path = "~/.ssh/id_ed25519"
 credential_ref = "cred-prod"      # 凭据库中的命名凭证 id（旧配置里可以是 host id 旧条目）
 # key_passphrase_ref = "alpha"    # 旧式私钥口令引用仍兼容；新模型可把 key_passphrase 放进凭证
 note = "生产机"
+# 跳板机（指向另一台主机配置的 id；单跳，不能自引用/循环/嵌套；填写后可经跳板机 direct-tcpip 连接）
+# proxy_jump = "jump-host"
+# 该主机直连时使用的代理 URL（不含 @/userinfo：http://host:8080、socks5://host:1080、socks5h://host:1080）
+# proxy_url = "socks5h://127.0.0.1:1080"
+# 代理认证命名凭证 id（优先于 general.ssh_proxy_auth_ref；纳入凭证引用计数与删除阻止）
+# proxy_auth_ref = "proxy-cred"
 ```
+
+#### 跳板机（ProxyJump）与 SSH 代理
+
+* **跳板机**：主机编辑器新增「跳板机」字段（Enter/点击打开选择框，可选「无」或已有主机，键盘/鼠标均可）；
+  连接时校验自引用、找不到目标、循环与多跳（嵌套跳板），均为中文错误。跳板机使用与目标相同的连接核心与凭据请求
+  （`role=Jump`，提示标题为“跳板机 <名称>”）；跳板连接成功后保持句柄存活于会话记录，失败/关闭/重连时清理。
+  两跳的主机密钥均按 `host:port` 做 TOFU 并分别写入 `[known_hosts]`；跳板指纹不一致时错误标明“跳板机 <名称>”。
+* **`~/.ssh/config` 增强导入**：支持 `Host` 多模式与通配符（通配模式跳过）、`HostName`/`Port`/`User`/`IdentityFile`/
+  `ProxyJump`/`ProxyCommand`；`ProxyJump` 支持单跳 `user@host[:port]` 与别名引用（解析别名主机的 HostName/Port/User），
+  `none` 不设置跳板；按 host+port+user 自动创建或复用跳板机条目（`AuthKind::KeyOrPassword`，导入摘要报告新建/复用/跳过）。
+  已有主机的 `proxy_jump` 不会被覆盖；多跳 `a,b`、嵌套跳板与 `ProxyCommand` 条目会跳过并在状态栏摘要报告。
+* **HTTP / SOCKS5 代理**：`proxy_url` 解析严格禁止 userinfo（任何 `@` 均报错且不回显敏感原串）；
+  `http://` 默认端口 80（HTTP CONNECT，Basic 认证，响应头上限 16 KiB），`socks5://` 与 `socks5h://` 默认端口 1080
+  （均按域名交给代理解析）。不支持 CONNECT 的 HTTP 代理或非 200 状态返回中文错误；HTTP 407 / SOCKS5 认证失败为
+  结构化“需要认证”，每次连接尝试最多交互重试 1 次（`role=Proxy`，同时输入用户名+密码，仅存 `SessionCreds` 内存），
+  再失败报代理错误不循环。代理认证来源优先级：主机 `proxy_auth_ref` > `general.ssh_proxy_auth_ref`；
+  配置了 ref 但凭证缺失/无密码时直接报中文错误，不会弹出交互框。代理 URL 与认证秘密不进入日志/错误/状态栏/配置。
+* **代理与跳板组合**：仅跳板机那一跳可按“主机 proxy_url > general.ssh_proxy > 直连”使用代理；目标经跳板机的
+  direct-tcpip 通道连接，不使用目标的 `proxy_url`，若目标配置了代理会在状态栏提示已忽略。`--proxy` CLI 选项留到 R9。
+
+#### 保活、连接超时与自动重连
+
+* **连接超时**：`connect_timeout_secs` 仅作用于 TCP 建连、代理握手与 SSH 握手/认证前的网络阶段，**不限制凭据等待**
+  （弹出密码/私钥口令/代理认证框后可以等待任意久，回答后继续）。
+* **保活与空闲超时**：见上方配置注释；服务端无响应触发 `KeepaliveTimeout`，关闭保活后 600 秒无任何数据触发
+  `InactivityTimeout`；两者与远端关闭/网络错误通过统一断开事件区分，中文状态栏显示原因。
+* **自动重连**：`auto_reconnect=true` 且 `auto_reconnect_max_attempts>0` 时，非用户主动（`X`/`w`/退出）、
+  且不属于认证失败/主机密钥不一致/代理或配置错误/主动取消的可重试断开，会在 2 秒可取消延迟后以**同一 SessionId、
+  attempt+1** 自动重连：进入 `Reconnecting` 状态、清空旧终端并在成功前显示占位、失败重试耗尽后落 `Failed` 并保留
+  最后错误。手动 `R` 重置自动重连计数并 attempt+1；`X`/关闭会话/退出不触发自动重连，并取消待执行的延迟任务。
+* **凭据复用边界**：自动重连只复用该会话 `SessionCreds` 内存里已有的密码/私钥口令/代理凭据；缺失时重新发出
+  `CredentialRequest` 提示用户（密码或私钥口令），**绝不静默读取未选择过的凭据库密码**。重新连接成功后会按需恢复
+  SFTP 面板（重连前处于打开状态时）并预留端口转发重启钩子（转发引擎属 R4）。
+
 
 ### 按键配置语法
 
@@ -224,15 +280,16 @@ note = "生产机"
 | 区域 | 说明 |
 | --- | --- |
 | 顶部菜单条 | 屏幕顶部 1 行可点击菜单：**会话 / 主机 / 视图 / 帮助**。单击展开下拉菜单（覆盖层，不破坏底层内容），支持方向键 + Enter 与 Esc 关闭 |
-| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状）。支持**鼠标拖选文本**（选区高亮） |
+| 会话栏 | 位于顶部菜单条下方 1 行（`session_bar=true` 且至少 1 条会话记录才显示；总高度 < 8 行时自动隐藏）。每条记录一个 chip `[编号] 名称 状态符号 ✕`，按状态显示不同颜色与符号（Pending `◌` 黄 / Authenticating `…` 蓝 / Connected `●` 绿 / Reconnecting `↻` 品红 / Disconnected `○` 灰 / Failed `!` 红），当前活动 chip 高亮；宽度不足时优先保证活动 chip 可见，其余截断为 `…` 或省略。单击 chip 切换会话，单击 `✕` 或右键“关闭会话”等价于 `w`；命中矩形记录在 `Layout.session_chips`（含 chip 主体与 `✕`），resize 后重算 |
+| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状）。切换记录时显示对应记录的终端内容或状态占位（连接中/等待认证/重连中/已断开/失败）。支持**鼠标拖选文本**（选区高亮） |
 | 右侧侧栏 | 主机列表。`●` 表示该主机已有活动会话。命令模式按 `b` 折叠/展开；获得焦点时标题显示 `▶ 主机` 且边框高亮；**右键 / Ctrl+左键**打开上下文菜单；按 `/` 过滤时标题显示 `过滤: 词 (匹配数/总数)`，无匹配显示“无匹配项” |
-| SFTP 面板 | 位于终端区下方，命令模式按 `s` 开关。与终端**复用同一条 SSH 连接**（另开 `sftp` 子系统通道）；获得焦点时标题显示 `▶ SFTP` 且边框高亮；行上**右键 / Ctrl+左键**打开上下文菜单；按 `/` 过滤时标题显示 `过滤: 词 (匹配数/总数)` |
+| SFTP 面板 | 位于终端区下方，命令模式按 `s` 开关。**仅当前活动会话处于 Live（Connected）时可用**；切到非 Live 会话时隐藏并禁用（`s` 略暗、焦点收回终端，旧单例清理），返回 Live 且此前开启时自动重载。与终端**复用同一条 SSH 连接**（另开 `sftp` 子系统通道）；获得焦点时标题显示 `▶ SFTP` 且边框高亮；行上**右键 / Ctrl+左键**打开上下文菜单；按 `/` 过滤时标题显示 `过滤: 词 (匹配数/总数)` |
 | 动态快捷键提示栏（key bar） | 位于状态栏上方 1 行，由单一的 `Line` / `Paragraph` 整行绘制并统一背景色 `Rgb(30,30,38)`（略亮于状态栏的同色系）。内容来自**单一按键绑定表**，随上下文动态变化：命令模式按焦点（终端 / 侧栏 / SFTP）、终端模式（Esc / 回滚键 / 复制粘贴）、过滤输入、菜单、各类模态框；不可用项（如无活动会话时的 `R`/`X`）略暗显示；宽度 ≤80 列只保留高优先级项，任意宽度超出时按 Unicode 显示宽度截断并加 `…` |
-| 状态栏 | 当前主机 / 连接状态 / 当前目录 / **焦点面板** / **键盘模式（命令 / 终端）** / 最近一条消息 / 快捷键提示（`?=帮助 b=侧栏 s=SFTP q=退出`）。整条状态栏由同一个 `Line` / `Paragraph` 一次绘制：固定字段与最近消息在左，右侧快捷键提示用填充空格顶到最右，整行统一背景色 `Rgb(24,24,24)` 连续填满（无分块、无缺口、不换行不溢出）。临时消息会自动过期消失（Info/Success 约 4 秒，Error 约 8 秒），重复触发只重新计时；宽度 >90 列才显示右侧提示（空间足够用完整提示，否则退化为 `?=帮助`），消息按剩余 Unicode 显示宽度截断并加 `…` |
+| 状态栏 | **当前活动会话**的主机 / 连接状态 / SFTP 当前目录（仅当面板属于活动 Live 会话，否则 `-`）/ **焦点面板** / **键盘模式（命令 / 终端）** / 最近一条消息 / 快捷键提示（`?=帮助 b=侧栏 s=SFTP q=退出`）。整条状态栏由同一个 `Line` / `Paragraph` 一次绘制：固定字段与最近消息在左，右侧快捷键提示用填充空格顶到最右，整行统一背景色 `Rgb(24,24,24)` 连续填满（无分块、无缺口、不换行不溢出）。临时消息会自动过期消失（Info/Success 约 4 秒，Error 约 8 秒），重复触发只重新计时；宽度 >90 列才显示右侧提示（空间足够用完整提示，否则退化为 `?=帮助`），消息按剩余 Unicode 显示宽度截断并加 `…` |
 | 模态框 | 主密码、密码选择列表、**凭证管理 / 凭证编辑 / 主机凭证选择**、主机编辑、确认框、文本输入、帮助（可滚动并显示位置）；主要按钮与列表行可点击（见 4.8） |
 
-**界面行数说明**：正常尺寸（宽 ≥10、高 ≥3）屏幕自上而下为 **顶部菜单条 1 行 + 主体区域 + 动态快捷键提示栏 1 行 + 状态栏 1 行**，
-即底部固定占用 2 行；主体高度 = 总行数 − 3（菜单 1 + 提示栏 1 + 状态栏 1）。终端、侧栏、SFTP 均绘制在主体区域内，
+**界面行数说明**：正常尺寸（宽 ≥10、高 ≥3）屏幕自上而下为 **顶部菜单条 1 行 +（会话栏 1 行，显示时）+ 主体区域 + 动态快捷键提示栏 1 行 + 状态栏 1 行**，
+即底部固定占用 2 行；会话栏显示时主体高度 = 总行数 − 4，否则为总行数 − 3（菜单 1 + 提示栏 1 + 状态栏 1）。终端、侧栏、SFTP 均绘制在主体区域内，
 SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡；鼠标命中矩形（`Layout.terminal/sidebar/sftp/host_rows/sftp_rows`）
 按同一布局每帧计算，resize 后自动重算。
 
@@ -257,10 +314,11 @@ SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡�
 | `s` | 显示 / 隐藏 SFTP 浏览器 |
 | `R` | 重连当前会话（对已断开 / 失败记录新建 attempt 并清空终端） |
 | `X` | 断开当前会话（保留记录与只读终端内容，状态栏显示断开原因） |
-| `w` | 关闭当前会话（移除记录并清理任务 / SFTP 面板） |
+| `w` | 关闭当前会话：`Pending / Authenticating / Connected / Reconnecting` 先弹出确认框，`Failed / Disconnected` 直接移除；清理任务、凭据请求、终端与 SFTP 单例并校正活动会话 |
 | `I` | 导入 `~/.ssh/config`（成功后保存配置） |
 | `C` | 打开**凭证管理**（新建 / 编辑 / 重命名 / 删除凭证） |
-| `[` / `]` | 上一个 / 下一个会话 |
+| `[` / `]` | 循环切换到上一个 / 下一个会话记录 |
+| `1`–`9` | 直接切到第 N 条会话记录（超出记录数时状态栏提示；终端模式下数字照常发给远端） |
 | `Esc` | 向当前会话发送原始 ESC 字节 `0x1b` |
 | `Tab` / `Shift+Tab`、`h` / `l`、`←` / `→` | 在所有可见面板间切换焦点（隐藏面板跳过） |
 | `i` / `Enter` | 进入终端模式（`Enter` 的含义随焦点而定，见 4.2） |
@@ -315,14 +373,15 @@ SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡�
 
 | 按键 | 功能 |
 | --- | --- |
-| `?` `q` `b` `s` `R` `X` `I` `C` | 全局单键：帮助 / 退出 / 侧栏开关 / SFTP 开关 / 重连 / 断开 / 导入 `~/.ssh/config` / 凭证管理 |
+| `?` `q` `b` `s` `R` `X` `w` `I` `C` | 全局单键：帮助 / 退出 / 侧栏开关 / SFTP 开关（仅活动 Live 可用）/ 重连 / 断开 / 关闭会话 / 导入 `~/.ssh/config` / 凭证管理 |
 | `h` / `←`、`l` / `→` | 在可见面板间移动焦点（上一个 / 下一个；有 SFTP 时也参与循环）。**例外**：SFTP 焦点下 `h` 保留为“隐藏文件开关”，可用 `←` / `Tab` / `Shift+Tab` 离开 SFTP |
 | `j` / `k` | 侧栏主机列表、SFTP 列表上下移动选中项；焦点在终端时做本地回滚行（`k` 向上 / `j` 向下） |
 | `g` / `G` | 列表跳到顶 / 底；终端焦点时回滚到最早 / 最新输出 |
 | `i` | 进入**终端模式**（并把焦点移到终端） |
 | `Enter` | 焦点在终端：进入终端模式；焦点在侧栏：连接选中主机并进入终端模式；焦点在 SFTP：进入目录 / 下载 |
 | `Esc` | 向当前活动会话发送**原始 ESC 字节 `0x1b`**（方便退出远端 vim 的 insert 等）；没有会话时无操作 |
-| `[` / `]` | 上一个 / 下一个会话 |
+| `[` / `]` | 循环切换到上一个 / 下一个会话记录 |
+| `1`–`9` | 直接切到第 N 条会话记录（超出记录数时状态栏提示；终端模式下数字照常发给远端） |
 | `Tab` / `Shift+Tab` | 在所有可见面板间正向 / 反向循环焦点（命令模式下 `Tab` 不发给远端） |
 | `a` / `e` / `d` / `p` / `P` | 焦点在侧栏时：新增 / 编辑 / 删除主机 / 编辑绑定凭证或新建登录凭证 / 设置私钥口令 |
 | `/` | 焦点在侧栏或 SFTP 时开启列表过滤；终端焦点不支持过滤（状态栏短提示，不开启输入） |
@@ -337,7 +396,7 @@ SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡�
 
 | 按键 | 功能 |
 | --- | --- |
-| 普通字符 / `Ctrl+字母` / `Alt+键` / 方向键 / 功能键 | 按 VT 规则编码发送（方向键遵循远端 application cursor mode） |
+| 普通字符 / `Ctrl+字母` / `Alt+键` / 方向键 / 功能键 | 按 VT 规则编码发送（方向键遵循远端 application cursor mode）；数字 `1`–`9`、`w`、`[`/`]` 等也作为普通输入发给远端，不触发命令模式 |
 | `Enter` `Tab` `Backspace` `End` `Insert` `Delete` `F1`–`F12` | 编码后发送给远端（**`Tab` 是真实 Tab**，用于 shell 补全等） |
 | `Ctrl+O` | 就是普通的 `Ctrl+O`（`0x0f`），原样发给远端（不再是 leader 前缀） |
 | `Esc` | **只退出回命令模式，不发给远端** |
@@ -472,7 +531,7 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 
 | 菜单 | 菜单项 |
 | --- | --- |
-| **会话** | 重连、断开、退出 |
+| **会话** | 重连、断开、**关闭会话**、退出 |
 | **主机** | 新建、编辑、删除、导入 `~/.ssh/config`、**凭证管理…**、设置登录密码、设置私钥口令 |
 | **视图** | 显示/隐藏主机侧栏、显示/隐藏 SFTP、切换焦点 |
 | **帮助** | 帮助/按键说明、关于 |
@@ -483,13 +542,14 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 * 键盘：菜单打开后 `↑`/`↓` 选择菜单项、`←`/`→` 在顶部菜单间切换、`Enter` 执行、`Esc` 关闭。
 * 菜单是**覆盖层**：用 ratatui `Clear` 清背景并画边框，弹在终端 / 侧栏之上而不破坏底层内容。
 * 每一帧计算并记录菜单条与菜单项的命中矩形（`Layout.menu_bar_items` / `Layout.menu_items`），**终端 resize 后下一帧会按新尺寸重新计算**。
-* 菜单操作与命令模式单键（`? q b s R X I C` 及侧栏 `a/e/d/p/P`）互不冲突；菜单打开时按键由菜单处理。
+* 菜单操作与命令模式单键（`? q b s R X w I C 1`–`9` 及侧栏 `a/e/d/p/P`）互不冲突；菜单打开时按键由菜单处理。
 
 #### 右键上下文菜单
 
 * **主机列表项右键**（或 Ctrl+左键）：连接、编辑、删除、设置登录密码、设置私钥口令、**复制地址**
   （把 `user@host:port` 复制到剪贴板，复用现有剪贴板后端；失败时在状态栏给出错误提示）。
 * **SFTP 文件列表项右键**（或 Ctrl+左键）：下载、上传（输入路径）、重命名、删除（确认）、新建目录、刷新、隐藏文件开关。
+* **会话栏 chip 右键**（或 Ctrl+左键）：**关闭会话**（等价于 `w`：活动/连接中先确认，Failed/Disconnected 直接关闭）。单击 chip 主体切换会话，单击 chip 右侧 `✕` 同样等价于关闭该会话。
 * 右键使用 crossterm 的 `MouseButton::Right`；上下文菜单同样是带边框的覆盖层，并记录每项矩形做命中测试。
 * 右键会先选中对应行：主机行更新 `selected_host`，SFTP 行更新面板选中项并把焦点切到 SFTP。
 * **外层终端截走右键时的替代入口**（如 macOS Terminal.app）：
@@ -558,8 +618,8 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 
 #### 退出确认
 
-* 当存在活动（存活会话）、连接中或待认证会话时，命令模式 `q` 与菜单 **会话 → 退出** 不立即退出，
-  而是弹出确认框 `当前有 N 个活动会话，确定退出？`；
+* 当存在 `Pending / Authenticating / Connected / Reconnecting`（活动任务）记录时，命令模式 `q` 与菜单 **会话 → 退出** 不立即退出，
+  而是弹出确认框 `当前有 N 个活动会话，确定退出？`（`Disconnected / Failed` 不计入）；
 * `Enter`/`y` 确认退出，`Esc`/`n`/「取消」按钮留在界面；确认框支持键盘与鼠标按钮点击，样式与现有确认框一致；
 * 没有这类会话时 `q` 仍立即退出；`Ctrl+C` 行为不变。
 
@@ -616,7 +676,14 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] **Vim 式模式**：默认命令模式（`h/l`/`j/k`/`g/G`/`i`/`Esc`/`[`/`]`/`Tab`），`i` 或 `Enter` 进入终端模式，终端模式 `Esc` 回命令模式、命令模式 `Esc` 向远端发原始 `0x1b`
 - [x] **统一焦点循环**：`Tab`/`Shift+Tab`、`h`/`l`、`←`/`→` 在所有可见面板间循环（隐藏面板跳过）
 - [x] **主机编辑修复**：`Ctrl+S` 编辑态可保存且不插入字符、保存校验与中文错误提示、保留凭据引用、新建后自动选中新主机
-- [x] 断开 / 重连 / 多会话切换（命令模式 `[` / `]`）
+- [x] 断开 / 重连 / 多会话切换（命令模式 `[` / `]`、`1`–`9`、会话栏鼠标点击）
+- [x] **可见会话栏**：状态颜色/符号、活动高亮、宽度不足保证活动 chip 可见并截断 `…`、`✕`/右键关闭会话；`Layout.session_chips` 随 resize 重算
+- [x] **会话关闭确认与清理**：`w`/`✕`/菜单对活动会话先确认，移除记录与任务/凭据请求/SFTP 单例并校正活动会话；退出确认统计 Pending/Authenticating/Connected/Reconnecting
+- [x] **跳板机 ProxyJump**：主机编辑器“跳板机”选择器、自引用/缺失/循环/多跳中文校验、`role=Jump` 凭据提示、direct-tcpip 通道、跳板句柄随会话存活与清理、两跳 TOFU 持久化与跳板主机密钥不匹配标识
+- [x] **`~/.ssh/config` 增强导入**：Host 多模式/通配符、HostName/Port/User/IdentityFile/ProxyJump/ProxyCommand、单跳 `user@host[:port]` 与别名解析、自动创建/复用跳板机、不覆盖已有 proxy_jump、跳过并报告多跳/ProxyCommand
+- [x] **SSH 代理（HTTP CONNECT / SOCKS5）**：严格 URL 解析与 userinfo 拒绝、HTTP Basic/407 结构化认证、SOCKS5 无认证与用户名密码子协商、16 KiB 响应头上限、代理凭据引用计数与删除阻止、主机/全局代理优先级、ProxyJump 仅跳板机走代理并警告忽略目标代理、交互式代理认证每个 attempt 最多重试 1 次
+- [x] **保活与超时**：keepalive 配置映射（间隔 0 关闭并 600s 空闲超时，开启时按 `alive_timeouts > max` 即第 N+1 次判断）、连接超时不误杀凭据等待、KeepaliveTimeout/InactivityTimeout 结构化中文原因
+- [x] **自动重连**：可配置开关与次数、2 秒可取消延迟、Reconnecting 状态、同 SessionId/attempt+1、清空终端占位、重连耗尽落 Failed 保留最后错误、手动 R 重置计数、X/w/退出不自动重连、仅复用 SessionCreds 且缺失时重新提示凭据、重连成功恢复 SFTP
 - [x] 凭据加密保存（Argon2id + ChaCha20-Poly1305，主密码解锁，文件 0600）
 - [x] **独立命名凭证体系**：名称 + 用户名 + 密码 / 可选私钥口令，可被多台主机共享引用；重命名不改引用，改用户名/密码对引用主机生效；名称唯一校验
 - [x] **凭证管理界面**：全局 `C` / 菜单「主机 → 凭证管理…」打开，键盘与鼠标可新建、编辑/重命名、删除（被引用阻止并提示引用数，未引用带确认）
@@ -656,8 +723,12 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
   的 `Debug`/显示实现都对密码与口令做了脱敏；测试里使用的都是一次性随机密码。
 * 界面上的密码/私钥口令输入（凭证编辑、手动密码、私钥口令）一律以 `*` 掩码显示；凭证列表只显示“已存/未存”。
 * 主机密钥采用 TOFU 并在不一致时**拒绝连接**；认证成功后的接受事件通过结构化事件回传并合并保存一次配置。
-* 会话凭据（`CredentialAnswer.secret`、`SessionCreds` 的密码 / 口令 / 代理密码）仅保存在内存的 `Zeroizing<String>`
-  中，关闭/丢弃时清零；凭据选择弹窗与请求队列不会自动读取或发送未选择过的密码。
+* 会话凭据（`CredentialAnswer.secret`、`SessionCreds` 的登录密码 / 私钥口令 / 跳板机凭据 / 代理用户名与密码）仅保存在内存的
+  `Zeroizing<String>` 中，关闭/丢弃时清零；凭据选择弹窗与请求队列不会自动读取或发送未选择过的密码，自动重连也不会静默加载
+  未选择过的凭据库密码。
+* 代理 URL 禁止包含 userinfo（任何 `@` 直接拒绝且错误信息不回显原始 URL）；代理认证优先使用凭据库命名凭证引用
+  （`proxy_auth_ref` / `general.ssh_proxy_auth_ref`），交互输入的代理用户名+密码只存当前会话内存、不写配置；
+  代理 URL、用户名与密码不会出现在日志、状态栏、错误文本或测试快照中。
 * 握手阶段底层流包装为 `GuardedStream`：连接超时或取消会唤醒并关闭底层 socket，避免 russh 内部任务残留；
   凭据等待不设 300 秒硬超时，由会话取消中止。
 * 程序不会把密码写进 shell 历史、日志或崩溃信息。
@@ -688,9 +759,13 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 状态栏临时消息会自动过期（Info/Success 约 4 秒、Error 约 8 秒），过期后只保留固定字段与快捷键提示，不保留消息历史；需要复查的长错误请留意或重新触发。
 * `PgUp`/`PgDn`/`Home` 在终端模式下默认被本地回滚占用（见 4.2、4.6）；命令模式终端焦点下 `PgUp`/`PgDn` 会直接发给远端，也可用配置改键或让它们同时发给远端。
 * 快捷键绑定表内置，阶段 0 只提供覆盖解析与冲突检测脚手架；`config.toml` 的 `[keybindings]` 配置解析与设置界面留到 R8（当前可配置的仍只有回滚键组）。
-* 保活与自动重连字段（`keepalive_*` / `connect_timeout_secs`）已加入配置并用于连接超时；保活行为、自动重连与重连状态迁移留到 R2（阶段 0 非主动断开会进入 `Failed` 并保留错误供 `R` 手动重试）。
-* 会话模型已支持多会话记录（`Pending / Authenticating / Connected / Reconnecting / Disconnected / Failed`）
-  与只读保留内容，但可见会话栏与数字切换等 UI 留到 R3；阶段 0 仍以单个活动会话视图呈现。
+* 阶段 1 的跳板机仅支持**单跳**：不支持多跳链式跳板（编辑器/导入校验会拒绝并给出中文错误）；`~/.ssh/config` 导入遇到多跳、嵌套跳板或 `ProxyCommand` 会跳过并报告。
+* 代理仅支持 HTTP CONNECT（Basic 认证）与 SOCKS5（无认证 / 用户名密码）；不支持 HTTPS 代理、SOCKS4 或代理链；HTTP CONNECT 响应头上限 16 KiB，超时/格式错误报中文代理错误。
+* `--proxy` 命令行覆盖选项留到阶段 R9（CLI 非交互模式）；当前代理仅通过主机 `proxy_url` / `general.ssh_proxy` 配置。
+* 交互式代理认证来源（无 `proxy_auth_ref`）每个连接尝试最多提示 1 次，再失败直接报代理错误；代理凭据不持久化到配置或凭据库。
+* 自动重连只复用当前会话内存 `SessionCreds`；缺失凭据时重新弹窗，不会自动尝试凭据库中未选择的密码；重试间隔固定 2 秒，不提供指数退避。
+* SFTP 当前仍为**单例面板**（阶段 1 未引入每会话 `SftpRuntime`，属 R5）：切换会话会清理旧面板并在返回 Live 且此前开启时重新打开（回到 home 重新列目录，不保留旧目录/选择状态），关闭会话会清理面板与客户端。
+* 会话栏在总高度 < 8 行时隐藏；宽度不足时非活动 chip 可能被截断名称或省略，完整列表可用 `[`/`]`、`1`–`9` 或加宽终端查看。
 * 动态快捷键提示栏受终端宽度限制：≤80 列只显示高优先级项并省略其余，较窄时剩余提示以 `…` 截断；完整键位可随时按 `?` 查看。
 * 列表过滤是不区分大小写的子串匹配（不支持正则 / 模糊匹配）；过滤输入只作用于侧栏主机列表与 SFTP 文件列表，终端焦点按 `/` 只给提示不开启过滤；列表过滤不改变主机 / 文件顺序。
 * 上下文帮助按行滚动，若窗口极窄导致长说明自动折行，滚动位置以折行后的行数计；帮助为只读，且当前打开的菜单 / 模态框不参与上下文帮助生成。
@@ -705,14 +780,17 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（282 个：单元 197 + 集成 85）
-cargo test --lib              # 库单元测试（192 个，含路径规则 / 会话状态 / GuardedStream / keymap 覆盖与冲突等）
-cargo test --bin wtui         # 主程序单元测试（5 个：会话关闭/断开/重连/导入保存/凭据存储）
+cargo test                    # 全部测试（349 个：单元 244 + 集成 105；doc 0）
+cargo test --lib              # 库单元测试（230 个：配置/会话/代理/保活/会话栏/凭据/keymap 等）
+cargo test --bin wtui         # 主程序单元测试（14 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理）
+cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
+cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
+cargo test --test keepalive_integration   # 真实 sshd 短保活不误断、超时不误杀凭据等待、加密私钥口令、自动重连流转（4 个）
 cargo test --test ssh_integration     # SSH 连接 / key 认证 / resize / 主机密钥 / GuardedStream 超时取消 / 事件模型（8 个）
 cargo test --test sftp_integration    # SFTP 上传 / 下载 / 目录操作（2 个）
 cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭证/旧 host_id 凭据认证（6 个）
-cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + key bar/帮助/过滤/退出确认（34 个）
-cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认点击（35 个）
+cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认（39 个）
+cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认点击（37 个）
 cargo clippy --all-targets -- -D warnings   # 静态检查（0 warning）
 cargo fmt --check              # 格式检查
 cargo build --release
@@ -740,14 +818,15 @@ src/
   menu.rs        顶部菜单条与右键上下文菜单的菜单定义（命令 / 文案）
   config.rs      配置（TOML）
   vault.rs       凭据保险库（Argon2id + ChaCha20-Poly1305）
-  ssh.rs         SSH 连接核心（GuardedStream / connect_over_stream / 直连）、认证、主机密钥 TOFU 与结构化事件
+  ssh.rs         SSH 连接核心（GuardedStream / connect_over_stream / 直连 / 跳板 direct-tcpip / 代理拨号 / 保活映射）、认证、主机密钥 TOFU 与结构化事件
+  proxy.rs       HTTP CONNECT / SOCKS5 代理 URL 解析、握手、认证与中文错误（脱敏）
   session.rs     会话记录、状态机（Pending/Authenticating/Connected/Reconnecting/Disconnected/Failed）与凭据模型
   sftp.rs        SFTP 后台任务与文件操作
   term.rs        alacritty_terminal 集成、脏行渲染、颜色/样式映射、鼠标选区
   keys.rs        按键 → 远端字节序列编码器（含 bracketed paste）
   keybind.rs     按键解析与唯一匹配器（大小写语义 / KeyChord / 回滚键组）
   clipboard.rs   剪贴板后端抽象（trait）+ pbcopy / wl-copy / xclip / OSC 52
-  ssh_config.rs  ~/.ssh/config 解析与导入
+  ssh_config.rs  ~/.ssh/config 解析与增强导入（多模式/通配符/跳板机创建复用/跳过报告）
   prompt.rs      终端外的主密码输入（不回显）
 docs/
   ROADMAP.md     功能路线图与实现方案（v3.1 草案 + 阶段 0 实现状态）
@@ -755,6 +834,7 @@ docs/
 tests/
   common/mod.rs  临时 sshd / TestUser（随机用户+一次性密码）/ echo 服务夹具
   ssh_integration.rs / sftp_integration.rs / password_prompt.rs / ui_tests.rs
+  jump_integration.rs / proxy_integration.rs / keepalive_integration.rs  阶段 1 跳板/代理/保活重连集成测试
   mouse_menu.rs  菜单条 / 右键上下文菜单 / 弹窗可点击控件 / 凭证管理·编辑·选择鼠标测试 / resize 命中测试
 scripts/
   pty_smoke.py   真实二进制的 PTY 冒烟测试（含 SGR 鼠标点击菜单条）
