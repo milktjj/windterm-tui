@@ -11,7 +11,7 @@ use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
-use windterm_tui::app::{Action, App, ConfirmAction, Focus, Modal, Mode};
+use windterm_tui::app::{Action, App, ConfirmAction, Focus, LockedModal, Modal, Mode};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
 use windterm_tui::session::{SessionRecord, SessionState};
 use windterm_tui::snippet::Snippet;
@@ -1897,4 +1897,66 @@ async fn r8_snippet_send_chunks_follow_bracketed_paste_and_newline() {
         }
         other => panic!("不发送回车时只发包裹块：{other:?}"),
     }
+}
+
+#[test]
+fn r7_host_key_confirm_locked_and_export_modals_render_masked() {
+    let mut cfg = AppConfig::default();
+    let mut host = HostConfig::new("h1", "prod-web", "10.0.0.1");
+    host.username = "root".into();
+    cfg.hosts.push(host.clone());
+    cfg.known_hosts.insert("10.0.0.1:22".into(), "SHA256:old-fp".into());
+    let mut app = App::new(cfg, None);
+    let id = app.create_session_record(host);
+    app.on_ssh_disconnected(
+        id,
+        1,
+        SshFailure::HostKeyMismatch {
+            role: windterm_tui::ssh::Role::Target,
+            host: "10.0.0.1".into(),
+            port: 22,
+            expected: "SHA256:old-fp".into(),
+            actual: "SHA256:new-fp".into(),
+            name: None,
+        },
+    );
+    let text = lines(&render(&mut app, 110, 30)).join("\n");
+    assert!(text.contains("主机密钥变更确认"), "{text}");
+    assert!(text.contains("prod-web") && text.contains("10.0.0.1:22"), "{text}");
+    assert!(text.contains("SHA256:old-fp") && text.contains("SHA256:new-fp"), "{text}");
+    assert!(text.contains("信任") && text.contains("取消"), "{text}");
+
+    // 锁定模态框：输入掩码。
+    app.modal = Some(Modal::Locked(LockedModal { input: "master-secret".into(), error: None, resume: None }));
+    let text = lines(&render(&mut app, 110, 30)).join("\n");
+    assert!(text.contains("凭据库已锁定"), "{text}");
+    assert!(text.contains("解锁"), "{text}");
+    assert!(!text.contains("master-secret"), "锁定输入应掩码：\n{text}");
+    assert!(text.contains("*************"), "{text}");
+
+    // 导出模态框：未启用 vault 提示 + 密码掩码。
+    app.modal = None;
+    app.open_export_config_modal();
+    if let Some(Modal::ExportConfig(m)) = app.modal.as_mut() {
+        m.path = "/tmp/out.wtex".into();
+        m.password = "export-secret".to_string().into();
+        m.confirm = "export-secret".to_string().into();
+    }
+    let text = lines(&render(&mut app, 110, 30)).join("\n");
+    assert!(text.contains("导出配置"), "{text}");
+    assert!(text.contains("不含凭据"), "{text}");
+    assert!(text.contains("导出密码") && text.contains("确认密码"), "{text}");
+    assert!(!text.contains("export-secret"), "导出密码应掩码：\n{text}");
+
+    // 导入模态框。
+    app.modal = None;
+    app.open_import_config_modal();
+    if let Some(Modal::ImportConfig(m)) = app.modal.as_mut() {
+        m.path = "/tmp/in.wtex".into();
+        m.password = "import-secret".to_string().into();
+    }
+    let text = lines(&render(&mut app, 110, 30)).join("\n");
+    assert!(text.contains("导入配置"), "{text}");
+    assert!(text.contains("导入密码"), "{text}");
+    assert!(!text.contains("import-secret"), "导入密码应掩码：\n{text}");
 }

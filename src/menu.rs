@@ -42,6 +42,9 @@ pub enum MenuCommand {
     ManageCredentials,
     SetHostPassword,
     SetHostKeyPassphrase,
+    ChangeMasterPassword,
+    ExportConfig,
+    ImportConfig,
     ConnectHost,
     CopyHostAddress,
     // 视图
@@ -96,6 +99,9 @@ const HOST_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "凭证管理…", command: MenuCommand::ManageCredentials },
     MenuItemDef { label: "设置登录密码", command: MenuCommand::SetHostPassword },
     MenuItemDef { label: "设置私钥口令", command: MenuCommand::SetHostKeyPassphrase },
+    MenuItemDef { label: "修改主密码…", command: MenuCommand::ChangeMasterPassword },
+    MenuItemDef { label: "导出配置…", command: MenuCommand::ExportConfig },
+    MenuItemDef { label: "导入配置…", command: MenuCommand::ImportConfig },
 ];
 
 const VIEW_ITEMS: &[MenuItemDef] = &[

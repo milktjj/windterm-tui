@@ -25,6 +25,7 @@ use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
 use crate::scrolling::ScrollWindow;
 use crate::session::{SessionRecord, SessionState};
+use crate::ssh::Role;
 use crate::term::CursorShape;
 
 /// 模态框列表一次最多显示的行数（超出使用 ScrollWindow 滚动窗口）。
@@ -1491,6 +1492,172 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             (format!(" 选择 URL [{}] ", win.position_label(c.selected)), lines)
         }
+        Modal::ExportConfig(m) => {
+            let mut lines = Vec::new();
+            for (i, label) in ["路径", "导出密码", "确认密码"].iter().enumerate() {
+                let marker = if i == m.field { "▶ " } else { "  " };
+                let style = if i == m.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{label:<10}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(m.field_value_at(i), style),
+                ]));
+            }
+            if let Some(notice) = &m.notice {
+                lines.push(Line::from(Span::styled(
+                    format!("提示：{notice}"),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Tab/↑/↓ 切换字段  Enter 下一项/导出  Esc 取消（密码以 * 掩码显示）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("导出", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 导出配置 ".to_string(), lines)
+        }
+        Modal::ImportConfig(m) => {
+            let mut lines = Vec::new();
+            for (i, label) in ["路径", "导入密码"].iter().enumerate() {
+                let marker = if i == m.field { "▶ " } else { "  " };
+                let style = if i == m.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{label:<10}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(m.field_value_at(i), style),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Tab/↑/↓ 切换字段  Enter 下一项/导入  Esc 取消（密码以 * 掩码显示）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("导入", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 导入配置 ".to_string(), lines)
+        }
+        Modal::Locked(m) => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "凭据库已自动锁定（内存中的凭据与临时秘密已清除）。",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("已建立的 SSH 会话保持连接；重连时需要重新选择凭据。"),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("主密码："),
+                    Span::styled(
+                        if m.input.is_empty() {
+                            "（空）".to_string()
+                        } else {
+                            "*".repeat(m.input.chars().count())
+                        },
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]),
+                Line::from(""),
+            ];
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "输入主密码后按 Enter 解锁（密码以 * 掩码显示）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("解锁", ModalButton::Confirm));
+            (" 凭据库已锁定 ".to_string(), lines)
+        }
+        Modal::ChangeMasterPassword(m) => {
+            let mut lines = Vec::new();
+            for (i, label) in ["旧主密码", "新主密码", "确认新密码"].iter().enumerate() {
+                let marker = if i == m.field { "▶ " } else { "  " };
+                let style = if i == m.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{label:<10}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(m.field_value_at(i), style),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Tab/↑/↓ 切换字段  Enter 下一项/提交  Esc 取消（密码以 * 掩码显示）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 修改主密码 ".to_string(), lines)
+        }
+        Modal::HostKeyConfirm(m) => {
+            let mut lines = Vec::new();
+            lines.push(Line::from(Span::styled(
+                format!("{} {}", m.role, m.label),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(format!("地址：{}:{}", m.host, m.port)));
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("旧指纹：", Style::default().fg(Color::DarkGray)),
+                Span::styled(m.expected.clone(), Style::default().fg(Color::White)),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("新指纹：", Style::default().fg(Color::DarkGray)),
+                Span::styled(m.actual.clone(), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            ]));
+            lines.push(Line::from(""));
+            lines
+                .push(Line::from("主机密钥与已记录的不一致，可能遭到中间人攻击。仅在确认新指纹可信时继续："));
+            if m.role == Role::Jump {
+                lines.push(Line::from("信任后将重建整条跳板链路并自动重连一次。"));
+            } else {
+                lines.push(Line::from("信任后将更新 known_hosts 并自动重连一次。"));
+            }
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from("Enter/y 信任并重连一次   Esc/n 取消（可点击按钮）"));
+            buttons.push(("信任", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 主机密钥变更确认 ".to_string(), lines)
+        }
         Modal::Snippets(m) => {
             let mut lines = Vec::new();
             let win = ScrollWindow::new(app.config.snippets.len(), MODAL_LIST_CAP, m.selected);
@@ -1791,6 +1958,30 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                         break;
                     }
                     rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::ChangeMasterPassword(_) => {
+                for i in 0..3u16 {
+                    if i >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i, inner.width, 1), i as usize));
+                }
+            }
+            Modal::ExportConfig(_) => {
+                for i in 0..3u16 {
+                    if i >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i, inner.width, 1), i as usize));
+                }
+            }
+            Modal::ImportConfig(_) => {
+                for i in 0..2u16 {
+                    if i >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i, inner.width, 1), i as usize));
                 }
             }
             _ => {}

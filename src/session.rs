@@ -132,6 +132,10 @@ pub struct SessionRecord {
     pub auto_reconnect_attempts: u32,
     /// 自动重连成功后是否需要重新打开 SFTP（断开前 SFTP 面板属于该会话）。
     pub reload_sftp_after_reconnect: bool,
+    /// R7：该 SessionId 是否已因“信任主机密钥更新”重连过一次（再次 mismatch 不再弹框）。
+    pub host_key_trust_reconnected: bool,
+    /// R7：自动锁定清空会话凭据后置位（重连需要重新提示凭据）。
+    pub creds_cleared_by_lock: bool,
 }
 
 impl std::fmt::Debug for SessionRecord {
@@ -174,6 +178,8 @@ impl SessionRecord {
             connect_cancel: None,
             auto_reconnect_attempts: 0,
             reload_sftp_after_reconnect: false,
+            host_key_trust_reconnected: false,
+            creds_cleared_by_lock: false,
         }
     }
 

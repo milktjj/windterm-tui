@@ -358,6 +358,9 @@ pub struct GeneralConfig {
     /// 主机列表排序方式：`manual`（默认，保持配置顺序）/ `name` / `recent`。
     #[serde(default = "default_host_sort", skip_serializing_if = "is_default_host_sort")]
     pub host_sort: String,
+    /// 空闲自动锁定凭据库的超时秒数（0 = 关闭；>0 启用；范围 0..=86400）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub vault_auto_lock_secs: u64,
 }
 
 impl GeneralConfig {
@@ -376,6 +379,9 @@ impl GeneralConfig {
             return Err("wheel_gesture_quiet_ms 必须在 0..=1000 之间".to_string());
         }
         validate_host_sort(&self.host_sort)?;
+        if self.vault_auto_lock_secs > 86400 {
+            return Err("vault_auto_lock_secs 必须在 0..=86400 之间".to_string());
+        }
         Ok(())
     }
 }
@@ -404,6 +410,7 @@ impl Default for GeneralConfig {
             wheel_gesture_quiet_ms: default_wheel_gesture_quiet_ms(),
             bell_enabled: true,
             host_sort: default_host_sort(),
+            vault_auto_lock_secs: 0,
         }
     }
 }
@@ -822,5 +829,21 @@ mod tests {
         // 旧配置无新字段兼容。
         let old: AppConfig = toml::from_str("[[hosts]]\nid=\"h\"\nport=22\nusername=\"u\"\n").unwrap();
         assert!(old.keybindings.is_empty() && old.snippets.is_empty());
+    }
+    #[test]
+    fn r7_vault_auto_lock_config_defaults_roundtrip_and_validation() {
+        let g = GeneralConfig::default();
+        assert_eq!(g.vault_auto_lock_secs, 0);
+        let text = toml::to_string_pretty(&g).unwrap();
+        assert!(!text.contains("vault_auto_lock_secs"), "默认 0 不写出：{text}");
+        let custom: GeneralConfig = toml::from_str("vault_auto_lock_secs = 300\n").unwrap();
+        assert_eq!(custom.vault_auto_lock_secs, 300);
+        let out = toml::to_string_pretty(&custom).unwrap();
+        assert!(out.contains("vault_auto_lock_secs = 300"), "{out}");
+        assert_eq!(toml::from_str::<GeneralConfig>(&out).unwrap().vault_auto_lock_secs, 300);
+        assert!(GeneralConfig { vault_auto_lock_secs: 0, ..Default::default() }.validate().is_ok());
+        assert!(GeneralConfig { vault_auto_lock_secs: 86400, ..Default::default() }.validate().is_ok());
+        let err = GeneralConfig { vault_auto_lock_secs: 86401, ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("vault_auto_lock_secs") && err.contains("86400"), "{err}");
     }
 }

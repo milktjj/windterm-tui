@@ -6,6 +6,7 @@
 //! * 任何地方都不会把明文密码写进日志、报错或 git 历史。
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -202,6 +203,11 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 impl Vault {
+    /// 凭据库文件路径。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// 凭据库文件是否已存在。
     pub fn exists(path: &Path) -> bool {
         path.exists()
@@ -302,6 +308,140 @@ impl Vault {
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("保存凭据库失败: {}", self.path.display()))?;
         Ok(())
+    }
+
+    /// 旧凭据库备份路径：`<原文件名>.bak`（默认 `vault.bin.bak`）。
+    pub fn backup_path(path: &Path) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "vault.bin".to_string());
+        path.with_file_name(format!("{name}.bak"))
+    }
+
+    /// 修改主密码（R7）。
+    ///
+    /// 顺序：验证旧密码 → 新盐/新 Argon2id 密钥加密写同目录临时文件 0600 → fsync →
+    /// 旧 vault 复制为 `<name>.bak`（0600，覆盖旧 bak）→ 原子 rename 覆盖 → fsync 目录。
+    /// 任一步失败清理临时文件且原 vault 保持不变；成功后更新内存 key。
+    pub fn change_master_password(&mut self, old_password: &str, new_password: &str) -> Result<()> {
+        if new_password.is_empty() {
+            bail!("新主密码不能为空");
+        }
+        let check = derive_key(old_password.as_bytes(), &self.salt, self.m_cost, self.t_cost, self.p_cost)?;
+        if check != self.key {
+            bail!("旧主密码错误");
+        }
+        let new_salt = random_bytes::<SALT_LEN>();
+        let mut new_key =
+            derive_key(new_password.as_bytes(), &new_salt, self.m_cost, self.t_cost, self.p_cost)?;
+        let plain = VaultPlain { entries: self.entries.clone() };
+        let plain_json = serde_json::to_vec(&plain).context("序列化凭据失败")?;
+        let header = Header {
+            version: VERSION,
+            m_cost: self.m_cost,
+            t_cost: self.t_cost,
+            p_cost: self.p_cost,
+            salt: new_salt,
+            nonce: random_bytes::<NONCE_LEN>(),
+        };
+        let cipher = ChaCha20Poly1305::new(&Key::from(new_key));
+        let ciphertext = cipher
+            .encrypt(&Nonce::from(header.nonce), plain_json.as_slice())
+            .map_err(|_| anyhow!("加密凭据失败"))?;
+        let mut buf = header.encode();
+        buf.extend_from_slice(&ciphertext);
+
+        let tmp = self.path.with_extension("bin.tmp");
+        let path = self.path.clone();
+        let result = (|| -> Result<()> {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("创建凭据库目录失败: {}", parent.display()))?;
+                }
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp).with_context(|| format!("写入凭据库失败: {}", tmp.display()))?;
+            file.write_all(&buf).with_context(|| format!("写入凭据库失败: {}", tmp.display()))?;
+            file.sync_all().with_context(|| format!("同步凭据库失败: {}", tmp.display()))?;
+            drop(file);
+            set_secure_permissions(&tmp)?;
+
+            // 旧 vault 复制为 .bak（0600，覆盖旧 bak）。
+            if path.exists() {
+                let bak = Vault::backup_path(&path);
+                std::fs::copy(&path, &bak).with_context(|| format!("备份凭据库失败: {}", bak.display()))?;
+                set_secure_permissions(&bak)?;
+            }
+            // 原子 rename 覆盖。
+            std::fs::rename(&tmp, &path).with_context(|| format!("保存凭据库失败: {}", path.display()))?;
+            // fsync 目录（尽力而为）。
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            new_key.zeroize();
+            return Err(e);
+        }
+        self.salt = new_salt;
+        self.key.zeroize();
+        self.key = new_key;
+        Ok(())
+    }
+
+    /// 当前凭据条目的完整映射（id → 凭据，内存克隆；仅用于已解锁内存中的导出/导入合并）。
+    pub fn entries_map(&self) -> BTreeMap<String, Credential> {
+        self.entries.clone()
+    }
+
+    /// 用当前密钥/参数把给定条目加密为 vault 文件字节（不落盘；用于原子导入提交）。
+    pub fn encode_with_entries(&self, entries: &BTreeMap<String, Credential>) -> Result<Vec<u8>> {
+        let plain = VaultPlain { entries: entries.clone() };
+        let plain_json = serde_json::to_vec(&plain).context("序列化凭据失败")?;
+        let header = Header {
+            version: VERSION,
+            m_cost: self.m_cost,
+            t_cost: self.t_cost,
+            p_cost: self.p_cost,
+            salt: self.salt,
+            nonce: random_bytes::<NONCE_LEN>(),
+        };
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.key));
+        let ciphertext = cipher
+            .encrypt(&Nonce::from(header.nonce), plain_json.as_slice())
+            .map_err(|_| anyhow!("加密凭据失败"))?;
+        let mut buf = header.encode();
+        buf.extend_from_slice(&ciphertext);
+        Ok(buf)
+    }
+
+    /// 替换内存凭据条目（导入提交成功后调用；旧条目的秘密明文会被 zeroize）。
+    pub fn replace_entries(&mut self, mut entries: BTreeMap<String, Credential>) {
+        let old = std::mem::take(&mut self.entries);
+        for (_, mut cred) in old {
+            if let Some(p) = cred.password.as_mut() {
+                p.zeroize();
+            }
+            if let Some(p) = cred.key_passphrase.as_mut() {
+                p.zeroize();
+            }
+        }
+        self.entries = std::mem::take(&mut entries);
     }
 
     /// 取出凭据。
@@ -633,5 +773,74 @@ mod tests {
         assert!(!dbg.contains("MY-SECRET-PW"), "{dbg}");
         assert!(!dbg.contains("master"), "{dbg}");
         assert!(dbg.contains("entries"), "{dbg}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r7_change_master_password_rotates_and_creates_0600_bak() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut v = Vault::create(&path, "old-master").unwrap();
+        v.set("cred-1", Credential::with_password("生产", "root", "secret-pw"));
+        v.save().unwrap();
+        let old_bytes = std::fs::read(&path).unwrap();
+
+        // 错误旧密码：不改文件。
+        let err = v.change_master_password("wrong-master", "new-master").unwrap_err().to_string();
+        assert!(err.contains("旧主密码错误"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), old_bytes, "旧密码错误不应修改 vault");
+        // 空新密码拒绝。
+        let err = v.change_master_password("old-master", "").unwrap_err().to_string();
+        assert!(err.contains("不能为空"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), old_bytes);
+
+        // 成功修改：内存 key 更新、新密码可解、旧密码失效、bak 0600 且可用旧密码打开。
+        v.change_master_password("old-master", "new-master").unwrap();
+        let reloaded = Vault::open(&path, "new-master").unwrap();
+        assert_eq!(reloaded.password("cred-1"), Some("secret-pw"));
+        assert_eq!(reloaded.get("cred-1").unwrap().name, "生产");
+        let err = Vault::open(&path, "old-master").unwrap_err().to_string();
+        assert!(err.contains("主密码错误"), "{err}");
+        // 内存 vault 继续保存也使用新 key。
+        v.set("cred-2", Credential::with_password("备份", "ops", "pw2"));
+        v.save().unwrap();
+        let reloaded = Vault::open(&path, "new-master").unwrap();
+        assert_eq!(reloaded.password("cred-2"), Some("pw2"));
+
+        let bak = Vault::backup_path(&path);
+        assert_eq!(bak.file_name().unwrap().to_string_lossy(), "vault.bin.bak");
+        assert!(bak.exists(), "应生成 vault.bin.bak");
+        let mode = std::fs::metadata(&bak).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "bak 应为 0600");
+        let old_vault = Vault::open(&bak, "old-master").unwrap();
+        assert_eq!(old_vault.password("cred-1"), Some("secret-pw"));
+        assert!(!path.with_extension("bin.tmp").exists(), "临时文件应清理");
+
+        // 轮换：再次修改覆盖旧 bak（新 bak 用上一版密码可解）。
+        v.change_master_password("new-master", "third-master").unwrap();
+        assert!(Vault::open(&path, "third-master").is_ok());
+        assert!(Vault::open(&path, "new-master").is_err());
+        let old_vault = Vault::open(&bak, "new-master").unwrap();
+        assert_eq!(old_vault.password("cred-1"), Some("secret-pw"));
+        assert!(Vault::open(&bak, "old-master").is_err(), "bak 应被覆盖为上一版");
+    }
+
+    #[test]
+    fn r7_change_master_password_failure_cleans_temp_and_keeps_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut v = Vault::create(&path, "master").unwrap();
+        v.set("c", Credential::with_password("n", "u", "p"));
+        v.save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // 让备份路径是目录，使 std::fs::copy 失败。
+        let bak = Vault::backup_path(&path);
+        std::fs::create_dir(&bak).unwrap();
+        let err = v.change_master_password("master", "new").unwrap_err().to_string();
+        assert!(err.contains("备份凭据库失败"), "{err}");
+        assert!(!path.with_extension("bin.tmp").exists(), "失败应清理临时文件");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "原 vault 不变");
+        let reopened = Vault::open(&path, "master").unwrap();
+        assert_eq!(reopened.password("c"), Some("p"));
     }
 }

@@ -1411,8 +1411,13 @@ pub fn context_for(app: &App) -> Context {
     if let Some(modal) = &app.modal {
         return match modal {
             Modal::Help => Context::ModalHelp,
-            Modal::Confirm(_) => Context::ModalConfirm,
-            Modal::HostEditor(_) | Modal::CredentialEditor(_) => Context::ModalEditor,
+            Modal::Confirm(_) | Modal::HostKeyConfirm(_) => Context::ModalConfirm,
+            Modal::Locked(_) => Context::ModalList,
+            Modal::HostEditor(_)
+            | Modal::CredentialEditor(_)
+            | Modal::ChangeMasterPassword(_)
+            | Modal::ExportConfig(_)
+            | Modal::ImportConfig(_) => Context::ModalEditor,
             Modal::CredentialManager(_) => Context::ModalCredManager,
             Modal::PortForward(_) => Context::ModalForward,
             Modal::PortForwardEditor(_) => Context::ModalForwardEditor,
@@ -1698,6 +1703,7 @@ const MANUAL_LINES: &[&str] = &[
     "URL：命令模式按 o（任意焦点）打开当前视口 URL（多个弹出列表选择）；命令模式终端区域 Ctrl+左键单击 URL 打开（拖动仍为选择文本）；识别 http/https/ssh/sftp/mailto，自动清理尾部标点，失败时复制到剪贴板并提示原因。",
     "快捷片段：命令模式按 S（或会话菜单「快捷命令片段…」）打开列表；a 新建 e 编辑 d 删除 Enter 发送到当前已连接会话；内容存于 config.toml 的 [[snippets]]。",
     "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；仅支持无修饰或 Shift+字母键，未知/冲突条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
+    "自动锁定：general.vault_auto_lock_secs>0 时，任意键/鼠标/文本输入刷新计时；超时清空内存凭据并要求输入主密码解锁（活 SSH 会话保持，凭据请求排队待解锁后显示）；--no-vault 不启用。",
 ];
 
 /// 根据当前焦点/模式生成上下文帮助内容。

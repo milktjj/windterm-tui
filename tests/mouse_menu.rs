@@ -19,6 +19,7 @@ use windterm_tui::config::{AppConfig, HostConfig};
 use windterm_tui::menu::{menu_item_index, menu_items, MenuCommand, MenuKind};
 use windterm_tui::sftp::SftpEntry;
 use windterm_tui::snippet::Snippet;
+use windterm_tui::ssh::SshFailure;
 use windterm_tui::ssh::{CredentialKind, CredentialRequest, Role};
 use windterm_tui::ui;
 
@@ -833,7 +834,7 @@ fn host_and_sftp_context_menus_have_expected_item_count() {
     assert_eq!(menu_items(MenuKind::SftpContext).len(), 7);
     assert_eq!(menu_items(MenuKind::Session).len(), 5);
     assert_eq!(menu_items(MenuKind::SessionContext).len(), 1);
-    assert_eq!(menu_items(MenuKind::Host).len(), 7);
+    assert_eq!(menu_items(MenuKind::Host).len(), 10);
     assert_eq!(menu_items(MenuKind::View).len(), 4);
     assert_eq!(menu_items(MenuKind::Help).len(), 2);
 }
@@ -1499,4 +1500,72 @@ fn r8_session_menu_snippet_item_opens_list() {
     let actions = click_menu_command(&mut app, MenuCommand::ManageSnippets);
     assert!(actions.is_empty());
     assert!(matches!(app.modal, Some(Modal::Snippets(_))), "{:?}", app.modal);
+}
+
+#[test]
+fn r7_host_key_confirm_and_export_modals_clickable() {
+    // 主机密钥确认框：点击「信任」产生重连动作。
+    let mut cfg = AppConfig::default();
+    let host = HostConfig::new("h1", "prod", "10.0.0.1");
+    cfg.hosts.push(host.clone());
+    cfg.known_hosts.insert("10.0.0.1:22".into(), "SHA256:old".into());
+    let mut app = App::new(cfg, None);
+    let id = app.create_session_record(host);
+    app.on_ssh_disconnected(
+        id,
+        1,
+        SshFailure::HostKeyMismatch {
+            role: windterm_tui::ssh::Role::Target,
+            host: "10.0.0.1".into(),
+            port: 22,
+            expected: "SHA256:old".into(),
+            actual: "SHA256:new".into(),
+            name: None,
+        },
+    );
+    let _ = render(&mut app, 100, 30);
+    let trust = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, trust);
+    assert!(
+        matches!(actions.as_slice(), [Action::ReconnectTrusted { session }] if *session == id),
+        "{actions:?}"
+    );
+    assert!(app.modal.is_none());
+    assert_eq!(app.config.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:new"));
+
+    // 导出模态框：可点击字段行和导出按钮。
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.wtex");
+    let mut b = App::new(AppConfig::default(), None);
+    b.set_config_path(dir.path().join("config.toml"));
+    b.open_export_config_modal();
+    let _ = render(&mut b, 100, 30);
+    assert_eq!(b.layout.modal.as_ref().unwrap().rows.len(), 3, "路径/导出密码/确认密码三行");
+    let r2 = row_rect(&b, 2);
+    let _ = click_rect(&mut b, r2);
+    match b.modal.as_ref() {
+        Some(Modal::ExportConfig(m)) => assert_eq!(m.field, 2),
+        other => panic!("{other:?}"),
+    }
+    match b.modal.as_mut() {
+        Some(Modal::ExportConfig(m)) => {
+            m.path = out.display().to_string();
+            m.password = "pw".to_string().into();
+            m.confirm = "pw".to_string().into();
+        }
+        _ => panic!("missing export modal"),
+    }
+    let _ = render(&mut b, 100, 30);
+    let export_btn = button_rect(&b, ModalButton::Confirm);
+    let actions = click_rect(&mut b, export_btn);
+    assert!(actions.is_empty());
+    assert!(b.modal.is_none());
+    assert!(out.exists(), "点击导出按钮应写出导出文件");
+
+    // Host 菜单包含修改主密码 / 导出 / 导入入口。
+    assert!(menu_item_index(MenuKind::Host, MenuCommand::ChangeMasterPassword).is_some());
+    assert!(menu_item_index(MenuKind::Host, MenuCommand::ExportConfig).is_some());
+    assert!(menu_item_index(MenuKind::Host, MenuCommand::ImportConfig).is_some());
+    b.open_import_config_modal();
+    assert!(matches!(b.modal, Some(Modal::ImportConfig(_))));
 }

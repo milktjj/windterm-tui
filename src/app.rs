@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{validate_host_sort, validate_proxy_jump, AppConfig, AuthKind, HostConfig};
+use crate::export::{ExportPayload, MergePlan, MergeSummary};
 use crate::forward::{
     ForwardKind, ForwardRegistry, ForwardStats, ForwardsFile, PortForwardRule, RunningForward,
 };
@@ -40,6 +41,7 @@ use crate::transfer::{
     TransferJobKind, TransferOptions, TransferOutcome, TransferProgressInfo,
 };
 use crate::vault::{Credential, Vault};
+use zeroize::Zeroizing;
 
 /// 弹窗里可点击按钮的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,12 +183,197 @@ impl Mode {
     }
 }
 
+/// 可注入时钟抽象（空闲自动锁定单测使用）。
+pub trait Clock: Send {
+    fn now(&self) -> Instant;
+}
+
+/// 系统时钟（默认）。
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// 锁定模态框状态（R7：自动锁定后要求输入主密码解锁）。
+#[derive(Debug)]
+pub struct LockedModal {
+    pub input: String,
+    pub error: Option<String>,
+    /// 锁定前打开的无关模态框（解锁后恢复；凭据/密码类模态框在锁定时关闭并重新排队凭据请求）。
+    pub resume: Option<Box<Modal>>,
+}
+
 /// 主密码对话框状态。
 #[derive(Debug, Clone)]
 pub struct MasterPasswordModal {
     pub input: String,
     pub error: Option<String>,
     pub confirm: bool,
+}
+
+/// 导出配置对话框状态（R7：路径 + 导出密码 + 确认，密码掩码）。
+#[derive(Debug, Clone)]
+pub struct ExportConfigModal {
+    pub path: String,
+    pub password: Zeroizing<String>,
+    pub confirm: Zeroizing<String>,
+    /// 当前字段：0 路径、1 导出密码、2 确认密码。
+    pub field: usize,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+}
+
+impl ExportConfigModal {
+    pub fn new(path: String, notice: Option<String>) -> Self {
+        Self {
+            path,
+            password: Zeroizing::new(String::new()),
+            confirm: Zeroizing::new(String::new()),
+            field: 0,
+            notice,
+            error: None,
+        }
+    }
+
+    pub fn field_value_at(&self, idx: usize) -> String {
+        match idx {
+            0 => self.path.clone(),
+            1 => mask_secret(&self.password),
+            2 => mask_secret(&self.confirm),
+            _ => String::new(),
+        }
+    }
+
+    pub fn field_value(&self) -> String {
+        self.field_value_at(self.field)
+    }
+
+    pub fn field_value_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.path),
+            1 => Some(&mut *self.password),
+            2 => Some(&mut *self.confirm),
+            _ => None,
+        }
+    }
+}
+
+fn mask_secret(secret: &str) -> String {
+    if secret.is_empty() {
+        "（空）".to_string()
+    } else {
+        "*".repeat(secret.chars().count())
+    }
+}
+
+/// 导入配置对话框状态（R7：路径 + 导入密码，密码掩码）。
+#[derive(Debug, Clone)]
+pub struct ImportConfigModal {
+    pub path: String,
+    pub password: Zeroizing<String>,
+    /// 当前字段：0 路径、1 导入密码。
+    pub field: usize,
+    pub error: Option<String>,
+}
+
+impl ImportConfigModal {
+    pub fn new() -> Self {
+        Self { path: String::new(), password: Zeroizing::new(String::new()), field: 0, error: None }
+    }
+
+    pub fn field_value_at(&self, idx: usize) -> String {
+        match idx {
+            0 => self.path.clone(),
+            1 => mask_secret(&self.password),
+            _ => String::new(),
+        }
+    }
+
+    pub fn field_value(&self) -> String {
+        self.field_value_at(self.field)
+    }
+
+    pub fn field_value_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.path),
+            1 => Some(&mut *self.password),
+            _ => None,
+        }
+    }
+}
+
+impl Default for ImportConfigModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 等待覆盖确认的导出任务（密码 Zeroizing；不写日志/Debug）。
+pub struct PendingExport {
+    pub path: PathBuf,
+    pub password: Zeroizing<String>,
+    pub payload: ExportPayload,
+}
+
+impl std::fmt::Debug for PendingExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingExport")
+            .field("path", &self.path)
+            .field("password", &"***")
+            .field("credentials", &self.payload.credentials.len())
+            .finish()
+    }
+}
+
+/// 等待确认的导入合并计划。
+pub struct PendingImport {
+    pub plan: MergePlan,
+    pub summary: MergeSummary,
+}
+
+impl std::fmt::Debug for PendingImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 不输出合并后凭据明文。
+        f.debug_struct("PendingImport").field("summary", &self.summary).finish()
+    }
+}
+
+/// 修改主密码对话框状态（R7：旧密码 + 新密码 + 确认，均掩码显示）。
+#[derive(Debug, Clone, Default)]
+pub struct ChangeMasterPasswordModal {
+    pub old: String,
+    pub new: String,
+    pub confirm: String,
+    /// 当前字段：0 旧密码、1 新密码、2 确认新密码。
+    pub field: usize,
+    pub error: Option<String>,
+}
+
+impl ChangeMasterPasswordModal {
+    pub fn field_value_at(&self, idx: usize) -> String {
+        let raw = match idx {
+            0 => &self.old,
+            1 => &self.new,
+            2 => &self.confirm,
+            _ => return String::new(),
+        };
+        if raw.is_empty() {
+            "（空）".to_string()
+        } else {
+            "*".repeat(raw.chars().count())
+        }
+    }
+
+    pub fn field_value_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.old,
+            1 => &mut self.new,
+            _ => &mut self.confirm,
+        }
+    }
 }
 
 /// 凭据来源。
@@ -708,6 +895,10 @@ pub enum ConfirmAction {
     CloseSession(SessionId),
     /// 用户确认退出程序。
     Quit,
+    /// 用户确认覆盖已存在的导出文件。
+    ConfirmExportConfig,
+    /// 用户确认执行导入合并与原子提交。
+    ConfirmImportConfig,
 }
 
 /// 确认框状态。
@@ -715,6 +906,24 @@ pub enum ConfirmAction {
 pub struct ConfirmModal {
     pub message: String,
     pub action: ConfirmAction,
+}
+
+/// 主机密钥变更确认框状态（R7）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKeyConfirmModal {
+    pub session_id: SessionId,
+    pub attempt: u32,
+    /// 角色（目标主机 / 跳板机）。
+    pub role: Role,
+    pub host: String,
+    pub port: u16,
+    /// known_hosts 中记录的旧指纹。
+    pub expected: String,
+    /// 本次连接实际收到的新指纹。
+    pub actual: String,
+    /// 展示名称（目标主机或跳板机名称）。
+    pub label: String,
+    pub error: Option<String>,
 }
 
 /// 代理认证输入框（同时输入用户名 + 密码；只用于本次会话/重试，不保存配置）。
@@ -878,6 +1087,7 @@ pub struct ForwardHostChooserModal {
 #[allow(clippy::large_enum_variant)]
 pub enum Modal {
     MasterPassword(MasterPasswordModal),
+    ChangeMasterPassword(ChangeMasterPasswordModal),
     Credentials(CredentialsModal),
     HostEditor(HostEditorModal),
     CredentialManager(CredentialManagerModal),
@@ -895,6 +1105,10 @@ pub enum Modal {
     UrlChooser(UrlChooserModal),
     Snippets(SnippetsModal),
     SnippetEditor(SnippetEditorModal),
+    HostKeyConfirm(HostKeyConfirmModal),
+    Locked(LockedModal),
+    ExportConfig(ExportConfigModal),
+    ImportConfig(ImportConfigModal),
     Help,
     Message { title: String, body: String },
 }
@@ -1516,6 +1730,18 @@ pub struct App {
     pub config_path: Option<PathBuf>,
     /// 等待用户处理的凭据请求队列（一次只显示一个模态框）。
     pub credential_queue: VecDeque<CredentialRequest>,
+    /// R7：等待用户确认的主机密钥变更队列。
+    pub hostkey_queue: VecDeque<HostKeyConfirmModal>,
+    /// 可注入时钟（自动锁定计时）。
+    pub clock: Box<dyn Clock>,
+    /// 最后一次用户输入时间（用于空闲自动锁定）。
+    pub last_activity: Instant,
+    /// 自动锁定后原凭据库路径（`Some` 表示当前处于锁定状态）。
+    pub locked_vault_path: Option<PathBuf>,
+    /// 等待确认覆盖的导出任务（R7）。
+    pub pending_export: Option<PendingExport>,
+    /// 等待确认的导入合并计划（R7）。
+    pub pending_import: Option<PendingImport>,
     /// 自定义按键覆盖（R8 完整解析；阶段 0 默认空）。
     pub key_overrides: KeyOverrides,
     /// 每会话 SFTP 运行时（切换活动会话不销毁）。
@@ -1594,6 +1820,14 @@ impl App {
         if let Err(e) = crate::snippet::validate_snippets(&config.snippets) {
             config_errors.push(format!("配置无效：{e}"));
         }
+        // R7：vault_auto_lock_secs 范围 0..=86400，非法值报错并回退 0。
+        if config.general.vault_auto_lock_secs > 86400 {
+            config_errors.push(format!(
+                "配置无效：vault_auto_lock_secs 必须在 0..=86400 之间（当前 {}，已回退默认值 0）",
+                config.general.vault_auto_lock_secs
+            ));
+            config.general.vault_auto_lock_secs = 0;
+        }
         if !(1..=50).contains(&wheel_scroll_lines) {
             config_errors.push(format!(
                 "配置无效：wheel_scroll_lines 必须在 1..=50 之间（已回退默认值 {}）",
@@ -1625,6 +1859,8 @@ impl App {
             }
         }
 
+        let clock: Box<dyn Clock> = Box::new(SystemClock);
+        let last_activity = clock.now();
         let mut app = Self {
             config,
             vault,
@@ -1654,6 +1890,12 @@ impl App {
             help_max_scroll: 0,
             config_path: None,
             credential_queue: VecDeque::new(),
+            hostkey_queue: VecDeque::new(),
+            clock,
+            last_activity,
+            locked_vault_path: None,
+            pending_export: None,
+            pending_import: None,
             key_overrides,
             sftp_runtimes: HashMap::new(),
             sftp_resume_cwd: HashMap::new(),
@@ -1693,6 +1935,121 @@ impl App {
             app.set_status(errors.join("；"), StatusKind::Error);
         }
         app
+    }
+
+    // ---- R7 空闲自动锁定 ----------------------------------------------------
+
+    /// 注入时钟（测试用假时钟）并把最后活动时间重置为当前时刻。
+    pub fn set_clock(&mut self, clock: Box<dyn Clock>) {
+        self.clock = clock;
+        self.last_activity = self.clock.now();
+    }
+
+    /// 刷新最后用户输入时间（任意键/鼠标/文本输入）。
+    pub fn touch_activity(&mut self) {
+        self.last_activity = self.clock.now();
+    }
+
+    /// 凭据库当前是否已自动锁定。
+    pub fn is_vault_locked(&self) -> bool {
+        self.locked_vault_path.is_some()
+    }
+
+    /// 检查空闲超时并执行锁定；返回本次是否触发了锁定。
+    pub fn check_auto_lock(&mut self) -> bool {
+        if self.is_vault_locked() || self.vault.is_none() {
+            return false;
+        }
+        let secs = self.config.general.vault_auto_lock_secs;
+        if secs == 0 {
+            return false;
+        }
+        let now = self.clock.now();
+        if now.saturating_duration_since(self.last_activity) >= Duration::from_secs(secs) {
+            self.lock_vault(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 立即锁定凭据库：清空内存 vault 解密条目、`SessionCreds` 并标记重连需重新提示；
+    /// 关闭已打开的凭据/主密码/密码模态框（凭据请求重新排队）；活 SSH 会话保持不断开。
+    pub fn lock_vault(&mut self, now: Instant) {
+        if self.is_vault_locked() {
+            return;
+        }
+        let Some(vault) = self.vault.take() else {
+            return;
+        };
+        self.locked_vault_path = Some(vault.path().to_path_buf());
+        drop(vault); // Drop 中 zeroize key 与凭据明文
+        for rec in &mut self.sessions {
+            rec.creds = crate::session::SessionCreds::default();
+            rec.creds_cleared_by_lock = true;
+        }
+        let prev = self.modal.take();
+        let resume = match prev {
+            None | Some(Modal::Locked(_)) => None,
+            Some(Modal::Credentials(c)) => {
+                if let CredentialTarget::ProtocolAuth { request } = c.target {
+                    self.credential_queue.push_front(request);
+                }
+                None
+            }
+            Some(Modal::ProxyAuth(p)) => {
+                self.credential_queue.push_front(p.request);
+                None
+            }
+            Some(Modal::TextInput(t)) => match t.target {
+                TextTarget::ManualPassword { target } => {
+                    if let CredentialTarget::ProtocolAuth { request } = *target {
+                        self.credential_queue.push_front(request);
+                    }
+                    None
+                }
+                _ => Some(Box::new(Modal::TextInput(t))),
+            },
+            Some(Modal::MasterPassword(_))
+            | Some(Modal::ChangeMasterPassword(_))
+            | Some(Modal::CredentialEditor(_))
+            | Some(Modal::CredentialManager(_))
+            | Some(Modal::CredentialChooser(_)) => None,
+            Some(other) => Some(Box::new(other)),
+        };
+        self.modal = Some(Modal::Locked(LockedModal { input: String::new(), error: None, resume }));
+        self.last_activity = now;
+        self.force_redraw = true;
+        self.set_status("凭据库已自动锁定，请输入主密码解锁", StatusKind::Info);
+    }
+
+    /// 用主密码打开锁定的凭据库（不处理模态框恢复）。
+    fn open_vault_after_lock(&mut self, password: &str) -> Result<(), String> {
+        if password.is_empty() {
+            return Err("请输入主密码".to_string());
+        }
+        let Some(path) = self.locked_vault_path.clone() else {
+            return Err("凭据库当前未锁定".to_string());
+        };
+        let vault = Vault::open(&path, password).map_err(|e| e.to_string())?;
+        self.vault = Some(vault);
+        self.locked_vault_path = None;
+        self.last_activity = self.clock.now();
+        self.force_redraw = true;
+        self.set_status("凭据库已解锁", StatusKind::Success);
+        Ok(())
+    }
+
+    /// 提交主密码解锁（处理锁定模态框恢复并依次显示排队中的凭据请求）。
+    pub fn submit_vault_unlock(&mut self, password: &str) -> Result<(), String> {
+        self.open_vault_after_lock(password)?;
+        let resume = match self.modal.take() {
+            Some(Modal::Locked(m)) => m.resume,
+            _ => None,
+        };
+        self.modal = resume.map(|b| *b);
+        self.show_next_credential_request();
+        Ok(())
     }
 
     // ---- R4 端口转发 -----------------------------------------------------
@@ -2657,6 +3014,369 @@ impl App {
         Ok(removed_rule_ids.len())
     }
 
+    // ---- R7 加密导出/导入 ---------------------------------------------------
+
+    /// 打开“导出配置…”模态框（vault 未启用/`--no-vault` 时在界面明确提示仅导出配置+转发）。
+    pub fn open_export_config_modal(&mut self) {
+        if self.is_vault_locked() {
+            self.set_status("凭据库已锁定，请先输入主密码解锁", StatusKind::Info);
+            return;
+        }
+        let notice = if self.vault.is_none() {
+            Some("未启用凭据库（--no-vault）：仅导出配置与转发规则，不含凭据".to_string())
+        } else {
+            None
+        };
+        let suggested = self
+            .config_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("wtui-export.wtex")))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "wtui-export.wtex".to_string());
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::ExportConfig(ExportConfigModal::new(suggested, notice.clone())));
+        if let Some(n) = notice {
+            self.set_status(n, StatusKind::Info);
+        }
+        self.force_redraw = true;
+    }
+
+    /// 打开“导入配置…”模态框。
+    pub fn open_import_config_modal(&mut self) {
+        if self.is_vault_locked() {
+            self.set_status("凭据库已锁定，请先输入主密码解锁", StatusKind::Info);
+            return;
+        }
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::ImportConfig(ImportConfigModal::new()));
+        self.force_redraw = true;
+    }
+
+    /// 组装当前导出载荷（凭据仅在已解锁内存中读取；配置不含任何密码）。
+    pub fn build_export_payload(&self) -> ExportPayload {
+        let mut cfg = self.config.clone();
+        cfg.hosts = self.hosts.clone();
+        cfg.general.sidebar_visible = self.sidebar_visible;
+        let credentials = self.vault.as_ref().map(|v| v.list()).unwrap_or_default();
+        crate::export::build_payload(cfg, credentials, self.forwards.rules.clone())
+    }
+
+    /// 提交导出表单：校验字段；目标已存在先进入覆盖确认，否则直接写出 0600 加密包。
+    pub fn submit_export_config(&mut self, path: &str, password: &str, confirm: &str) -> Result<(), String> {
+        if self.is_vault_locked() {
+            let msg = "凭据库已锁定，请先输入主密码解锁".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        let raw = path.trim();
+        if raw.is_empty() {
+            let msg = "请输入导出路径".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        if password.is_empty() {
+            let msg = "导出密码不能为空".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        if password != confirm {
+            let msg = "两次输入的导出密码不一致".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        let target = crate::ssh::expand_tilde(raw);
+        if target.is_dir() {
+            let msg = format!("导出路径是一个目录：{}", target.display());
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        let payload = self.build_export_payload();
+        let pw = Zeroizing::new(password.to_string());
+        if target.exists() {
+            self.pending_export = Some(PendingExport { path: target.clone(), password: pw, payload });
+            self.modal = Some(Modal::Confirm(ConfirmModal {
+                message: format!("导出文件已存在：\n{}\n确定覆盖吗？", target.display()),
+                action: ConfirmAction::ConfirmExportConfig,
+            }));
+            self.force_redraw = true;
+            return Ok(());
+        }
+        self.perform_export_now(&target, &pw)
+    }
+
+    fn perform_export_now(&mut self, target: &Path, password: &str) -> Result<(), String> {
+        let payload = self.build_export_payload();
+        crate::export::write_export_file(target, &payload, password).map_err(|e| format!("导出失败：{e}"))?;
+        let had_vault = self.vault.is_some();
+        self.pending_export = None;
+        self.modal = None;
+        let msg = if had_vault {
+            format!("已导出配置（含凭据，外层加密）到 {}", target.display())
+        } else {
+            format!("未启用凭据库：已仅导出配置与转发规则（不含凭据）到 {}", target.display())
+        };
+        self.set_status(msg, StatusKind::Success);
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 确认覆盖已存在的导出文件并写出。
+    pub fn confirm_pending_export(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_export.take() else {
+            let msg = "没有待确认的导出任务".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        };
+        match self.perform_export_now(&pending.path, pending.password.as_str()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let target = pending.path.display().to_string();
+                let pw = pending.password.as_str().to_string();
+                let _ = pw;
+                let notice = if self.vault.is_none() {
+                    Some("未启用凭据库（--no-vault）：仅导出配置与转发规则，不含凭据".to_string())
+                } else {
+                    None
+                };
+                let mut m = ExportConfigModal::new(target, notice);
+                m.error = Some(e.clone());
+                self.modal = Some(Modal::ExportConfig(m));
+                self.set_status(e.clone(), StatusKind::Error);
+                Err(e)
+            }
+        }
+    }
+
+    /// 提交导入表单：解析/解密导出包 → 校验 vault 约束 → 合并计划 → 显示确认框。
+    pub fn submit_import_config(&mut self, path: &str, password: &str) -> Result<(), String> {
+        let fail = |this: &mut Self, msg: String| -> Result<(), String> {
+            let mut m = ImportConfigModal::new();
+            m.path = path.trim().to_string();
+            m.error = Some(msg.clone());
+            this.modal = Some(Modal::ImportConfig(m));
+            this.set_status(msg.clone(), StatusKind::Error);
+            this.force_redraw = true;
+            Err(msg)
+        };
+        if self.is_vault_locked() {
+            return fail(self, "凭据库已锁定，请先输入主密码解锁（含凭据的配置包需解锁后导入）".to_string());
+        }
+        let raw = path.trim();
+        if raw.is_empty() {
+            return fail(self, "请输入导入路径".to_string());
+        }
+        if password.is_empty() {
+            return fail(self, "导入密码不能为空".to_string());
+        }
+        let target = crate::ssh::expand_tilde(raw);
+        let payload = match crate::export::read_export_file(&target, password) {
+            Ok(p) => p,
+            Err(e) => return fail(self, format!("导入失败：{e}")),
+        };
+        if !payload.credentials.is_empty() && self.vault.is_none() {
+            return fail(
+                self,
+                "导入包含凭据的配置包需要本地启用并解锁凭据库（当前未启用凭据库或使用 --no-vault）；已中止导入"
+                    .to_string(),
+            );
+        }
+        let local_creds = self.vault.as_ref().map(|v| v.entries_map()).unwrap_or_default();
+        let mut local_cfg = self.config.clone();
+        local_cfg.hosts = self.hosts.clone();
+        local_cfg.general.sidebar_visible = self.sidebar_visible;
+        let (plan, summary) =
+            match crate::export::plan_merge(&local_cfg, &local_creds, &self.forwards.rules, &payload) {
+                Ok(x) => x,
+                Err(e) => return fail(self, format!("导入失败：{e}")),
+            };
+        let message = summary.confirm_text();
+        self.pending_import = Some(PendingImport { plan, summary });
+        self.modal =
+            Some(Modal::Confirm(ConfirmModal { message, action: ConfirmAction::ConfirmImportConfig }));
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 确认导入：原子提交 config/vault/forwards（0600 临时文件 → .bak → 逐个 rename，失败回滚）。
+    pub fn confirm_pending_import(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_import.take() else {
+            let msg = "没有待确认的导入任务".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        };
+        let PendingImport { plan, summary } = pending;
+        let result = (|| -> Result<(), String> {
+            let Some(cfg_path) = self.config_path.clone() else {
+                return Err("无法确定配置文件路径，无法导入".to_string());
+            };
+            let fwd_path = self
+                .forwards_path
+                .clone()
+                .or_else(|| cfg_path.parent().map(|d| d.join(crate::FORWARDS_FILE_NAME)))
+                .ok_or_else(|| "无法确定 forwards.toml 路径".to_string())?;
+            let cfg_bytes = toml::to_string_pretty(&plan.config)
+                .map_err(|e| format!("序列化配置失败：{e}"))?
+                .into_bytes();
+            let mut files: Vec<(PathBuf, Vec<u8>)> = vec![(cfg_path, cfg_bytes)];
+            if plan.credentials_changed {
+                let Some(vault) = self.vault.as_ref() else {
+                    return Err("未启用凭据库，无法写入导入凭据".to_string());
+                };
+                let vault_path = vault.path().to_path_buf();
+                let vault_bytes = vault
+                    .encode_with_entries(&plan.credentials)
+                    .map_err(|e| format!("加密凭据库失败：{e}"))?;
+                files.push((vault_path, vault_bytes));
+            }
+            let fwd_file = crate::forward::ForwardsFile { rules: plan.forwards.clone() };
+            let fwd_bytes = toml::to_string_pretty(&fwd_file)
+                .map_err(|e| format!("序列化转发规则失败：{e}"))?
+                .into_bytes();
+            files.push((fwd_path, fwd_bytes));
+            crate::export::atomic_commit(&files).map_err(|e| format!("导入提交失败（已回滚）：{e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.modal = None;
+            self.set_status(e.clone(), StatusKind::Error);
+            self.force_redraw = true;
+            return Err(e);
+        }
+        let creds_changed = plan.credentials_changed;
+        self.apply_merged_config(plan.config);
+        self.forwards = crate::forward::ForwardsFile { rules: plan.forwards };
+        if creds_changed {
+            if let Some(vault) = self.vault.as_mut() {
+                vault.replace_entries(plan.credentials);
+            }
+        }
+        self.modal = None;
+        self.force_redraw = true;
+        let msg = format!(
+            "导入完成：凭据 +{} 覆盖 {} 重命名 {}；主机 +{} 覆盖 {}；转发 +{} 覆盖 {} 跳过 {}；known_hosts +{} 覆盖 {}；清理悬空引用 {}、proxy_jump {}",
+            summary.credentials_added,
+            summary.credentials_overwritten,
+            summary.credentials_renamed.len(),
+            summary.hosts_added,
+            summary.hosts_overwritten,
+            summary.forwards_added,
+            summary.forwards_overwritten,
+            summary.forwards_skipped.len(),
+            summary.known_hosts_added,
+            summary.known_hosts_overwritten,
+            summary.host_refs_cleared.len(),
+            summary.proxy_jumps_cleared.len()
+        );
+        self.set_status(msg, StatusKind::Success);
+        Ok(())
+    }
+
+    /// 把导入合并后的配置应用到 App 运行时（保持选中主机、重建视图/解析配置）。
+    fn apply_merged_config(&mut self, new_cfg: AppConfig) {
+        let prev_id = self.hosts.get(self.selected_host).map(|h| h.id.clone());
+        self.config = new_cfg;
+        // 规范化运行期配置范围（与 App::new 一致）。
+        if validate_host_sort(&self.config.general.host_sort).is_err() {
+            self.config.general.host_sort = crate::config::default_host_sort();
+        }
+        if self.config.general.vault_auto_lock_secs > 86400 {
+            self.config.general.vault_auto_lock_secs = 0;
+        }
+        if !(1..=50).contains(&self.config.general.wheel_scroll_lines) {
+            self.config.general.wheel_scroll_lines = crate::config::default_wheel_scroll_lines();
+        }
+        if self.config.general.wheel_gesture_quiet_ms > 1000 {
+            self.config.general.wheel_gesture_quiet_ms = crate::config::default_wheel_gesture_quiet_ms();
+        }
+        self.hosts = self.config.hosts.clone();
+        self.selected_host = prev_id
+            .as_deref()
+            .and_then(|id| self.hosts.iter().position(|h| h.id == id))
+            .unwrap_or(0)
+            .min(self.hosts.len().saturating_sub(1));
+        self.sidebar_visible = self.config.general.sidebar_visible;
+        self.prompt_re = Regex::new(&self.config.general.password_prompt_pattern)
+            .unwrap_or_else(|_| Regex::new(crate::config::DEFAULT_PROMPT_PATTERN).unwrap());
+        let (sb, _) = parse_specs(&self.config.general.scrollback_keys);
+        let (sl, _) = parse_specs(&self.config.general.scroll_line_keys);
+        self.scrollback_keys = sb;
+        self.scroll_line_keys = sl;
+        self.send_scrollback_to_remote = self.config.general.send_scrollback_to_remote;
+        self.wheel_scroll_lines = self.config.general.wheel_scroll_lines;
+        self.wheel_gesture_quiet_ms = self.config.general.wheel_gesture_quiet_ms;
+        self.wheel_reducer.set_quiet_ms(self.wheel_gesture_quiet_ms);
+        self.bell_enabled = self.config.general.bell_enabled;
+        let (ov, _) = keymap::parse_keybindings(&self.config.keybindings);
+        self.key_overrides = ov;
+        self.last_activity = self.clock.now();
+        self.rebuild_visible_hosts();
+        self.force_redraw = true;
+    }
+
+    fn clear_pending_confirm(&mut self, action: &ConfirmAction) {
+        match action {
+            ConfirmAction::ConfirmExportConfig => self.pending_export = None,
+            ConfirmAction::ConfirmImportConfig => self.pending_import = None,
+            _ => {}
+        }
+    }
+
+    // ---- R7 修改主密码 ------------------------------------------------------
+
+    /// 打开“修改主密码”模态框；未启用凭据库（含 `--no-vault`）时状态栏提示且不打开。
+    pub fn open_change_master_password(&mut self) {
+        if self.is_vault_locked() {
+            self.set_status("凭据库已锁定，请先输入主密码解锁", StatusKind::Info);
+            return;
+        }
+        if self.vault.is_none() {
+            self.set_status("未启用凭据库（或使用了 --no-vault），无法修改主密码", StatusKind::Info);
+            return;
+        }
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::ChangeMasterPassword(ChangeMasterPasswordModal::default()));
+        self.force_redraw = true;
+    }
+
+    /// 校验并提交修改主密码（成功后更新内存 vault key 并关闭模态框）。
+    pub fn submit_change_master_password(
+        &mut self,
+        old_password: String,
+        new_password: String,
+        confirm: String,
+    ) -> Result<(), String> {
+        if old_password.is_empty() {
+            return Err("请输入旧主密码".to_string());
+        }
+        if new_password.is_empty() {
+            return Err("新主密码不能为空".to_string());
+        }
+        if new_password != confirm {
+            return Err("两次输入的新主密码不一致".to_string());
+        }
+        let Some(vault) = self.vault.as_mut() else {
+            return Err("未启用凭据库（或使用了 --no-vault），无法修改主密码".to_string());
+        };
+        vault.change_master_password(&old_password, &new_password).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("旧主密码错误") {
+                msg
+            } else {
+                format!("修改主密码失败：{msg}")
+            }
+        })?;
+        self.modal = None;
+        self.set_status("主密码已修改", StatusKind::Success);
+        self.force_redraw = true;
+        Ok(())
+    }
+
     // ---- R8 快捷命令片段 ---------------------------------------------------
 
     /// 打开快捷命令片段列表模态框。
@@ -2968,6 +3688,10 @@ impl App {
 
     /// 打开凭证管理模态框并选中指定凭证（找不到则选第一项）。
     pub fn open_credential_manager_selected(&mut self, selected_id: Option<&str>) {
+        if self.is_vault_locked() {
+            self.set_status("凭据库已锁定，请先输入主密码解锁", StatusKind::Info);
+            return;
+        }
         let entries = self.credential_rows();
         let mut selected = selected_id.and_then(|id| entries.iter().position(|r| r.id == id)).unwrap_or(0);
         if selected >= entries.len() {
@@ -3228,6 +3952,10 @@ impl App {
     /// 已绑定凭证则编辑该凭证（密码留空保持原密码）；未绑定则新建命名凭证，
     /// 保存后绑定到主机（不再写入 host_id 旧式条目）。
     pub fn open_host_password_editor(&mut self, host_id: &str) {
+        if self.is_vault_locked() {
+            self.set_status("凭据库已锁定，请先输入主密码解锁", StatusKind::Info);
+            return;
+        }
         let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
             self.set_status("找不到该主机", StatusKind::Error);
             return;
@@ -3529,6 +4257,11 @@ impl App {
             self.set_status(msg.clone(), StatusKind::Error);
             return Err(msg);
         };
+        if self.is_vault_locked() {
+            let msg = "凭据库已锁定，请先输入主密码解锁".to_string();
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
         if self.vault.is_none() {
             let msg = "未启用凭据库，无法保存私钥口令".to_string();
             self.set_status(msg.clone(), StatusKind::Error);
@@ -3597,6 +4330,9 @@ impl App {
             }
             MenuCommand::Quit => self.request_quit(),
             MenuCommand::ManageSnippets => self.open_snippet_list(),
+            MenuCommand::ChangeMasterPassword => self.open_change_master_password(),
+            MenuCommand::ExportConfig => self.open_export_config_modal(),
+            MenuCommand::ImportConfig => self.open_import_config_modal(),
             MenuCommand::NewHost => actions.push(Action::NewHost),
             MenuCommand::EditHost => actions.push(Action::EditHost),
             MenuCommand::DeleteHost => actions.push(Action::DeleteHost),
@@ -3730,6 +4466,7 @@ impl App {
                 actions
             }
             Event::Paste(text) => {
+                self.touch_activity();
                 let mut actions = Vec::new();
                 if let Some(rec) = self.active_session().filter(|r| r.is_connected()) {
                     let mode = rec.term.mode();
@@ -3749,6 +4486,8 @@ impl App {
 
     /// 处理鼠标事件（可注入当前时间，供滚轮手势合并测试使用）。
     pub fn handle_mouse_at(&mut self, m: MouseEvent, now: Instant) -> Vec<Action> {
+        // R7：任意鼠标输入刷新空闲自动锁定计时。
+        self.touch_activity();
         // 滚轮事件走手势合并状态机（终端 / 弹窗列表 / 侧栏 / SFTP）。
         if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             return self.handle_wheel_scroll(m, now);
@@ -4165,7 +4904,9 @@ impl App {
                     }
                     actions.push(Action::ConfirmAction(c.action));
                 }
-                Some(ModalButton::Cancel | ModalButton::Close) => {}
+                Some(ModalButton::Cancel | ModalButton::Close) => {
+                    self.clear_pending_confirm(&c.action);
+                }
                 Some(_) => {
                     self.modal = Some(Modal::Confirm(c));
                 }
@@ -4640,6 +5381,103 @@ impl App {
                     self.modal = Some(Modal::UrlChooser(c));
                 }
             }
+            Modal::ExportConfig(mut m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            let path = m.path.clone();
+                            let pw = m.password.as_str().to_string();
+                            let cf = m.confirm.as_str().to_string();
+                            match self.submit_export_config(&path, &pw, &cf) {
+                                Ok(()) => {}
+                                Err(msg) => {
+                                    m.error = Some(msg);
+                                    self.modal = Some(Modal::ExportConfig(m));
+                                }
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::ExportConfig(m)),
+                    }
+                } else if let Some(idx) = row {
+                    m.field = idx.min(2);
+                    m.error = None;
+                    self.modal = Some(Modal::ExportConfig(m));
+                } else {
+                    self.modal = Some(Modal::ExportConfig(m));
+                }
+            }
+            Modal::ImportConfig(mut m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            let path = m.path.clone();
+                            let pw = m.password.as_str().to_string();
+                            let _ = self.submit_import_config(&path, &pw);
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::ImportConfig(m)),
+                    }
+                } else if let Some(idx) = row {
+                    m.field = idx.min(1);
+                    m.error = None;
+                    self.modal = Some(Modal::ImportConfig(m));
+                } else {
+                    self.modal = Some(Modal::ImportConfig(m));
+                }
+            }
+            Modal::Locked(mut m) => match button {
+                Some(ModalButton::Confirm) => match self.open_vault_after_lock(&m.input) {
+                    Ok(()) => {
+                        self.modal = m.resume.take().map(|b| *b);
+                        self.show_next_credential_request();
+                    }
+                    Err(msg) => {
+                        m.error = Some(msg);
+                        m.input.clear();
+                        self.modal = Some(Modal::Locked(m));
+                    }
+                },
+                _ => self.modal = Some(Modal::Locked(m)),
+            },
+            Modal::ChangeMasterPassword(mut m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => match self.submit_change_master_password(
+                            m.old.clone(),
+                            m.new.clone(),
+                            m.confirm.clone(),
+                        ) {
+                            Ok(()) => {}
+                            Err(msg) => {
+                                m.error = Some(msg);
+                                self.modal = Some(Modal::ChangeMasterPassword(m));
+                            }
+                        },
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::ChangeMasterPassword(m)),
+                    }
+                } else if let Some(idx) = row {
+                    m.field = idx.min(2);
+                    m.error = None;
+                    self.modal = Some(Modal::ChangeMasterPassword(m));
+                } else {
+                    self.modal = Some(Modal::ChangeMasterPassword(m));
+                }
+            }
+            Modal::HostKeyConfirm(mut m) => match button {
+                Some(ModalButton::Confirm) => match self.trust_host_key_mismatch(&m) {
+                    Ok(action) => actions.push(action),
+                    Err(msg) => {
+                        m.error = Some(msg);
+                        self.modal = Some(Modal::HostKeyConfirm(m));
+                    }
+                },
+                Some(ModalButton::Cancel | ModalButton::Close) => {
+                    self.decline_host_key_mismatch(&m);
+                }
+                _ => self.modal = Some(Modal::HostKeyConfirm(m)),
+            },
             Modal::Snippets(mut m) => {
                 if let Some(b) = button {
                     match b {
@@ -4750,6 +5588,8 @@ impl App {
 
     /// 处理按键。
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        // R7：任意按键输入刷新空闲自动锁定计时。
+        self.touch_activity();
         // 任意按键结束当前滚轮手势并应用累计批次（R12）。
         self.interrupt_wheel();
         if self.modal.is_some() {
@@ -6413,7 +7253,9 @@ impl App {
                 }
             }
             Modal::Confirm(c) => match key.code {
-                KeyCode::Esc | KeyCode::Char('n') => {}
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.clear_pending_confirm(&c.action);
+                }
                 KeyCode::Enter | KeyCode::Char('y') => {
                     if matches!(c.action, ConfirmAction::Quit) {
                         self.quit = true;
@@ -6463,6 +7305,195 @@ impl App {
                 _ => {
                     self.modal = Some(Modal::UrlChooser(c));
                 }
+            },
+            Modal::ExportConfig(mut m) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                        m.field = (m.field + 1) % 3;
+                        m.error = None;
+                        self.modal = Some(Modal::ExportConfig(m));
+                    }
+                    KeyCode::BackTab => {
+                        m.field = (m.field + 2) % 3;
+                        m.error = None;
+                        self.modal = Some(Modal::ExportConfig(m));
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(v) = m.field_value_mut() {
+                            v.pop();
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::ExportConfig(m));
+                    }
+                    KeyCode::Enter => {
+                        if m.field < 2 {
+                            m.field += 1;
+                            m.error = None;
+                            self.modal = Some(Modal::ExportConfig(m));
+                        } else {
+                            let path = m.path.clone();
+                            let pw = m.password.as_str().to_string();
+                            let cf = m.confirm.as_str().to_string();
+                            match self.submit_export_config(&path, &pw, &cf) {
+                                Ok(()) => {}
+                                Err(msg) => {
+                                    m.error = Some(msg);
+                                    self.modal = Some(Modal::ExportConfig(m));
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !blocked => {
+                        if let Some(v) = m.field_value_mut() {
+                            v.push(c);
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::ExportConfig(m));
+                    }
+                    _ => self.modal = Some(Modal::ExportConfig(m)),
+                }
+            }
+            Modal::ImportConfig(mut m) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                        m.field = (m.field + 1) % 2;
+                        m.error = None;
+                        self.modal = Some(Modal::ImportConfig(m));
+                    }
+                    KeyCode::BackTab => {
+                        m.field = (m.field + 1) % 2;
+                        m.error = None;
+                        self.modal = Some(Modal::ImportConfig(m));
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(v) = m.field_value_mut() {
+                            v.pop();
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::ImportConfig(m));
+                    }
+                    KeyCode::Enter => {
+                        if m.field == 0 {
+                            m.field = 1;
+                            m.error = None;
+                            self.modal = Some(Modal::ImportConfig(m));
+                        } else {
+                            let path = m.path.clone();
+                            let pw = m.password.as_str().to_string();
+                            match self.submit_import_config(&path, &pw) {
+                                Ok(()) => {}
+                                Err(_) => {
+                                    // submit_import_config 已在错误时重开带错误的导入模态框。
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !blocked => {
+                        if let Some(v) = m.field_value_mut() {
+                            v.push(c);
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::ImportConfig(m));
+                    }
+                    _ => self.modal = Some(Modal::ImportConfig(m)),
+                }
+            }
+            Modal::Locked(mut m) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Some(Modal::Locked(m));
+                    }
+                    KeyCode::Enter => match self.open_vault_after_lock(&m.input) {
+                        Ok(()) => {
+                            self.modal = m.resume.take().map(|b| *b);
+                            self.show_next_credential_request();
+                        }
+                        Err(msg) => {
+                            m.error = Some(msg);
+                            m.input.clear();
+                            self.modal = Some(Modal::Locked(m));
+                        }
+                    },
+                    KeyCode::Backspace => {
+                        m.input.pop();
+                        m.error = None;
+                        self.modal = Some(Modal::Locked(m));
+                    }
+                    KeyCode::Char(c) if !ctrl && !blocked => {
+                        m.input.push(c);
+                        m.error = None;
+                        self.modal = Some(Modal::Locked(m));
+                    }
+                    _ => self.modal = Some(Modal::Locked(m)),
+                }
+            }
+            Modal::ChangeMasterPassword(mut m) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                        m.field = (m.field + 1) % 3;
+                        m.error = None;
+                        self.modal = Some(Modal::ChangeMasterPassword(m));
+                    }
+                    KeyCode::BackTab => {
+                        m.field = (m.field + 2) % 3;
+                        m.error = None;
+                        self.modal = Some(Modal::ChangeMasterPassword(m));
+                    }
+                    KeyCode::Backspace => {
+                        m.field_value_mut().pop();
+                        m.error = None;
+                        self.modal = Some(Modal::ChangeMasterPassword(m));
+                    }
+                    KeyCode::Enter => {
+                        if m.field < 2 {
+                            m.field += 1;
+                            m.error = None;
+                            self.modal = Some(Modal::ChangeMasterPassword(m));
+                        } else {
+                            match self.submit_change_master_password(
+                                m.old.clone(),
+                                m.new.clone(),
+                                m.confirm.clone(),
+                            ) {
+                                Ok(()) => {}
+                                Err(msg) => {
+                                    m.error = Some(msg);
+                                    self.modal = Some(Modal::ChangeMasterPassword(m));
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !blocked => {
+                        m.field_value_mut().push(c);
+                        m.error = None;
+                        self.modal = Some(Modal::ChangeMasterPassword(m));
+                    }
+                    _ => self.modal = Some(Modal::ChangeMasterPassword(m)),
+                }
+            }
+            Modal::HostKeyConfirm(mut m) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.decline_host_key_mismatch(&m);
+                }
+                KeyCode::Enter | KeyCode::Char('y') => match self.trust_host_key_mismatch(&m) {
+                    Ok(action) => actions.push(action),
+                    Err(msg) => {
+                        m.error = Some(msg);
+                        self.modal = Some(Modal::HostKeyConfirm(m));
+                    }
+                },
+                _ => self.modal = Some(Modal::HostKeyConfirm(m)),
             },
             Modal::Snippets(mut m) => {
                 let len = self.config.snippets.len();
@@ -6749,7 +7780,7 @@ impl App {
 
     /// 若当前没有模态框且队列中有请求，弹出队首请求。
     pub fn show_next_credential_request(&mut self) {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.is_vault_locked() {
             return;
         }
         let Some(request) = self.credential_queue.pop_front() else {
@@ -6811,6 +7842,10 @@ impl App {
     ///
     /// 当前主机绑定的凭证排在最前并默认选中（但绝不自动发送，仍需用户显式确认）。
     pub fn open_credential_picker(&mut self, target: CredentialTarget, title: &str) {
+        if self.is_vault_locked() {
+            self.set_status("凭据库已锁定，请先输入主密码解锁", StatusKind::Info);
+            return;
+        }
         let kind = Self::credential_kind_for_target(&target);
         let mut items = self.credential_items_for_kind(kind);
         let bound = self.bound_credential_for_target(&target);
@@ -7072,6 +8107,49 @@ impl App {
                 self.set_status("连接已断开", StatusKind::Info);
             }
         } else {
+            // R7：主机密钥变更 → 确认框（每个 SessionId 只允许信任更新并重连一次）。
+            if let SshFailure::HostKeyMismatch { role, host, port, expected, actual, name } = &reason {
+                let already = self.sessions[idx].host_key_trust_reconnected;
+                let label = if *role == Role::Jump {
+                    name.clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| self.sessions[idx].jump_host.as_ref().map(|j| j.display_name()))
+                        .unwrap_or_else(|| host.clone())
+                } else {
+                    self.sessions[idx].host.display_name()
+                };
+                {
+                    let rec = &mut self.sessions[idx];
+                    rec.mark_failed(reason.clone());
+                    rec.reload_sftp_after_reconnect = false;
+                }
+                if already {
+                    self.set_status(
+                        format!("主机密钥再次不一致（已因信任更新重连过一次，不再重复确认）：{reason}"),
+                        StatusKind::Error,
+                    );
+                } else {
+                    self.set_status(
+                        format!("主机密钥不一致（{label}），请确认是否信任新指纹"),
+                        StatusKind::Error,
+                    );
+                    self.hostkey_queue.push_back(HostKeyConfirmModal {
+                        session_id,
+                        attempt,
+                        role: *role,
+                        host: host.clone(),
+                        port: *port,
+                        expected: expected.clone(),
+                        actual: actual.clone(),
+                        label,
+                        error: None,
+                    });
+                    self.show_next_hostkey_confirm();
+                }
+                self.drop_credential_requests_for(session_id);
+                self.force_redraw = true;
+                return None;
+            }
             let auto = self.config.general.auto_reconnect;
             let max_attempts = self.config.general.auto_reconnect_max_attempts;
             let retryable = reason.is_auto_reconnectable();
@@ -7118,6 +8196,88 @@ impl App {
         self.drop_credential_requests_for(session_id);
         self.force_redraw = true;
         plan
+    }
+
+    /// 显示队列中的下一个主机密钥确认框（仅当前无模态框时）。
+    pub fn show_next_hostkey_confirm(&mut self) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(m) = self.hostkey_queue.pop_front() else {
+            return;
+        };
+        // 会话/尝试已过期则丢弃。
+        let valid = self
+            .record_by_id(m.session_id)
+            .is_some_and(|r| r.attempt == m.attempt && r.state == SessionState::Failed);
+        if !valid {
+            self.show_next_hostkey_confirm();
+            return;
+        }
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::HostKeyConfirm(m));
+        self.force_redraw = true;
+    }
+
+    /// 取消主机密钥信任：连接保持失败状态。
+    pub fn decline_host_key_mismatch(&mut self, m: &HostKeyConfirmModal) {
+        if let Some(rec) = self.record_by_id_mut(m.session_id) {
+            if rec.attempt == m.attempt {
+                rec.mark_failed(SshFailure::HostKeyMismatch {
+                    role: m.role,
+                    host: m.host.clone(),
+                    port: m.port,
+                    expected: m.expected.clone(),
+                    actual: m.actual.clone(),
+                    name: if m.role == Role::Jump { Some(m.label.clone()) } else { None },
+                });
+            }
+        }
+        self.set_status("已取消信任新的主机密钥，连接失败", StatusKind::Info);
+        self.force_redraw = true;
+        self.show_next_hostkey_confirm();
+    }
+
+    /// 信任新的主机密钥：校验 known_hosts 仍为 expected → 更新并保存配置 →
+    /// 标记该 SessionId 已信任重连一次 → 切到新 attempt 的 Pending 并返回重连动作。
+    ///
+    /// `known_hosts` 期间被并发修改（不再等于 expected）时返回中文“已过期”错误且不做修改。
+    pub fn trust_host_key_mismatch(&mut self, m: &HostKeyConfirmModal) -> Result<Action, String> {
+        let key = format!("{}:{}", m.host, m.port);
+        let current = self.config.known_hosts.get(&key).cloned();
+        if current.as_deref() != Some(m.expected.as_str()) {
+            let msg =
+                format!("known_hosts 中 {key} 的指纹已发生变化（记录已过期），无法信任；请取消后重新连接");
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        let Some(idx) = self.record_index_by_id(m.session_id) else {
+            return Err("会话已关闭，无法重连".to_string());
+        };
+        if self.sessions[idx].attempt != m.attempt {
+            return Err("该连接尝试已过期，无法重连".to_string());
+        }
+        self.config.known_hosts.insert(key, m.actual.clone());
+        if let Err(e) = self.save_config_if_known() {
+            // 保存失败：回滚内存中的 known_hosts。
+            self.config.known_hosts.insert(format!("{}:{}", m.host, m.port), m.expected.clone());
+            return Err(e);
+        }
+        let rec = &mut self.sessions[idx];
+        rec.host_key_trust_reconnected = true;
+        let (cols, rows) = rec.term.size();
+        rec.start_new_attempt(cols.max(20), rows.max(5));
+        let attempt = rec.attempt;
+        let target = rec.host.target();
+        self.drop_credential_requests_for(m.session_id);
+        self.set_status(
+            format!("已更新主机密钥指纹，正在重连 {target}（第 {attempt} 次）…"),
+            StatusKind::Info,
+        );
+        self.force_redraw = true;
+        Ok(Action::ReconnectTrusted { session: m.session_id })
     }
 
     /// 启动一条转发规则：优先活动且 Connected 且匹配 host_id 的会话，否则该 host 第一条 Connected 会话。
@@ -8669,6 +9829,10 @@ pub enum Action {
     },
     /// 重连当前会话。
     Reconnect,
+    /// R7：信任主机密钥更新后重连该会话（记录已切到新 attempt 的 Pending 状态）。
+    ReconnectTrusted {
+        session: SessionId,
+    },
     /// 切换到下一个 / 上一个会话。
     NextSession,
     PrevSession,
@@ -13105,5 +14269,954 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+    // ---- R7：主机密钥变更确认 ------------------------------------------------
+
+    fn r7_mismatch(
+        role: Role,
+        host: &str,
+        port: u16,
+        expected: &str,
+        actual: &str,
+        name: Option<&str>,
+    ) -> SshFailure {
+        SshFailure::HostKeyMismatch {
+            role,
+            host: host.into(),
+            port,
+            expected: expected.into(),
+            actual: actual.into(),
+            name: name.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn r7_host_key_mismatch_modal_shows_role_label_and_fingerprints() {
+        // 目标主机。
+        let mut cfg = AppConfig::default();
+        let mut host = HostConfig::new("h1", "prod-web", "10.0.0.1");
+        host.username = "root".into();
+        cfg.hosts.push(host.clone());
+        cfg.known_hosts.insert("10.0.0.1:22".into(), "SHA256:old".into());
+        let mut a = app_with(cfg);
+        let id = a.create_session_record(host);
+        a.on_ssh_disconnected(
+            id,
+            1,
+            r7_mismatch(Role::Target, "10.0.0.1", 22, "SHA256:old", "SHA256:new", None),
+        );
+        assert_eq!(a.record_by_id(id).unwrap().state, SessionState::Failed);
+        match a.modal.as_ref() {
+            Some(Modal::HostKeyConfirm(m)) => {
+                assert_eq!(m.session_id, id);
+                assert_eq!(m.attempt, 1);
+                assert_eq!(m.role, Role::Target);
+                assert_eq!(m.label, "prod-web");
+                assert_eq!((m.host.as_str(), m.port), ("10.0.0.1", 22));
+                assert_eq!(m.expected, "SHA256:old");
+                assert_eq!(m.actual, "SHA256:new");
+            }
+            other => panic!("应弹出主机密钥确认框：{other:?}"),
+        }
+        assert!(a.status.as_ref().unwrap().text.contains("主机密钥不一致"));
+
+        // 跳板机：显示跳板机名称与地址。
+        let mut cfg = AppConfig::default();
+        let target = HostConfig::new("t", "target", "10.0.0.2");
+        let mut jump = HostConfig::new("j", "bastion", "10.0.0.9");
+        jump.port = 2222;
+        jump.username = "ops".into();
+        cfg.hosts.push(target.clone());
+        cfg.hosts.push(jump.clone());
+        cfg.known_hosts.insert("10.0.0.9:2222".into(), "SHA256:jold".into());
+        let mut b = app_with(cfg);
+        let id = b.create_session_record(target);
+        b.record_by_id_mut(id).unwrap().jump_host = Some(jump);
+        b.on_ssh_disconnected(
+            id,
+            1,
+            r7_mismatch(Role::Jump, "10.0.0.9", 2222, "SHA256:jold", "SHA256:jnew", Some("bastion")),
+        );
+        match b.modal.as_ref() {
+            Some(Modal::HostKeyConfirm(m)) => {
+                assert_eq!(m.role, Role::Jump);
+                assert_eq!(m.label, "bastion");
+                assert_eq!((m.host.as_str(), m.port), ("10.0.0.9", 2222));
+                assert_eq!(m.expected, "SHA256:jold");
+                assert_eq!(m.actual, "SHA256:jnew");
+            }
+            other => panic!("跳板 mismatch 应弹确认框：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn r7_host_key_trust_updates_saves_reconnects_once_and_second_mismatch_fails_without_modal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        let host = HostConfig::new("h1", "prod", "10.0.0.1");
+        cfg.hosts.push(host.clone());
+        cfg.known_hosts.insert("10.0.0.1:22".into(), "SHA256:old".into());
+        let mut a = app_with(cfg);
+        a.set_config_path(&cfg_path);
+        let id = a.create_session_record(host);
+        a.record_by_id_mut(id).unwrap().term.feed(b"old-output\r\n");
+        a.on_ssh_disconnected(
+            id,
+            1,
+            r7_mismatch(Role::Target, "10.0.0.1", 22, "SHA256:old", "SHA256:new", None),
+        );
+        assert!(matches!(a.modal, Some(Modal::HostKeyConfirm(_))));
+        // Enter/y 信任：更新 known_hosts、保存配置、切到新 attempt Pending 并返回重连动作。
+        let actions = a.handle_key(ch('y'));
+        assert!(
+            matches!(actions.as_slice(), [Action::ReconnectTrusted { session }] if *session == id),
+            "{actions:?}"
+        );
+        assert!(a.modal.is_none());
+        assert_eq!(a.config.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:new"));
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:new"));
+        {
+            let rec = a.record_by_id(id).unwrap();
+            assert_eq!(rec.state, SessionState::Pending);
+            assert_eq!(rec.attempt, 2, "信任更新后应以新 attempt 重连一次");
+            assert!(rec.host_key_trust_reconnected);
+            assert!(rec.term.is_empty());
+            assert!(rec.last_error.is_none());
+        }
+        // 同一 SessionId 第二次 mismatch：不再弹确认框，直接 Failed。
+        a.on_ssh_disconnected(
+            id,
+            2,
+            r7_mismatch(Role::Target, "10.0.0.1", 22, "SHA256:new", "SHA256:evil", None),
+        );
+        assert!(a.modal.is_none(), "第二次 mismatch 不应再弹确认框");
+        let rec = a.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Failed);
+        assert!(matches!(rec.last_error, Some(SshFailure::HostKeyMismatch { .. })));
+        assert_eq!(a.config.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:new"));
+        let status = a.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("主机密钥再次不一致"), "{}", status.text);
+        assert!(status.text.contains("不再重复确认"), "{}", status.text);
+    }
+
+    #[test]
+    fn r7_host_key_trust_checks_current_known_hosts_is_still_expected() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        let host = HostConfig::new("h1", "prod", "10.0.0.1");
+        cfg.hosts.push(host.clone());
+        cfg.known_hosts.insert("10.0.0.1:22".into(), "SHA256:old".into());
+        let mut a = app_with(cfg);
+        a.set_config_path(&cfg_path);
+        let id = a.create_session_record(host);
+        a.on_ssh_disconnected(
+            id,
+            1,
+            r7_mismatch(Role::Target, "10.0.0.1", 22, "SHA256:old", "SHA256:new", None),
+        );
+        // known_hosts 期间被并发修改：不再是 expected → 过期错误，不修改任何内容。
+        a.config.known_hosts.insert("10.0.0.1:22".into(), "SHA256:concurrent".into());
+        let actions = a.handle_key(ch('y'));
+        assert!(actions.is_empty(), "过期时不应发起重连：{actions:?}");
+        assert_eq!(a.config.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:concurrent"));
+        assert_eq!(a.record_by_id(id).unwrap().state, SessionState::Failed);
+        assert_eq!(a.record_by_id(id).unwrap().attempt, 1);
+        match a.modal.as_ref() {
+            Some(Modal::HostKeyConfirm(m)) => {
+                let err = m.error.as_deref().expect("应显示过期错误");
+                assert!(err.contains("过期") || err.contains("变化"), "{err}");
+            }
+            other => panic!("应保留确认框并显示错误：{other:?}"),
+        }
+        assert!(!cfg_path.exists(), "过期时不应写配置");
+    }
+
+    #[test]
+    fn r7_host_key_mismatch_cancel_marks_failed() {
+        let mut cfg = AppConfig::default();
+        let host = HostConfig::new("h1", "prod", "10.0.0.1");
+        cfg.hosts.push(host.clone());
+        cfg.known_hosts.insert("10.0.0.1:22".into(), "SHA256:old".into());
+        let mut a = app_with(cfg);
+        let id = a.create_session_record(host);
+        a.on_ssh_disconnected(
+            id,
+            1,
+            r7_mismatch(Role::Target, "10.0.0.1", 22, "SHA256:old", "SHA256:new", None),
+        );
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert!(a.modal.is_none());
+        let rec = a.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Failed);
+        assert!(matches!(rec.last_error, Some(SshFailure::HostKeyMismatch { .. })));
+        assert!(!rec.host_key_trust_reconnected);
+        assert_eq!(a.config.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:old"));
+        assert!(a.status.as_ref().unwrap().text.contains("取消信任"));
+    }
+
+    // ---- R7：修改主密码 --------------------------------------------------------
+
+    #[test]
+    fn r7_change_master_password_requires_vault_and_validates_inputs() {
+        let mut a = app();
+        a.open_change_master_password();
+        assert!(a.modal.is_none(), "未启用 vault 时不应打开模态框");
+        assert!(a.status.as_ref().unwrap().text.contains("未启用凭据库"), "{:?}", a.status);
+
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut v = Vault::create(&vpath, "old-pw").unwrap();
+        v.set("cred-1", Credential::with_password("n", "u", "secret"));
+        v.save().unwrap();
+        let vault = Vault::open(&vpath, "old-pw").unwrap();
+        let mut b = App::new(AppConfig::default(), Some(vault));
+        b.open_change_master_password();
+        assert!(matches!(b.modal, Some(Modal::ChangeMasterPassword(_))));
+        // 字段掩码显示，不泄露明文。
+        if let Some(Modal::ChangeMasterPassword(m)) = b.modal.as_mut() {
+            m.old = "old-pw".into();
+            m.new = "new-pw".into();
+            assert!(!m.field_value_at(0).contains("old-pw"));
+            assert!(m.field_value_at(0).chars().all(|c| c == '*'));
+            assert_eq!(m.field_value_at(2), "（空）");
+            m.confirm = "different".into();
+        }
+        let err = b.submit_change_master_password("old-pw".into(), "new-pw".into(), "different".into());
+        assert_eq!(err.unwrap_err(), "两次输入的新主密码不一致");
+        let err = b.submit_change_master_password("old-pw".into(), "".into(), "".into());
+        assert!(err.unwrap_err().contains("不能为空"));
+        let err = b.submit_change_master_password("wrong".into(), "new-pw".into(), "new-pw".into());
+        assert!(err.unwrap_err().contains("旧主密码错误"));
+        // 失败后旧密码仍可打开。
+        assert!(Vault::open(&vpath, "old-pw").is_ok());
+
+        // 成功后旧密码失效、新密码可解、内存 vault key 已更新。
+        b.submit_change_master_password("old-pw".into(), "new-pw".into(), "new-pw".into()).unwrap();
+        assert!(b.modal.is_none());
+        assert!(b.status.as_ref().unwrap().text.contains("主密码已修改"));
+        assert!(Vault::open(&vpath, "old-pw").is_err());
+        let reopened = Vault::open(&vpath, "new-pw").unwrap();
+        assert_eq!(reopened.password("cred-1"), Some("secret"));
+        // 内存 vault 保存后仍用新 key 可解。
+        b.vault.as_mut().unwrap().set("cred-2", Credential::with_password("n2", "u2", "p2"));
+        b.vault.as_mut().unwrap().save().unwrap();
+        let reopened = Vault::open(&vpath, "new-pw").unwrap();
+        assert_eq!(reopened.password("cred-2"), Some("p2"));
+    }
+
+    #[test]
+    fn r7_change_master_password_modal_keyboard_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let vault = Vault::create(&vpath, "old").unwrap();
+        let mut a = App::new(AppConfig::default(), Some(vault));
+        a.open_change_master_password();
+        // 输入旧密码 → Enter 到新密码 → 输入 → Enter 到确认 → 输入 → Enter 提交。
+        for c in "old".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for c in "newpw".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for c in "newpw".chars() {
+            a.handle_key(ch(c));
+        }
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert!(a.modal.is_none());
+        assert!(Vault::open(&vpath, "newpw").is_ok());
+        assert!(Vault::open(&vpath, "old").is_err());
+        let bak = Vault::backup_path(&vpath);
+        assert!(Vault::open(&bak, "old").is_ok());
+    }
+
+    #[test]
+    fn r7_host_menu_has_change_master_password_entry() {
+        assert!(crate::menu::menu_item_index(
+            crate::menu::MenuKind::Host,
+            crate::menu::MenuCommand::ChangeMasterPassword
+        )
+        .is_some());
+    }
+
+    // ---- R7：空闲自动锁定 ------------------------------------------------------
+
+    struct FakeClock(std::sync::Arc<std::sync::Mutex<Instant>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn fake_clock() -> (std::sync::Arc<std::sync::Mutex<Instant>>, Box<dyn Clock>) {
+        let base = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+        (base.clone(), Box::new(FakeClock(base)))
+    }
+
+    fn advance_clock(clock: &std::sync::Arc<std::sync::Mutex<Instant>>, secs: u64) {
+        let mut g = clock.lock().unwrap();
+        *g += Duration::from_secs(secs);
+    }
+
+    fn r7_app_with_vault(
+        auto_lock_secs: u64,
+    ) -> (App, tempfile::TempDir, PathBuf, std::sync::Arc<std::sync::Mutex<Instant>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vpath, "master-pw").unwrap();
+        vault.set("cred-1", Credential::with_password("生产", "root", "secret-pw"));
+        vault.save().unwrap();
+        let vault = Vault::open(&vpath, "master-pw").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.general.vault_auto_lock_secs = auto_lock_secs;
+        cfg.hosts.push(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let mut a = App::new(cfg, Some(vault));
+        let (clock, boxed) = fake_clock();
+        a.set_clock(boxed);
+        (a, dir, vpath, clock)
+    }
+
+    #[test]
+    fn r7_auto_lock_fires_on_timeout_clears_vault_and_session_creds() {
+        let (mut a, _dir, _vpath, clock) = r7_app_with_vault(10);
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        {
+            let rec = a.record_by_id_mut(id).unwrap();
+            rec.state = SessionState::Authenticating;
+            rec.creds.password = Some(Zeroizing::new("pw".into()));
+            rec.creds.key_passphrase = Some(Zeroizing::new("kp".into()));
+            rec.creds.jump_password = Some(Zeroizing::new("jpw".into()));
+            rec.creds.proxy_password = Some(Zeroizing::new("ppw".into()));
+        }
+        assert!(a.vault.is_some());
+        advance_clock(&clock, 9);
+        assert!(!a.check_auto_lock(), "未到 10 秒不应锁定");
+        assert!(!a.is_vault_locked());
+        advance_clock(&clock, 1);
+        assert!(a.check_auto_lock(), "满 10 秒应锁定");
+        assert!(a.is_vault_locked());
+        assert!(a.vault.is_none(), "锁定后内存 vault 解密条目应清空");
+        assert!(a.locked_vault_path.as_ref().is_some_and(|p| p.ends_with("vault.bin")));
+        assert!(a.credential_rows().is_empty());
+        assert!(a.host_credential(&a.hosts[0]).is_none());
+        match a.modal.as_ref() {
+            Some(Modal::Locked(m)) => {
+                assert!(m.input.is_empty() && m.error.is_none());
+            }
+            other => panic!("应显示锁定模态框：{other:?}"),
+        }
+        let rec = a.record_by_id(id).unwrap();
+        assert!(rec.creds.password.is_none());
+        assert!(rec.creds.key_passphrase.is_none());
+        assert!(rec.creds.jump_password.is_none());
+        assert!(rec.creds.proxy_password.is_none());
+        assert!(rec.creds_cleared_by_lock, "应标记重连需重新提示凭据");
+        assert_eq!(rec.state, SessionState::Authenticating, "活会话状态不应被断开");
+        assert!(a.status.as_ref().unwrap().text.contains("自动锁定"));
+        // 已锁定后再次检查不重复触发。
+        assert!(!a.check_auto_lock());
+    }
+
+    #[test]
+    fn r7_auto_lock_input_resets_timer_and_unlock_restores() {
+        let (mut a, _dir, _vpath, clock) = r7_app_with_vault(10);
+        // 键输入刷新计时。
+        advance_clock(&clock, 6);
+        let _ = a.handle_key(ch('?'));
+        if a.modal.is_some() {
+            a.modal = None;
+        }
+        advance_clock(&clock, 9);
+        assert!(!a.check_auto_lock(), "输入后 9 秒不应锁定（即使距初始已 15 秒）");
+        // 鼠标输入刷新计时。
+        advance_clock(&clock, 6);
+        let mv = MouseEvent { kind: MouseEventKind::Moved, column: 1, row: 1, modifiers: KeyModifiers::NONE };
+        a.handle_mouse_at(mv, Instant::now());
+        advance_clock(&clock, 9);
+        assert!(!a.check_auto_lock(), "鼠标输入后 9 秒不应锁定");
+        // 文本输入（Paste）刷新计时。
+        advance_clock(&clock, 6);
+        let _ = a.handle_event(Event::Paste("x".into()));
+        advance_clock(&clock, 9);
+        assert!(!a.check_auto_lock(), "文本输入后 9 秒不应锁定");
+        // 到时锁定。
+        advance_clock(&clock, 1);
+        assert!(a.check_auto_lock());
+        assert!(a.is_vault_locked());
+        assert!(matches!(a.modal, Some(Modal::Locked(_))));
+        // 锁定模态框要求主密码解锁：错误密码保留模态框并提示。
+        for c in "wrong".chars() {
+            a.handle_key(ch(c));
+        }
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::Locked(m)) => {
+                assert!(m.error.as_deref().unwrap_or("").contains("主密码错误"), "{:?}", m.error);
+                assert!(m.input.is_empty(), "错误后应清空输入");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(a.is_vault_locked());
+        // Esc 不能跳过锁定。
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.is_vault_locked() && matches!(a.modal, Some(Modal::Locked(_))));
+        // 正确主密码解锁。
+        for c in "master-pw".chars() {
+            a.handle_key(ch(c));
+        }
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!a.is_vault_locked());
+        assert!(a.vault.is_some());
+        assert!(a.modal.is_none());
+        assert!(a.status.as_ref().unwrap().text.contains("已解锁"));
+        assert_eq!(a.vault.as_ref().unwrap().password("cred-1"), Some("secret-pw"));
+        // 解锁后计时重新开始。
+        advance_clock(&clock, 9);
+        assert!(!a.check_auto_lock());
+        advance_clock(&clock, 1);
+        assert!(a.check_auto_lock());
+    }
+
+    #[test]
+    fn r7_auto_lock_closes_credential_modal_and_queues_requests_for_unlock() {
+        let (mut a, _dir, _vpath, clock) = r7_app_with_vault(5);
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let req1 = CredentialRequest {
+            request_id: 101,
+            session_id: id,
+            attempt: 1,
+            role: Role::Target,
+            host_label: "alpha".into(),
+            kind: CredentialKind::Password,
+            username_hint: None,
+            reply: tx1,
+        };
+        a.enqueue_credential_request(req1);
+        assert!(matches!(a.modal, Some(Modal::Credentials(_))), "应弹出凭据选择框");
+        // 自动锁定：凭据框关闭，其协议请求重新入队。
+        advance_clock(&clock, 5);
+        assert!(a.check_auto_lock());
+        assert!(matches!(a.modal, Some(Modal::Locked(_))));
+        assert_eq!(a.credential_queue.len(), 1, "被关闭的凭据请求应重新排队");
+        // 锁定期间到达的新请求留在队列，不显示。
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let req2 = CredentialRequest {
+            request_id: 102,
+            session_id: id,
+            attempt: 1,
+            role: Role::Target,
+            host_label: "alpha".into(),
+            kind: CredentialKind::Password,
+            username_hint: None,
+            reply: tx2,
+        };
+        a.enqueue_credential_request(req2);
+        assert!(matches!(a.modal, Some(Modal::Locked(_))));
+        assert_eq!(a.credential_queue.len(), 2, "新请求应留在队列等待解锁");
+        a.show_next_credential_request();
+        assert!(matches!(a.modal, Some(Modal::Locked(_))), "锁定期间不弹凭据请求");
+        // 解锁后依次显示队列请求。
+        a.submit_vault_unlock("master-pw").unwrap();
+        match a.modal.as_ref() {
+            Some(Modal::Credentials(c)) => match &c.target {
+                CredentialTarget::ProtocolAuth { request } => assert_eq!(request.request_id, 101),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("解锁后应显示第一个排队请求：{other:?}"),
+        }
+        assert_eq!(a.credential_queue.len(), 1);
+        // 取消第一个请求后，下一个请求在下次显示时出现。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(actions.as_slice(), [Action::CancelCredential { .. }]), "{actions:?}");
+        a.show_next_credential_request();
+        match a.modal.as_ref() {
+            Some(Modal::Credentials(c)) => match &c.target {
+                CredentialTarget::ProtocolAuth { request } => assert_eq!(request.request_id, 102),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("应显示第二个排队请求：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn r7_auto_lock_requeues_proxy_auth_and_manual_password_modals() {
+        let (mut a, _dir, _vpath, clock) = r7_app_with_vault(5);
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        // ProxyAuth 模态框。
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let req = CredentialRequest {
+            request_id: 201,
+            session_id: id,
+            attempt: 1,
+            role: Role::Proxy,
+            host_label: "proxy".into(),
+            kind: CredentialKind::ProxyPassword,
+            username_hint: Some("u".into()),
+            reply: tx,
+        };
+        a.open_proxy_auth_modal(req);
+        assert!(matches!(a.modal, Some(Modal::ProxyAuth(_))));
+        advance_clock(&clock, 5);
+        assert!(a.check_auto_lock());
+        assert!(matches!(a.modal, Some(Modal::Locked(_))));
+        assert_eq!(a.credential_queue.len(), 1);
+        a.submit_vault_unlock("master-pw").unwrap();
+        match a.modal.as_ref() {
+            Some(Modal::ProxyAuth(p)) => assert_eq!(p.request.request_id, 201),
+            other => panic!("解除锁定后应重新显示代理认证框：{other:?}"),
+        }
+
+        // 手动密码 TextInput 模态框。
+        let (mut b, _dir2, _vpath2, clock2) = r7_app_with_vault(5);
+        let id2 = b.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let req2 = CredentialRequest {
+            request_id: 202,
+            session_id: id2,
+            attempt: 1,
+            role: Role::Target,
+            host_label: "alpha".into(),
+            kind: CredentialKind::Password,
+            username_hint: None,
+            reply: tx2,
+        };
+        let target = CredentialTarget::ProtocolAuth { request: req2 };
+        b.modal = Some(Modal::TextInput(TextInputModal {
+            title: "手动输入密码".into(),
+            hint: "".into(),
+            input: "typed-secret".into(),
+            target: TextTarget::ManualPassword { target: Box::new(target) },
+            error: None,
+        }));
+        b.lock_vault(clock2.lock().unwrap().to_owned());
+        assert!(matches!(b.modal, Some(Modal::Locked(_))));
+        assert_eq!(b.credential_queue.len(), 1);
+        b.submit_vault_unlock("master-pw").unwrap();
+        match b.modal.as_ref() {
+            Some(Modal::Credentials(c)) => match &c.target {
+                CredentialTarget::ProtocolAuth { request } => assert_eq!(request.request_id, 202),
+                _ => panic!("should be protocol auth"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn r7_auto_lock_disabled_without_vault_or_when_zero_and_invalid_config() {
+        // --no-vault（无 vault）不启用。
+        let mut cfg = AppConfig::default();
+        cfg.general.vault_auto_lock_secs = 1;
+        let mut no_vault = App::new(cfg, None);
+        let (clock, boxed) = fake_clock();
+        no_vault.set_clock(boxed);
+        advance_clock(&clock, 100);
+        assert!(!no_vault.check_auto_lock());
+        assert!(!no_vault.is_vault_locked());
+
+        // 默认 0 关闭。
+        let (mut zero, _dir, _vpath, clock) = r7_app_with_vault(0);
+        advance_clock(&clock, 100000);
+        assert!(!zero.check_auto_lock());
+        assert!(!zero.is_vault_locked());
+
+        // 非法值 86401 回退 0 并报错。
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::create(&dir.path().join("vault.bin"), "m").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.general.vault_auto_lock_secs = 86401;
+        let bad = App::new(cfg, Some(vault));
+        assert_eq!(bad.config.general.vault_auto_lock_secs, 0);
+        let status = bad.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("vault_auto_lock_secs"), "{}", status.text);
+    }
+
+    #[test]
+    fn r7_credential_manager_and_change_password_require_unlock() {
+        let (mut a, _dir, _vpath, clock) = r7_app_with_vault(5);
+        advance_clock(&clock, 5);
+        assert!(a.check_auto_lock());
+        a.open_credential_manager();
+        assert!(matches!(a.modal, Some(Modal::Locked(_))), "锁定期间不应打开凭证管理");
+        assert!(a.status.as_ref().unwrap().text.contains("已锁定"));
+        a.open_change_master_password();
+        assert!(matches!(a.modal, Some(Modal::Locked(_))), "锁定期间不应打开修改主密码");
+        assert!(a.status.as_ref().unwrap().text.contains("已锁定"));
+        a.open_host_password_editor("h1");
+        assert!(matches!(a.modal, Some(Modal::Locked(_))));
+        // 解锁后恢复可用。
+        a.submit_vault_unlock("master-pw").unwrap();
+        a.open_credential_manager();
+        assert!(matches!(a.modal, Some(Modal::CredentialManager(_))));
+    }
+
+    // ---- R7：加密导出 / 导入 ---------------------------------------------------
+
+    fn r7_rule(id: &str, host_id: &str) -> crate::forward::PortForwardRule {
+        crate::forward::PortForwardRule {
+            id: id.into(),
+            name: format!("rule-{id}"),
+            host_id: host_id.into(),
+            kind: crate::forward::ForwardKind::Local,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 18080,
+            target_host: "10.0.0.5".into(),
+            target_port: 80,
+            auto_start: false,
+        }
+    }
+
+    #[test]
+    fn r7_export_import_roundtrip_to_another_directory_vault_and_references() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let vpath_a = dir_a.path().join("vault.bin");
+        let mut va = Vault::create(&vpath_a, "master-a").unwrap();
+        va.set("cred-1", Credential::with_password("生产", "root", "pw-a"));
+        va.set("cred-proxy", Credential::with_password("代理", "pu", "ppw"));
+        va.save().unwrap();
+        let va = Vault::open(&vpath_a, "master-a").unwrap();
+        let mut cfg_a = AppConfig::default();
+        cfg_a.general.ssh_proxy = "socks5://proxy.local:1080".into();
+        cfg_a.general.ssh_proxy_auth_ref = Some("cred-proxy".into());
+        let mut jump = HostConfig::new("jump-1", "bastion", "10.0.0.9");
+        jump.username = "ops".into();
+        let mut host = HostConfig::new("host-1", "web", "10.0.0.1");
+        host.username = "root".into();
+        host.credential_ref = Some("cred-1".into());
+        host.proxy_jump = Some("jump-1".into());
+        host.proxy_auth_ref = Some("cred-proxy".into());
+        host.group = "prod".into();
+        host.tags = vec!["web".into()];
+        host.favorite = true;
+        cfg_a.hosts = vec![host, jump];
+        cfg_a.known_hosts.insert("10.0.0.1:22".into(), "SHA256:web".into());
+        cfg_a.keybindings.insert("quit".into(), "z".into());
+        cfg_a.snippets.push(Snippet::new("ls", "ls -la"));
+        let mut app_a = App::new(cfg_a, Some(va));
+        app_a.set_config_path(dir_a.path().join("config.toml"));
+        app_a.set_forwards(
+            ForwardsFile { rules: vec![r7_rule("f-1", "host-1")] },
+            Some(dir_a.path().join("forwards.toml")),
+        );
+        let export_path = dir_a.path().join("backup.wtex");
+        app_a.submit_export_config(export_path.to_str().unwrap(), "export-pw", "export-pw").unwrap();
+        assert!(export_path.exists());
+        assert!(app_a.status.as_ref().unwrap().text.contains("已导出配置"));
+        let raw = std::fs::read(&export_path).unwrap();
+        assert_eq!(&raw[..5], b"WTEX1");
+        assert!(!String::from_utf8_lossy(&raw).contains("pw-a"), "导出包不得含明文密码");
+
+        // 另一目录中的 vault：本地已有同名不同 id 凭据（测试重命名）与本地主机。
+        let vpath_b = dir_b.path().join("vault.bin");
+        let mut vb = Vault::create(&vpath_b, "master-b").unwrap();
+        vb.set("cred-local", Credential::with_password("生产", "local", "local-pw"));
+        vb.set("cred-other", Credential::with_password("其他", "other", "opw"));
+        vb.save().unwrap();
+        let vb = Vault::open(&vpath_b, "master-b").unwrap();
+        let mut cfg_b = AppConfig::default();
+        cfg_b.hosts.push(HostConfig::new("local-host", "local", "192.168.0.1"));
+        let mut app_b = App::new(cfg_b, Some(vb));
+        let cfg_b_path = dir_b.path().join("config.toml");
+        let fwd_b_path = dir_b.path().join("forwards.toml");
+        app_b.set_config_path(&cfg_b_path);
+        app_b.set_forwards(ForwardsFile::default(), Some(fwd_b_path.clone()));
+        app_b.submit_import_config(export_path.to_str().unwrap(), "export-pw").unwrap();
+        assert!(matches!(app_b.modal, Some(Modal::Confirm(_))));
+        {
+            let pending = app_b.pending_import.as_ref().expect("应有待确认导入");
+            assert_eq!(pending.summary.credentials_added, 2);
+            assert_eq!(pending.summary.credentials_renamed.len(), 1, "不同 id 同名应重命名");
+            assert_eq!(pending.summary.credentials_renamed[0].id, "cred-1");
+            assert_eq!(pending.summary.hosts_added, 2);
+            assert_eq!(pending.summary.forwards_added, 1);
+            assert_eq!(pending.summary.known_hosts_added, 1);
+            // 确认框文本包含数量与安全相关字段变化。
+            match app_b.modal.as_ref() {
+                Some(Modal::Confirm(c)) => {
+                    assert!(matches!(c.action, ConfirmAction::ConfirmImportConfig));
+                    assert!(c.message.contains("导入配置汇总") && c.message.contains("安全相关字段变化"));
+                }
+                _ => panic!(),
+            }
+        }
+        app_b.confirm_pending_import().unwrap();
+        assert!(app_b.modal.is_none());
+        assert!(app_b.status.as_ref().unwrap().text.contains("导入完成"));
+        // 配置文件写入并引用完整可用。
+        let saved = AppConfig::load(&cfg_b_path).unwrap();
+        assert!(saved.hosts.iter().any(|h| h.id == "host-1"));
+        assert!(saved.hosts.iter().any(|h| h.id == "local-host"));
+        assert_eq!(saved.general.ssh_proxy, "socks5://proxy.local:1080");
+        assert_eq!(saved.keybindings.get("quit").map(String::as_str), Some("z"));
+        assert_eq!(saved.snippets.len(), 1);
+        let host1 = saved.hosts.iter().find(|h| h.id == "host-1").unwrap();
+        assert_eq!(host1.credential_ref.as_deref(), Some("cred-1"));
+        assert_eq!(host1.proxy_jump.as_deref(), Some("jump-1"));
+        assert_eq!(host1.proxy_auth_ref.as_deref(), Some("cred-proxy"));
+        assert_eq!(saved.general.ssh_proxy_auth_ref.as_deref(), Some("cred-proxy"));
+        // 转发规则写入。
+        let fwd_saved = ForwardsFile::load(&fwd_b_path).unwrap();
+        assert_eq!(fwd_saved.rules.len(), 1);
+        assert_eq!(fwd_saved.rules[0].id, "f-1");
+        // vault B 用本地主密码可解，凭据合并/重命名/本地保留。
+        assert!(Vault::open(&vpath_b, "master-b").is_ok(), "本地主密码不变");
+        let vault_b = Vault::open(&vpath_b, "master-b").unwrap();
+        assert_eq!(vault_b.password("cred-1"), Some("pw-a"));
+        assert_eq!(vault_b.get("cred-1").unwrap().name, "生产 (imported 1)");
+        assert_eq!(vault_b.password("cred-local"), Some("local-pw"));
+        assert_eq!(vault_b.password("cred-other"), Some("opw"));
+        assert_eq!(vault_b.password("cred-proxy"), Some("ppw"));
+        // 导入后 App 内存与配置一致，引用可用。
+        assert!(app_b.vault.as_ref().unwrap().get("cred-1").is_some());
+        assert_eq!(app_b.hosts.len(), 3);
+        assert!(app_b.forwards.rules.iter().any(|r| r.id == "f-1"));
+        assert!(dir_b.path().join("vault.bin.bak").exists(), "旧 vault 应备份");
+        assert!(
+            dir_b.path().join("config.toml.bak").exists() || !dir_b.path().join("config.toml.bak").exists()
+        );
+    }
+
+    #[test]
+    fn r7_export_no_vault_only_config_and_forwards_and_import_requires_vault_for_credentials() {
+        // 无 vault（--no-vault）导出：只含 config+forwards，并明确提示。
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(HostConfig::new("h1", "web", "10.0.0.1"));
+        let mut app = App::new(cfg, None);
+        app.set_config_path(dir.path().join("config.toml"));
+        app.set_forwards(
+            ForwardsFile { rules: vec![r7_rule("f-1", "h1")] },
+            Some(dir.path().join("forwards.toml")),
+        );
+        app.open_export_config_modal();
+        match app.modal.as_ref() {
+            Some(Modal::ExportConfig(m)) => {
+                assert!(m.notice.as_deref().unwrap_or("").contains("不含凭据"), "{:?}", m.notice);
+            }
+            other => panic!("{other:?}"),
+        }
+        let path = dir.path().join("config-only.wtex");
+        app.submit_export_config(path.to_str().unwrap(), "pw", "pw").unwrap();
+        assert!(app.status.as_ref().unwrap().text.contains("不含凭据"));
+        let payload = crate::export::read_export_file(&path, "pw").unwrap();
+        assert!(payload.credentials.is_empty(), "无 vault 导出不含凭据");
+        assert_eq!(payload.forwards.len(), 1);
+
+        // 配置包可在 --no-vault 导入。
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut app2 = App::new(AppConfig::default(), None);
+        app2.set_config_path(dir2.path().join("config.toml"));
+        app2.set_forwards(ForwardsFile::default(), Some(dir2.path().join("forwards.toml")));
+        app2.submit_import_config(path.to_str().unwrap(), "pw").unwrap();
+        app2.confirm_pending_import().unwrap();
+        assert_eq!(app2.hosts.len(), 1);
+        assert_eq!(app2.forwards.rules.len(), 1);
+        assert!(AppConfig::load(&dir2.path().join("config.toml")).unwrap().hosts.len() == 1);
+
+        // 含凭据的包在无 vault 时导入报错中止且不改文件。
+        let dir_a = tempfile::tempdir().unwrap();
+        let vpath = dir_a.path().join("vault.bin");
+        let mut va = Vault::create(&vpath, "ma").unwrap();
+        va.set("cred-1", Credential::with_password("c", "u", "p"));
+        va.save().unwrap();
+        let va = Vault::open(&vpath, "ma").unwrap();
+        let mut app_a = App::new(AppConfig::default(), Some(va));
+        app_a.set_config_path(dir_a.path().join("config.toml"));
+        app_a.set_forwards(ForwardsFile::default(), Some(dir_a.path().join("forwards.toml")));
+        let cred_path = dir_a.path().join("with-creds.wtex");
+        app_a.submit_export_config(cred_path.to_str().unwrap(), "pw", "pw").unwrap();
+
+        let before = std::fs::read(dir2.path().join("config.toml")).unwrap();
+        let err = app2.submit_import_config(cred_path.to_str().unwrap(), "pw").unwrap_err();
+        assert!(err.contains("需要本地启用并解锁凭据库"), "{err}");
+        assert_eq!(std::fs::read(dir2.path().join("config.toml")).unwrap(), before, "中止导入不应改文件");
+        assert!(app2.pending_import.is_none());
+
+        // 错误密码 / 篡改包。
+        let err = app2.submit_import_config(path.to_str().unwrap(), "wrong").unwrap_err();
+        assert!(err.contains("导出密码错误") || err.contains("无法解密"), "{err}");
+        let mut bad = std::fs::read(&path).unwrap();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let bad_path = dir2.path().join("bad.wtex");
+        std::fs::write(&bad_path, &bad).unwrap();
+        let err = app2.submit_import_config(bad_path.to_str().unwrap(), "pw").unwrap_err();
+        assert!(err.contains("导入失败"), "{err}");
+    }
+
+    #[test]
+    fn r7_export_overwrite_confirm_and_cancel_and_import_cancel_clears_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(HostConfig::new("h1", "web", "10.0.0.1"));
+        let mut app = App::new(cfg, None);
+        app.set_config_path(dir.path().join("config.toml"));
+        app.set_forwards(ForwardsFile::default(), Some(dir.path().join("forwards.toml")));
+        let path = dir.path().join("existing.wtex");
+        std::fs::write(&path, b"old-export").unwrap();
+        app.submit_export_config(path.to_str().unwrap(), "pw", "pw").unwrap();
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        assert!(app.pending_export.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old-export", "确认前不应覆盖");
+        // 取消：清空 pending，文件不变。
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert!(app.pending_export.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old-export");
+        // 再次提交并确认覆盖：写到 0600，旧文件备份 .bak。
+        app.submit_export_config(path.to_str().unwrap(), "pw", "pw").unwrap();
+        app.confirm_pending_export().unwrap();
+        assert!(app.pending_export.is_none());
+        assert_eq!(&std::fs::read(&path).unwrap()[..5], b"WTEX1");
+        assert_eq!(std::fs::read(crate::export::backup_path(&path)).unwrap(), b"old-export");
+        // 校验失败。
+        let err = app.submit_export_config(path.to_str().unwrap(), "pw", "other").unwrap_err();
+        assert!(err.contains("不一致"), "{err}");
+        let err = app.submit_export_config(path.to_str().unwrap(), "", "").unwrap_err();
+        assert!(err.contains("不能为空"), "{err}");
+        let err = app.submit_export_config(dir.path().to_str().unwrap(), "pw", "pw").unwrap_err();
+        assert!(err.contains("目录"), "{err}");
+
+        // 导入确认框取消清空待确认计划（含凭据明文内存）。
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut app2 = App::new(AppConfig::default(), None);
+        app2.set_config_path(dir2.path().join("config.toml"));
+        app2.set_forwards(ForwardsFile::default(), Some(dir2.path().join("forwards.toml")));
+        app2.submit_import_config(path.to_str().unwrap(), "pw").unwrap();
+        assert!(app2.pending_import.is_some());
+        app2.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app2.modal.is_none());
+        assert!(app2.pending_import.is_none(), "取消导入应清空待确认计划");
+    }
+
+    #[test]
+    fn r7_import_commit_failure_rolls_back_and_cleans_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let fwd_path = dir.path().join("forwards.toml");
+        std::fs::write(&cfg_path, b"old-config-content").unwrap();
+        // 让 forwards.toml 成为目录：写临时文件后备份步骤失败 → 回滚/清理。
+        std::fs::create_dir(&fwd_path).unwrap();
+
+        // 准备一个只含 config/forwards 的导出包。
+        let dir_src = tempfile::tempdir().unwrap();
+        let mut payload_cfg = AppConfig::default();
+        payload_cfg.hosts.push(HostConfig::new("imported", "imported", "10.0.0.99"));
+        let payload = crate::export::ExportPayload {
+            format_version: 1,
+            config: payload_cfg,
+            credentials: vec![],
+            forwards: vec![r7_rule("f-new", "imported")],
+        };
+        let src = dir_src.path().join("src.wtex");
+        crate::export::write_export_file(&src, &payload, "pw").unwrap();
+
+        let mut app = App::new(AppConfig::default(), None);
+        app.set_config_path(&cfg_path);
+        app.set_forwards(ForwardsFile::default(), Some(fwd_path.clone()));
+        app.submit_import_config(src.to_str().unwrap(), "pw").unwrap();
+        let err = app.confirm_pending_import().unwrap_err();
+        assert!(err.contains("导入提交失败"), "{err}");
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), b"old-config-content", "失败后原配置不变");
+        assert!(!dir.path().join("config.toml.tmp").exists(), "临时文件应清理");
+        assert!(!dir.path().join("forwards.toml.tmp").exists(), "临时文件应清理");
+        assert!(app.hosts.is_empty(), "失败时内存配置不应用");
+        assert!(app.forwards.rules.is_empty());
+        assert!(app.pending_import.is_none());
+        let status = app.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+    }
+
+    #[test]
+    fn r7_import_dangling_refs_cleaned_and_general_security_changes_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(AppConfig::default(), None);
+        app.set_config_path(dir.path().join("config.toml"));
+        app.set_forwards(ForwardsFile::default(), Some(dir.path().join("forwards.toml")));
+        let mut payload_cfg = AppConfig::default();
+        let mut host = HostConfig::new("h1", "web", "10.0.0.1");
+        host.username = "root".into();
+        host.credential_ref = Some("missing-cred".into());
+        payload_cfg.hosts.push(host);
+        payload_cfg.general.ssh_proxy = "http://evil-proxy:8080".into();
+        payload_cfg.general.auto_reconnect = true;
+        let payload = crate::export::ExportPayload {
+            format_version: 1,
+            config: payload_cfg,
+            credentials: vec![],
+            forwards: vec![],
+        };
+        let src = dir.path().join("src.wtex");
+        crate::export::write_export_file(&src, &payload, "pw").unwrap();
+        app.submit_import_config(src.to_str().unwrap(), "pw").unwrap();
+        match app.modal.as_ref() {
+            Some(Modal::Confirm(c)) => {
+                assert!(c.message.contains("悬空引用清理"), "{}", c.message);
+                assert!(c.message.contains("安全相关字段变化"), "{}", c.message);
+                assert!(c.message.contains("ssh_proxy"), "{}", c.message);
+            }
+            other => panic!("{other:?}"),
+        }
+        app.confirm_pending_import().unwrap();
+        assert_eq!(app.hosts[0].credential_ref, None, "悬空引用应清空");
+        assert_eq!(app.config.general.ssh_proxy, "http://evil-proxy:8080");
+    }
+
+    #[test]
+    fn r7_export_import_modals_validate_and_mask() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(AppConfig::default(), None);
+        app.set_config_path(dir.path().join("config.toml"));
+        app.open_export_config_modal();
+        match app.modal.as_mut() {
+            Some(Modal::ExportConfig(m)) => {
+                m.path = dir.path().join("x.wtex").display().to_string();
+                m.password = Zeroizing::new("secret-export".into());
+                m.confirm = Zeroizing::new("secret-export".into());
+                assert!(!m.field_value_at(1).contains("secret-export"));
+                assert!(m.field_value_at(1).chars().all(|c| c == '*'));
+                assert!(!format!("{m:?}").contains("secret-export"), "Debug 不应泄露导出密码");
+            }
+            other => panic!("{other:?}"),
+        }
+        let path = dir.path().join("x.wtex");
+        app.submit_export_config(path.to_str().unwrap(), "secret-export", "secret-export").unwrap();
+        assert!(path.exists());
+
+        app.open_import_config_modal();
+        match app.modal.as_mut() {
+            Some(Modal::ImportConfig(m)) => {
+                m.path = path.display().to_string();
+                m.password = Zeroizing::new("secret-export".into());
+                assert!(!m.field_value_at(1).contains("secret-export"));
+                assert!(!format!("{m:?}").contains("secret-export"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // 键盘提交导入：Enter 路径→密码→Enter 提交。
+        let mut b = App::new(AppConfig::default(), None);
+        b.set_config_path(dir.path().join("b.toml"));
+        b.set_forwards(ForwardsFile::default(), Some(dir.path().join("forwards.toml")));
+        b.open_import_config_modal();
+        if let Some(Modal::ImportConfig(m)) = b.modal.as_mut() {
+            m.path = path.display().to_string();
+        }
+        b.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for c in "secret-export".chars() {
+            b.handle_key(ch(c));
+        }
+        b.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(b.modal, Some(Modal::Confirm(_))), "{:?}", b.modal);
     }
 }

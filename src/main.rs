@@ -208,7 +208,9 @@ async fn event_loop(
         // R12：静默窗口到点后应用累计滚轮批次；每帧消费响铃标志。
         app.poll_wheel(now);
         app.poll_bell(now);
+        app.check_auto_lock();
         app.show_next_credential_request();
+        app.show_next_hostkey_confirm();
 
         // 2. 检测远端 shell 里的密码提示。
         if app.modal.is_none() && app.detect_password_prompt() {
@@ -417,6 +419,17 @@ async fn exec_action(
         }
         Action::Reconnect => {
             reconnect_active(app, ssh_tx).await;
+        }
+        Action::ReconnectTrusted { session } => {
+            if let Some(rec) = app.record_by_id(session) {
+                if rec.state == SessionState::Pending {
+                    let host = rec.host.clone();
+                    let jump_host = rec.jump_host.clone();
+                    let creds = rec.creds.clone();
+                    let attempt = rec.attempt;
+                    spawn_connect_task(app, session, attempt, host, jump_host, creds, ssh_tx);
+                }
+            }
         }
         Action::NextSession => {
             switch_active_session(app, 1, app_tx).await;
@@ -800,6 +813,12 @@ async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unb
         }
         ConfirmAction::Quit => {
             app.quit = true;
+        }
+        ConfirmAction::ConfirmExportConfig => {
+            let _ = app.confirm_pending_export();
+        }
+        ConfirmAction::ConfirmImportConfig => {
+            let _ = app.confirm_pending_import();
         }
     }
 }
