@@ -4,21 +4,20 @@
 它使用 Homebrew 的 Rust 工具链从 GitHub Release 的源码 tarball 编译安装
 `wtui` 二进制（crate 名是 `windterm-tui`，二进制名是 `wtui`）。
 
-> **重要**：Formula 中的 `OWNER` 是占位符，必须替换为实际的 GitHub 用户名或组织名
-> （例如 `acme`）。同时请确认仓库已公开并推送了对应的 `vX.Y.Z` tag。
+> 已配置的仓库为 `milktjj/windterm-tui` 与 `milktjj/homebrew-tap`（若 fork 到其他账号，请相应替换 `OWNER`）。
 
 ## 1. 创建 tap 仓库
 
 Homebrew 通过仓库名前缀识别 tap。一般使用以下任一命名：
 
-- `homebrew-tap`（推荐，对应 `brew tap OWNER/tap`）
-- `homebrew-wtui`（对应 `brew tap OWNER/wtui`）
+- `homebrew-tap`（推荐，对应 `brew tap milktjj/tap`）
+- `homebrew-wtui`（对应 `brew tap milktjj/wtui`）
 
-在 GitHub 上创建公开仓库 `OWNER/homebrew-tap`（或 `OWNER/homebrew-wtui`），
+在 GitHub 上创建公开仓库 `milktjj/homebrew-tap`，
 然后把本目录的 `Formula/wtui.rb` 放到仓库根目录的 `Formula/wtui.rb`：
 
 ```bash
-git clone https://github.com/OWNER/homebrew-tap.git
+git clone https://github.com/milktjj/homebrew-tap.git
 mkdir -p homebrew-tap/Formula
 cp packaging/homebrew-tap/Formula/wtui.rb homebrew-tap/Formula/wtui.rb
 cd homebrew-tap
@@ -27,26 +26,25 @@ git commit -m "wtui 0.1.0"
 git push
 ```
 
-如果仓库名是 `homebrew-wtui`，用户应执行 `brew tap OWNER/wtui`；下文以
-`OWNER/tap` 为例。`Formula/wtui.rb` 里的 `class Wtui` 对应安装/测试命令
+用户执行 `brew tap milktjj/tap` 安装。`Formula/wtui.rb` 里的 `class Wtui` 对应安装/测试命令
 `brew install wtui`、`brew test wtui`。
 
 ## 2. 替换占位符并计算 sha256
 
 发布 `v0.1.0` tag 并确认 GitHub Actions 已成功构建 Release 后，可以在主仓库用脚本
-一次性更新 url、version、sha256 以及 `OWNER`：
+一次性更新 url、version、sha256（`OWNER` 已替换为 `milktjj`）：
 
 ```bash
 # 用法：update-formula.sh <version> [repo-url]
-# 不传 repo-url 时读取 GITHUB_REPO，最后回退到 https://github.com/OWNER/windterm-tui
-packaging/update-formula.sh 0.1.0 https://github.com/OWNER/windterm-tui
+# 不传 repo-url 时读取 GITHUB_REPO，最后回退到 https://github.com/milktjj/windterm-tui
+packaging/update-formula.sh 0.1.0 https://github.com/milktjj/windterm-tui
 # 或者：
-GITHUB_REPO=https://github.com/OWNER/windterm-tui packaging/update-formula.sh 0.1.0
+GITHUB_REPO=https://github.com/milktjj/windterm-tui packaging/update-formula.sh 0.1.0
 ```
 
 脚本会：
 
-1. `curl -fsSL` 下载 `https://github.com/OWNER/windterm-tui/archive/refs/tags/v0.1.0.tar.gz`
+1. `curl -fsSL` 下载 `https://github.com/milktjj/windterm-tui/archive/refs/tags/v0.1.0.tar.gz`
    到临时目录（失败时给出提示并退出）；
 2. 用 `sha256sum` 或 `shasum -a 256` 计算校验和；
 3. 就地更新 `packaging/homebrew-tap/Formula/wtui.rb` 中的 `homepage`、`url`、
@@ -56,12 +54,12 @@ GITHUB_REPO=https://github.com/OWNER/windterm-tui packaging/update-formula.sh 0.
 
 ```bash
 curl -fsSL -o v0.1.0.tar.gz \
-  https://github.com/OWNER/windterm-tui/archive/refs/tags/v0.1.0.tar.gz
+  https://github.com/milktjj/windterm-tui/archive/refs/tags/v0.1.0.tar.gz
 sha256sum v0.1.0.tar.gz          # Linux
 shasum -a 256 v0.1.0.tar.gz      # macOS
 ```
 
-然后把 `Formula/wtui.rb` 中的 `OWNER` 和 `REPLACE_WITH_TARBALL_SHA256` 替换掉，
+然后把 `Formula/wtui.rb` 中的 `REPLACE_WITH_TARBALL_SHA256` 替换掉，
 并把更新后的 Formula 复制到 `homebrew-tap` 仓库提交推送。
 注意：GitHub 自动生成的 `archive/refs/tags/...tar.gz` 可能偶尔重新打包，
 若 `brew` 报 checksum 不匹配，重新运行脚本或手动更新 sha256 即可。
@@ -69,11 +67,11 @@ shasum -a 256 v0.1.0.tar.gz      # macOS
 ## 3. 用户安装
 
 ```bash
-brew tap OWNER/tap
+brew tap milktjj/tap
 brew install wtui
 ```
 
-（若 tap 仓库名为 `homebrew-wtui`，则是 `brew tap OWNER/wtui`。）
+（若 tap 仓库名为 `homebrew-wtui`，则是 `brew tap milktjj/wtui`。）
 
 升级：
 
@@ -86,7 +84,7 @@ brew upgrade wtui
 
 ```bash
 brew uninstall wtui
-brew untap OWNER/tap
+brew untap milktjj/tap
 ```
 
 ## 4. 在 macOS 上本地验证

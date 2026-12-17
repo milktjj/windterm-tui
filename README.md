@@ -34,10 +34,10 @@
 
 ### 通过 Homebrew 安装（macOS）
 
-macOS 可通过 Homebrew tap 安装（把 `OWNER` 替换为实际 GitHub 用户名/组织）：
+macOS 可通过 Homebrew tap 安装：
 
 ```bash
-brew tap OWNER/tap
+brew tap milktjj/tap
 brew install wtui
 ```
 

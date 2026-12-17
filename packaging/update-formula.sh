@@ -4,7 +4,7 @@
 # Usage: packaging/update-formula.sh <version> [repo-url]
 #   version   Release version without leading "v" (e.g. 0.1.0) or with "v".
 #   repo-url  Optional GitHub repository URL
-#             (default: $GITHUB_REPO or https://github.com/OWNER/windterm-tui).
+#             (default: $GITHUB_REPO or https://github.com/milktjj/windterm-tui).
 #
 # Examples:
 #   packaging/update-formula.sh 0.1.0
@@ -28,7 +28,7 @@ if [[ -z "${version}" ]]; then
   usage
 fi
 
-repo_url="${2:-${GITHUB_REPO:-https://github.com/OWNER/windterm-tui}}"
+repo_url="${2:-${GITHUB_REPO:-https://github.com/milktjj/windterm-tui}}"
 repo_url="${repo_url%/}"
 # Strip a trailing .git if a clone URL was supplied.
 repo_url="${repo_url%.git}"
