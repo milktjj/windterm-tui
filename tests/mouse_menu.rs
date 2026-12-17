@@ -1168,3 +1168,99 @@ fn password_text_input_modals_render_masked() {
     assert!(text.contains("生产（deploy）"), "{text}");
     assert!(text.contains("手动输入密码…"), "{text}");
 }
+
+// ---- 过滤后的鼠标命中映射 ------------------------------------------------
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn filter_sidebar_to(app: &mut App, query: &str) {
+    press(app, KeyCode::Char('/'));
+    for c in query.chars() {
+        press(app, KeyCode::Char(c));
+    }
+    press(app, KeyCode::Enter);
+}
+
+#[test]
+fn filtered_sidebar_mouse_rows_map_to_original_hosts() {
+    let mut app = app_with_hosts();
+    app.focus = Focus::Sidebar;
+    filter_sidebar_to(&mut app, "beta");
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.layout.host_rows.len(), 1, "过滤后只应记录可见行");
+    assert_eq!(app.layout.host_rows[0].1, 1, "命中矩形应映射回原始下标 beta");
+    let rect = app.layout.host_rows[0].0;
+    let (c, r) = center(rect);
+    // 单击选中过滤后的 beta。
+    app.last_click = None;
+    let actions = app.handle_mouse(click(c, r));
+    assert!(actions.is_empty());
+    assert_eq!(app.selected_host, 1);
+    // 双击连接 beta。
+    let actions = app.handle_mouse(click(c, r));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Connect { host_id, .. }] if host_id == "h2"
+        ),
+        "双击过滤后的行应连接 beta：{actions:?}"
+    );
+
+    // 右键上下文菜单也映射到 beta。
+    let mut app = app_with_hosts();
+    app.focus = Focus::Sidebar;
+    filter_sidebar_to(&mut app, "beta");
+    let _ = render(&mut app, 100, 24);
+    let rect = app.layout.host_rows[0].0;
+    let (c, r) = center(rect);
+    let actions = app.handle_mouse(right_click(c, r));
+    assert!(actions.is_empty());
+    assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(MenuKind::HostContext));
+    assert_eq!(app.selected_host, 1);
+}
+
+#[test]
+fn filtered_sftp_mouse_rows_map_to_original_entries() {
+    let mut app = app_with_sftp();
+    app.focus = Focus::Sftp;
+    press(&mut app, KeyCode::Char('/'));
+    for c in "doc".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    let _ = render(&mut app, 100, 24);
+    assert_eq!(app.layout.sftp_rows.len(), 1);
+    assert_eq!(app.layout.sftp_rows[0].1, 1, "应映射回 docs 原始下标");
+    let rect = app.layout.sftp_rows[0].0;
+    let (c, r) = center(rect);
+    let actions = app.handle_mouse(click(c, r));
+    assert!(actions.is_empty());
+    assert_eq!(app.sftp.as_ref().unwrap().selected, 1);
+    let actions = app.handle_mouse(right_click(c, r));
+    assert!(actions.is_empty());
+    assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(MenuKind::SftpContext));
+    assert_eq!(app.sftp.as_ref().unwrap().selected, 1);
+}
+
+#[test]
+fn quit_confirmation_buttons_are_clickable() {
+    let mut app = app_with_hosts();
+    app.connecting = 1;
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+    let _ = render(&mut app, 100, 24);
+    let cancel = button_rect(&app, ModalButton::Cancel);
+    let actions = click_rect(&mut app, cancel);
+    assert!(actions.is_empty());
+    assert!(!app.quit, "取消不应退出");
+    assert!(app.modal.is_none(), "取消后应关闭确认框回到界面");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    let _ = render(&mut app, 100, 24);
+    let ok = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, ok);
+    assert!(matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::Quit)]));
+    assert!(app.quit, "点击确定按钮应确认退出");
+}

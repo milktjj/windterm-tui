@@ -409,11 +409,18 @@ def main():
             return 1
         log("PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）")
 
-        # 退出：Esc 回命令模式 → q 退出。
+        # 退出：Esc 回命令模式 → q（有活动会话时弹出退出确认）→ y 确认退出。
         os.write(fd, b"\x1b")
         time.sleep(0.2)
+        mark = len(captured)
         os.write(fd, b"q")
+        if not wait_for("确定退出", 5, mark):
+            log("失败：有活动会话时按 q 没有出现退出确认框")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2000:]))
+            return 1
+        os.write(fd, b"y")
         time.sleep(0.5)
+        log("PASS-4 有活动会话时 q 弹出确认框，y 确认退出")
         log("全部通过")
         return 0
     finally:

@@ -21,6 +21,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout};
+use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
 use crate::term::CursorShape;
 
@@ -50,9 +51,16 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     }
 
     let status_height = 1u16;
+    let key_bar_height = 1u16;
     let body_y = area.y + menu_height;
-    let body_height = area.height.saturating_sub(menu_height + status_height);
+    let body_height = area.height.saturating_sub(menu_height + key_bar_height + status_height);
     let body = Rect { x: area.x, y: body_y, width: area.width, height: body_height };
+    layout.key_bar = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(status_height + key_bar_height),
+        width: area.width,
+        height: key_bar_height,
+    };
     layout.status = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(status_height),
@@ -88,32 +96,32 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout.terminal = terminal_area;
     layout.sftp = sftp_area;
 
-    // 主机列表每一项的位置（Block 边框内，每项 1 行）。
+    // 主机列表每一项的位置（Block 边框内，每项 1 行；过滤后只记录可见项，仍映射原始下标）。
     if let Some(sb) = sidebar {
         let list_y = sb.y + 1;
         let item_x = sb.x + 1;
         let item_w = sb.width.saturating_sub(2);
-        for (i, _) in app.hosts.iter().enumerate() {
-            let y = list_y + i as u16;
+        for (row_i, orig_idx) in app.filtered_host_indices().into_iter().enumerate() {
+            let y = list_y + row_i as u16;
             if y + 1 >= sb.y + sb.height {
                 break;
             }
-            layout.host_rows.push((Rect::new(item_x, y, item_w, 1), i));
+            layout.host_rows.push((Rect::new(item_x, y, item_w, 1), orig_idx));
         }
     }
 
-    // SFTP 列表每一项的位置。
+    // SFTP 列表每一项的位置（同样映射过滤后的原始条目下标）。
     if let Some(sp) = sftp_area {
         let list_y = sp.y + 1;
         let item_x = sp.x + 1;
         let item_w = sp.width.saturating_sub(2);
-        if let Some(panel) = &app.sftp {
-            for (i, _) in panel.entries.iter().enumerate() {
-                let y = list_y + i as u16;
+        if app.sftp.is_some() {
+            for (row_i, orig_idx) in app.filtered_sftp_indices().into_iter().enumerate() {
+                let y = list_y + row_i as u16;
                 if y + 1 >= sp.y + sp.height {
                     break;
                 }
-                layout.sftp_rows.push((Rect::new(item_x, y, item_w, 1), i));
+                layout.sftp_rows.push((Rect::new(item_x, y, item_w, 1), orig_idx));
             }
         }
     }
@@ -180,12 +188,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_sftp(frame, app, sp);
     }
     draw_menu_bar(frame, app, &layout);
+    draw_key_bar(frame, app, layout.key_bar);
     draw_status(frame, app, layout.status);
     draw_menu_dropdown(frame, app, &layout);
 
     let modal = app.modal.take();
     if let Some(ref m) = modal {
-        layout.modal = Some(draw_modal(frame, m, area));
+        layout.modal = Some(draw_modal(frame, app, m, area));
     } else {
         layout.modal = None;
     }
@@ -306,7 +315,14 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
 /// 绘制主机列表侧栏。
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Sidebar;
-    let title = if focused { " ▶ 主机 " } else { " 主机 " };
+    let visible = app.filtered_host_indices();
+    let filter_info = if app.sidebar_filter.is_filtering() || app.sidebar_filter.active {
+        let q = if app.sidebar_filter.query.is_empty() { "_" } else { app.sidebar_filter.query.as_str() };
+        format!(" 过滤: {q} ({}/{})", visible.len(), app.hosts.len())
+    } else {
+        String::new()
+    };
+    let title = if focused { format!(" ▶ 主机{filter_info} ") } else { format!(" 主机{filter_info} ") };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }))
@@ -314,11 +330,23 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let items: Vec<ListItem> = app
-        .hosts
+    if app.hosts.is_empty() {
+        frame.render_widget(
+            Paragraph::new("暂无主机\n侧栏焦点按 a 新建（? 帮助）")
+                .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+    if visible.is_empty() {
+        frame.render_widget(Paragraph::new("无匹配项").style(Style::default().fg(Color::DarkGray)), inner);
+        return;
+    }
+
+    let items: Vec<ListItem> = visible
         .iter()
-        .enumerate()
-        .map(|(i, h)| {
+        .map(|&i| {
+            let h = &app.hosts[i];
             let connected = app.session_of_host(&h.id).is_some();
             let marker = if connected { "● " } else { "○ " };
             let mut spans = vec![Span::raw(marker)];
@@ -340,15 +368,9 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 
     let list = List::new(items).highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
     let mut state = ListState::default();
-    if app.hosts.is_empty() {
-        frame.render_widget(
-            Paragraph::new("暂无主机\n侧栏焦点按 a 新建（? 帮助）")
-                .style(Style::default().fg(Color::DarkGray)),
-            inner,
-        );
-        return;
+    if let Some(pos) = visible.iter().position(|&i| i == app.selected_host) {
+        state.select(Some(pos));
     }
-    state.select(Some(app.selected_host.min(app.hosts.len() - 1)));
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
@@ -359,7 +381,18 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
         None => return,
     };
     let focused = app.focus == Focus::Sftp;
-    let title = if focused { format!(" ▶ SFTP {} ", panel.cwd) } else { format!(" SFTP {} ", panel.cwd) };
+    let visible = app.filtered_sftp_indices();
+    let filter_info = if app.sftp_filter.is_filtering() || app.sftp_filter.active {
+        let q = if app.sftp_filter.query.is_empty() { "_" } else { app.sftp_filter.query.as_str() };
+        format!(" 过滤: {q} ({}/{})", visible.len(), panel.entries.len())
+    } else {
+        String::new()
+    };
+    let title = if focused {
+        format!(" ▶ SFTP {}{filter_info} ", panel.cwd)
+    } else {
+        format!(" SFTP {}{filter_info} ", panel.cwd)
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }))
@@ -376,11 +409,15 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new("（空目录）").style(Style::default().fg(Color::DarkGray)), inner);
         return;
     }
+    if visible.is_empty() {
+        frame.render_widget(Paragraph::new("无匹配项").style(Style::default().fg(Color::DarkGray)), inner);
+        return;
+    }
 
-    let items: Vec<ListItem> = panel
-        .entries
+    let items: Vec<ListItem> = visible
         .iter()
-        .map(|e| {
+        .map(|&i| {
+            let e = &panel.entries[i];
             let icon = if e.is_dir { "📁" } else { "📄" };
             let size = if e.is_dir { String::new() } else { format!("  {}", e.size) };
             ListItem::new(Line::from(vec![
@@ -391,8 +428,35 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
     let list = List::new(items).highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
     let mut state = ListState::default();
-    state.select(Some(panel.selected.min(panel.entries.len() - 1)));
+    if let Some(pos) = visible.iter().position(|&i| i == panel.selected) {
+        state.select(Some(pos));
+    }
     frame.render_stateful_widget(list, inner, &mut state);
+}
+
+/// 快捷键提示栏统一背景色（略亮于状态栏的同色系）。
+const KEY_BAR_BG: Color = Color::Rgb(30, 30, 38);
+
+/// 绘制底部动态快捷键提示栏：单一 Line / Paragraph 整行绘制、统一背景。
+fn draw_key_bar(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let layout = keymap::build_key_bar(app, area.width as usize);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for seg in layout.segments {
+        let w = UnicodeWidthStr::width(seg.text.as_str());
+        used = used.saturating_add(w);
+        let fg = if seg.enabled { Color::White } else { Color::DarkGray };
+        spans.push(Span::styled(seg.text, Style::default().fg(fg)));
+    }
+    let width = area.width as usize;
+    if used < width {
+        spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(KEY_BAR_BG));
+    frame.render_widget(p, area);
 }
 
 /// 状态栏统一背景色。
@@ -537,9 +601,13 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 }
 
 /// 绘制模态框，并返回按钮 / 行等可点击区域的命中矩形。
-fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
+fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> ModalLayout {
     let mut buttons: Vec<(&'static str, ModalButton)> = Vec::new();
-    let (title, lines) = match modal {
+    let is_help = matches!(modal, Modal::Help);
+    let help_modal_w = 110u16.min(area.width.saturating_sub(4)).max(20);
+    let help_pack_w = help_modal_w.saturating_sub(4) as usize;
+    let help_all = if is_help { keymap::help_lines(app, help_pack_w) } else { Vec::new() };
+    let (mut title, lines) = match modal {
         Modal::MasterPassword(m) => (
             " 主密码 ".to_string(),
             vec![
@@ -752,43 +820,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
         }
         Modal::Help => {
             buttons.push(("关闭", ModalButton::Close));
-            let header = |text: &str| {
-                Line::from(Span::styled(
-                    text.to_string(),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                ))
-            };
-            let lines = vec![
-                header("全局快捷键（命令模式单键，任意焦点，无需前缀键）"),
-                Line::from("  ? 帮助   q 退出   b 开关侧栏   s 开关 SFTP   C 凭证管理"),
-                Line::from("  R 重连   X 断开   I 导入 ~/.ssh/config"),
-                Line::from("  [ / ] 上一个/下一个会话   Esc 发送原始 0x1b"),
-                Line::from("  Tab / Shift+Tab、h/l、←/→：在可见面板间切换焦点"),
-                Line::from("  Ctrl+Shift+C/V 或 Cmd+C/V 复制/粘贴（两种模式通用）"),
-                header("模式与焦点"),
-                Line::from("  默认启动在「命令」模式：按键只操作界面，不发给远端"),
-                Line::from("  命令模式 i 或终端焦点下 Enter → 进入「终端」模式"),
-                Line::from("  终端模式按键发给远端；Esc 退出回命令模式（不发给远端）"),
-                Line::from("  j / k：列表上下移动；终端焦点时按行回滚；g/G 顶/底"),
-                Line::from("  命令模式终端焦点 PgUp/PgDn 直接发给远端；Home/End 本地回滚"),
-                header("侧栏（命令模式）"),
-                Line::from("  j/k/↑↓/g/G 选择，Enter 连接"),
-                Line::from("  a 新建，e 编辑，d 删除，p 设置登录密码，P 设置私钥口令"),
-                Line::from("  p 编辑已绑定凭证/新建命名凭证并绑定；P 设置私钥口令"),
-                header("SFTP（命令模式）"),
-                Line::from("  Enter 进入/下载  u 上传  d 下载  n 新建目录  r 重命名"),
-                Line::from("  x 删除  h 隐藏文件  f 刷新  . 或 Backspace 上一级"),
-                Line::from("  l / → / Tab 切离（h 仍是隐藏文件开关）"),
-                header("终端模式"),
-                Line::from("  Tab 发送真实 Tab；PgUp/PgDn/Home 本地回滚（可配置）"),
-                Line::from("  Alt+↑↓ 按行回滚；鼠标拖选与滚轮"),
-                header("鼠标菜单与弹窗"),
-                Line::from("  顶部菜单条单击展开；右键或 Ctrl+单击 主机/SFTP 行"),
-                Line::from("  弹窗按钮/行可点击；主机编辑 Esc 先退出编辑，再按取消"),
-                Line::from("  删除主机 / 删除文件 / 断开连接均有确认框"),
-                Line::from("  凭证管理：n 新建 e/Enter 编辑 d 删除 Esc 关闭；密码均以 * 掩码"),
-            ];
-            (" 帮助 ".to_string(), lines)
+            (" 帮助 ".to_string(), Vec::new())
         }
         Modal::Message { title, body } => {
             buttons.push(("关闭", ModalButton::Close));
@@ -796,15 +828,48 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
         }
     };
 
-    let width = 76.min(area.width.saturating_sub(4)).max(20);
+    let width = if is_help { help_modal_w } else { 76.min(area.width.saturating_sub(4)).max(20) };
     let reserve_buttons: u16 = if buttons.is_empty() { 0 } else { 2 };
-    let desired_height = lines.len() as u16 + reserve_buttons + 2;
+    let desired_height = if is_help {
+        help_all.len() as u16 + reserve_buttons + 2
+    } else {
+        lines.len() as u16 + reserve_buttons + 2
+    };
     let height = desired_height.min(area.height.saturating_sub(2)).max(3);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
         width,
         height,
+    };
+
+    // 先按边框内尺寸计算内容高度，供帮助滚动切片使用。
+    let inner_height = rect.height.saturating_sub(2);
+    let reserve_for_content = reserve_buttons.min(inner_height);
+    let content_height = inner_height.saturating_sub(reserve_for_content);
+    let content_lines: Vec<Line> = if is_help {
+        let total = help_all.len();
+        let max_scroll = total.saturating_sub(content_height as usize);
+        app.help_scroll = app.help_scroll.min(max_scroll);
+        app.help_max_scroll = max_scroll;
+        let start = app.help_scroll.min(total);
+        let end = (start + content_height as usize).min(total);
+        let top = if total == 0 { 0 } else { start + 1 };
+        let bottom = if total == 0 { 0 } else { end };
+        title = format!(" 帮助 [{top}-{bottom}/{total}] ");
+        help_all[start..end]
+            .iter()
+            .map(|hl| {
+                let style = match hl.style {
+                    HelpStyle::Header => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    HelpStyle::Normal => Style::default().fg(Color::White),
+                    HelpStyle::Dim => Style::default().fg(Color::DarkGray),
+                };
+                Line::from(Span::styled(hl.text.clone(), style))
+            })
+            .collect()
+    } else {
+        lines
     };
 
     frame.render_widget(Clear, rect);
@@ -815,12 +880,14 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, area: Rect) -> ModalLayout {
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let reserve = reserve_buttons.min(inner.height);
-    let content_height = inner.height.saturating_sub(reserve);
     let mut rows = Vec::new();
     if content_height > 0 {
         let content_area = Rect::new(inner.x, inner.y, inner.width, content_height);
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), content_area);
+        if is_help {
+            frame.render_widget(Paragraph::new(content_lines), content_area);
+        } else {
+            frame.render_widget(Paragraph::new(content_lines).wrap(Wrap { trim: false }), content_area);
+        }
         match modal {
             Modal::Credentials(c) => {
                 for i in 0..c.items.len() {

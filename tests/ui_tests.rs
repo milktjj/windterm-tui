@@ -11,7 +11,7 @@ use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
-use windterm_tui::app::{Action, App, Focus, Modal, Mode};
+use windterm_tui::app::{Action, App, ConfirmAction, Focus, Modal, Mode};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
 use windterm_tui::ui;
@@ -468,6 +468,40 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
     assert_eq!(app.sessions[0].term.display_offset(), 0, "命令模式 G 应回到最新输出");
 
+    // 终端模式 ? 仍然作为普通字符发给远端，不打开上下文帮助。
+    app.mode = Mode::Terminal;
+    app.focus = Focus::Terminal;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"?"
+        ),
+        "终端模式 ? 应发给远端：{actions:?}"
+    );
+    assert!(app.modal.is_none(), "终端模式 ? 不应打开帮助");
+
+    // 有活动会话时命令模式 q 弹出退出确认框；Esc 取消，Enter 确认。
+    app.mode = Mode::Command;
+    app.focus = Focus::Terminal;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(!app.quit, "有活动会话时 q 不应立即退出");
+    match &app.modal {
+        Some(Modal::Confirm(c)) => {
+            assert!(c.message.contains("当前有 1 个活动会话，确定退出？"), "{}", c.message);
+            assert!(matches!(c.action, ConfirmAction::Quit));
+        }
+        other => panic!("应弹出退出确认框，实际：{other:?}"),
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert!(!app.quit);
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::Quit)]));
+    assert!(app.quit);
+
     app.sessions[0].close().await;
 }
 
@@ -726,4 +760,256 @@ fn sidebar_and_editor_use_credential_username_and_name() {
     let buf = render(&mut app, 120, 32);
     let text = lines(&buf).join("\n");
     assert!(text.contains("（无）"), "未绑定应显示（无）：\n{text}");
+}
+
+// ---- 键盘发现性：key bar / 上下文帮助 / 列表过滤 / 退出确认 ----------------
+
+const KEY_BAR_BG: Color = Color::Rgb(30, 30, 38);
+
+fn key_bar_line(buf: &Buffer) -> String {
+    let h = buf.area().height as usize;
+    let ls = lines(buf);
+    ls.get(h.saturating_sub(2)).cloned().unwrap_or_default()
+}
+
+fn assert_key_bar_row_background(buf: &Buffer) {
+    let area = buf.area();
+    let y = area.height - 2;
+    for x in 0..area.width {
+        if is_wide_continuation(buf, x, y) {
+            continue;
+        }
+        assert_eq!(buf[(x, y)].bg, KEY_BAR_BG, "提示栏第 {x} 列背景应为统一背景 {KEY_BAR_BG:?}");
+    }
+}
+
+fn app_with_sftp_panel() -> App {
+    let mut app = app_with_hosts();
+    app.sftp_visible = true;
+    app.sftp = Some(windterm_tui::app::SftpPanel {
+        session: 7,
+        cwd: "/home/user".into(),
+        entries: vec![
+            windterm_tui::sftp::SftpEntry {
+                name: "a.txt".into(),
+                path: "/home/user/a.txt".into(),
+                is_dir: false,
+                size: 12,
+                permissions: None,
+            },
+            windterm_tui::sftp::SftpEntry {
+                name: "docs".into(),
+                path: "/home/user/docs".into(),
+                is_dir: true,
+                size: 0,
+                permissions: None,
+            },
+        ],
+        selected: 0,
+        show_hidden: false,
+        busy: false,
+        message: None,
+    });
+    app
+}
+
+#[test]
+fn key_bar_is_single_styled_line_and_follows_context() {
+    let mut app = app_with_hosts();
+    let buf = render(&mut app, 120, 24);
+    // 布局：菜单 1 行、主体、key bar 1 行、状态栏 1 行；终端不被遮挡。
+    assert_eq!(app.layout.key_bar.height, 1);
+    assert_eq!(app.layout.key_bar.y, 22);
+    assert_eq!(app.layout.status.y, 23);
+    assert!(app.layout.terminal.y + app.layout.terminal.height <= app.layout.key_bar.y);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("? 帮助"), "终端焦点提示栏缺少帮助：{line:?}");
+    assert!(line.contains("Enter 进入终端模式"), "终端焦点提示栏缺少进入终端：{line:?}");
+    assert_key_bar_row_background(&buf);
+
+    // 侧栏焦点：显示 a/e/d/p/P 与过滤，不显示 SFTP 文件操作（120 列也应完整可见）。
+    app.focus = Focus::Sidebar;
+    let buf = render(&mut app, 120, 24);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("a 新建"), "侧栏提示栏缺少 a：{line:?}");
+    assert!(line.contains("e 编辑"), "侧栏提示栏缺少 e：{line:?}");
+    assert!(line.contains("p 设置登录密码"), "侧栏提示栏缺少 p：{line:?}");
+    assert!(line.contains("P 设置私钥口令"), "侧栏提示栏缺少 P：{line:?}");
+    assert!(line.contains("/ 过滤"), "侧栏提示栏缺少 /：{line:?}");
+    let buf = render(&mut app, 140, 24);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("a 新建"), "侧栏提示栏缺少 a：{line:?}");
+    assert!(!line.contains("u 上传"), "SFTP 隐藏时不应显示文件操作：{line:?}");
+    assert_key_bar_row_background(&buf);
+
+    // SFTP 焦点：显示 SFTP 专用键。
+    let mut app = app_with_sftp_panel();
+    app.focus = Focus::Sftp;
+    let buf = render(&mut app, 140, 24);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("u 上传"), "SFTP 提示栏缺少 u：{line:?}");
+    assert!(line.contains("h 隐藏文件开关"), "SFTP 提示栏缺少 h：{line:?}");
+    assert!(line.contains("/ 过滤"), "SFTP 提示栏缺少 /：{line:?}");
+
+    // 终端模式：显示 Esc / 回滚键 / 复制粘贴，不显示命令模式键。
+    app.mode = Mode::Terminal;
+    let buf = render(&mut app, 140, 24);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("Esc 回命令模式"), "终端模式提示栏缺少 Esc：{line:?}");
+    assert!(line.contains("PgUp/PgDn/Home"), "终端模式提示栏缺少回滚键：{line:?}");
+    assert!(line.contains("Ctrl+Shift+C 复制"), "终端模式提示栏缺少复制：{line:?}");
+    assert!(line.contains("Ctrl+Shift+V 粘贴"), "终端模式提示栏缺少粘贴：{line:?}");
+    assert!(!line.contains("? 帮助"), "终端模式 ? 发给远端，不应提示帮助：{line:?}");
+
+    // 菜单展开 / 确认框打开时显示对应按键。
+    let mut app = app_with_hosts();
+    app.open_bar_menu(windterm_tui::menu::MenuKind::Session);
+    let buf = render(&mut app, 120, 24);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("选择菜单项"), "菜单提示栏缺少导航键：{line:?}");
+    assert!(line.contains("关闭菜单"), "菜单提示栏缺少关闭键：{line:?}");
+    app.menu = None;
+    app.modal = Some(Modal::Confirm(windterm_tui::app::ConfirmModal {
+        message: "确定吗？".into(),
+        action: ConfirmAction::Quit,
+    }));
+    let buf = render(&mut app, 120, 24);
+    let line = key_bar_line(&buf);
+    assert!(line.contains("Enter/y 确认"), "确认框提示栏缺少确认键：{line:?}");
+    assert!(line.contains("Esc/n 取消"), "确认框提示栏缺少取消键：{line:?}");
+}
+
+#[test]
+fn key_bar_narrow_terminal_truncates_with_ellipsis_and_high_priority() {
+    let mut app = app_with_hosts();
+    app.focus = Focus::Sidebar;
+    for width in [40u16, 60, 80] {
+        let buf = render(&mut app, width, 24);
+        let line = key_bar_line(&buf);
+        assert_eq!(
+            UnicodeWidthStr::width(line.as_str()),
+            width as usize,
+            "{width} 列提示栏应恰好填满整行：{line:?}"
+        );
+        assert!(line.contains('…'), "{width} 列提示栏应使用省略号截断：{line:?}");
+        assert!(!line.contains("g/Home"), "{width} 列只保留高优先级项：{line:?}");
+        assert_key_bar_row_background(&buf);
+    }
+}
+
+#[test]
+fn context_help_is_generated_from_keymap_and_scrolls() {
+    let mut app = app_with_hosts();
+    app.focus = Focus::Sidebar;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::Help)));
+    let buf = render(&mut app, 120, 40);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("全局快捷键"), "帮助缺少通用快捷键节：\n{text}");
+    assert!(text.contains("当前上下文：命令模式 · 焦点 侧栏"), "帮助缺少当前上下文：\n{text}");
+    assert!(text.contains("a 新建"), "侧栏上下文帮助缺少 a：\n{text}");
+    assert!(text.contains("说明"), "帮助缺少手册说明节：\n{text}");
+    assert!(text.contains("PgUp"), "帮助缺少回滚键说明：\n{text}");
+
+    // 小窗口中内容需要滚动，并显示滚动位置。
+    let buf = render(&mut app, 90, 12);
+    let before = lines(&buf).join("\n");
+    assert!(app.help_max_scroll > 0, "小窗口帮助应可滚动");
+    assert!(before.contains("帮助 ["), "帮助标题应显示滚动位置：\n{before}");
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert_eq!(app.help_scroll, 1);
+    let buf = render(&mut app, 90, 12);
+    let after = lines(&buf).join("\n");
+    assert!(after.contains("帮助 [2-"), "滚动后位置应更新：\n{after}");
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert!(app.help_scroll > 1);
+    app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    assert_eq!(app.help_scroll, app.help_max_scroll);
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.help_scroll, 0);
+    // Esc 关闭并复位。
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert_eq!(app.help_scroll, 0);
+}
+
+#[test]
+fn sidebar_filter_ui_shows_title_count_no_match_and_restores_with_esc() {
+    let mut app = app_with_hosts();
+    app.focus = Focus::Sidebar;
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "bet".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("过滤: bet (1/2)"), "侧栏标题缺少过滤词与匹配数：\n{text}");
+    assert!(text.contains("beta"), "过滤后应显示 beta：\n{text}");
+    assert!(!text.contains("alpha"), "过滤后不应显示 alpha：\n{text}");
+    assert!(text.contains("? 帮助") || key_bar_line(&buf).contains("确认过滤"));
+    assert!(
+        key_bar_line(&buf).contains("确认过滤"),
+        "过滤输入时提示栏应显示过滤键：{:?}",
+        key_bar_line(&buf)
+    );
+
+    // 无匹配。
+    for c in "z".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("过滤: betz (0/2)"), "过滤计数应显示 0/2：\n{text}");
+    assert!(text.contains("无匹配项"), "无匹配时应提示无匹配项：\n{text}");
+
+    // Esc 清空过滤并恢复完整列表。
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(!text.contains("过滤:"), "Esc 后应清空过滤标题：\n{text}");
+    assert!(text.contains("alpha") && text.contains("beta"), "Esc 后应恢复完整列表：\n{text}");
+}
+
+#[test]
+fn sftp_filter_ui_clears_when_entering_directory() {
+    let mut app = app_with_sftp_panel();
+    app.focus = Focus::Sftp;
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "doc".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("过滤: doc (1/2)"), "SFTP 标题缺少过滤信息：\n{text}");
+    assert!(text.contains("docs"), "过滤后应显示 docs：\n{text}");
+    assert!(!text.contains("a.txt"), "过滤后不应显示 a.txt：\n{text}");
+    // Enter 确认过滤，再按 Enter 进入 docs 目录：过滤清空。
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(actions.as_slice(), [Action::SftpEnterDir { .. }]));
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(!text.contains("过滤:"), "进入目录后应清空 SFTP 过滤：\n{text}");
+    assert!(text.contains("a.txt"), "清空过滤后应恢复完整列表：\n{text}");
+}
+
+#[test]
+fn quit_confirmation_modal_renders_message_and_cancel_stays() {
+    let mut app = app_with_hosts();
+    app.connecting = 1;
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(!app.quit);
+    let buf = render(&mut app, 120, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("当前有 1 个活动会话，确定退出？"), "缺少退出确认文案：\n{text}");
+    assert!(text.contains("确定") && text.contains("取消"), "确认框按钮缺失：\n{text}");
+    assert!(key_bar_line(&buf).contains("Enter/y 确认"));
+    // Esc 取消后留在界面。
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert!(!app.quit);
+    let buf = render(&mut app, 120, 24);
+    assert!(!lines(&buf).join("\n").contains("确定退出"));
 }

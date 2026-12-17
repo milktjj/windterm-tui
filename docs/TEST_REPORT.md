@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui` |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-16 |
+| 测试时间 | 2026-12-17（item 10 最新一轮） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（205 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（229 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 205 个测试
+cargo test                        # 229 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -57,15 +57,15 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
 | 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 36.77s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 205 passed / 0 failed（见 §5 汇总） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 229 passed / 0 failed（见 §5 汇总与 §13 最新一轮） |
 | 1.4 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | **0 warning**（本轮修复 `field_reassign_with_default`、`unused_mut` 等；见 §12.3） |
 | 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
-| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版与发布版均通过；本轮流程未改动，覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`/`q`、新建主机保存、命令/终端模式切换与远端输出） |
+| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版通过，覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`、新建主机保存、命令/终端模式切换、远端输出与有活动会话时 `q` 退出确认 `y`，PASS-0a–PASS-4） |
 | 1.7 | **跨平台可编译**（macOS 分支） | 把 `cfg(target_os = "macos")` 临时改成 `linux` 后 `cargo check --all-targets` | ✅ 通过 | macOS 的 `pbcopy`/`pbpaste` 分支在 Linux 上也能编译（无未使用/未定义符号）；本机没有 macOS 目标链，未做真机测试（见 §7.9） |
 
 ---
 
-## 2. 单元测试（135 个测试，`cargo test --lib`）
+## 2. 单元测试（135 个测试，`cargo test --lib`；item 10 后为 150 个，新增见 §13）
 
 > 与 §3 一样，下表编号是**验证点**。少数验证点不是独立的 `#[test]`，而是靠代码结构
 > 或人工检查确认的（例如 2.1.8 的内存 `zeroize`、2.3.12 的模块解耦）。
@@ -291,7 +291,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | 3.3.5 | **选中后发送正确密码** | 同上 | ✅ | 选中凭据后远端收到 `GOT:wtui-once-9f2b7c` |
 | 3.3.6 | 提示正则行为 | `prompt_regex_matches_expected_lines` | ✅ | 命中 `Password:` / `user@host's password: ` / `请输入密码：` / `[sudo] password for root:`；不命中普通输出行与 `password is not asked here` |
 
-### 3.4 界面 `tests/ui_tests.rs`（25 个测试 / 25 个验证点，ratatui `TestBackend`）
+### 3.4 界面 `tests/ui_tests.rs`（25 个测试 / 25 个验证点，ratatui `TestBackend`；item 10 后为 31 个，新增见 §13）
 
 | # | 功能点 | 测试方法 | 结果 | 证据摘要 |
 | --- | --- | --- | --- | --- |
@@ -326,7 +326,7 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 > 说明：界面文本断言使用“按显示宽度跳过宽字符占位格”的提取函数（`tests/ui_tests.rs::lines`），
 > 因此中文不会被误拆成 `主 机`。
 
-### 3.5 鼠标菜单与弹窗点击 `tests/mouse_menu.rs`（32 个测试 / 32 个验证点，ratatui `TestBackend`）
+### 3.5 鼠标菜单与弹窗点击 `tests/mouse_menu.rs`（32 个测试 / 32 个验证点，ratatui `TestBackend`；item 10 后为 35 个，新增见 §13）
 
 > 全部基于真实布局：`TestBackend` 渲染一帧 → 读取 `App.layout` 记录的矩形 →
 > 合成 crossterm 鼠标事件（`MouseEventKind::Down(Left/Right)`、`CONTROL` 修饰键）打在矩形中心 →
@@ -433,7 +433,7 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-**合计：205 个测试，205 通过，0 失败。**
+**item 9 时合计：205 个测试，205 通过，0 失败；item 10 最新合计：229 个测试，229 通过，0 失败（见 §13）。**
 
 静态检查：
 
@@ -474,6 +474,7 @@ $ cargo fmt --check
 | 21. **焦点切换修复**（可见面板统一循环、隐藏面板跳过、修复有 SFTP 时跳过侧栏；Tab/Shift+Tab、h/l、←/→ 一致；状态栏与面板标题显示焦点/模式） | `src/app.rs::visible_panels` / `move_focus` / `cycle_focus` / `handle_command_key`、`src/ui.rs::draw_status` / `draw_sidebar` / `draw_sftp` | 2.5.35–2.5.37、2.5.8、3.4.11、4.6 | ✅ |
 | 22. **Vim 式命令 / 终端模式**（默认命令模式；命令模式 h/l/j/k/g/G/i/Enter/Esc/`[`/`]`/Tab/单键；终端模式按键发远端、Esc 回命令模式不发、命令模式 Esc 发原始 `0x1b`；终端模式 Ctrl+O 发 0x0f；命令模式终端焦点 PgUp/PgDn 发远端；帮助/README 按键表更新） | `src/app.rs::Mode` / `handle_command_key` / `handle_terminal_mode_key` / `handle_terminal_command_key`、`src/ui.rs::draw_modal`（帮助）、`README.md` §4.1–4.5、`scripts/pty_smoke.py` | 2.5.33–2.5.34、2.5.38–2.5.40、3.4.12、3.4.14、4.7–4.8 | ✅ |
 | 23. **本轮 item 6：移除 leader 键机制**（删除 `leader_pending` / `handle_leader_key` / `parse_leader` / `DEFAULT_LEADER` 与配置 `[general] leader`；旧配置仍可加载；真实 Tab / 真实 PgUp/PgDn 方式文档化并测试） | `src/app.rs`、`src/config.rs`、`src/keybind.rs`、`src/ui.rs`、`README.md` §4、`scripts/pty_smoke.py`、`docs/TEST_REPORT.md` §9 | 2.2.7、2.5.6–2.5.7、2.5.12–2.5.14、2.5.41、3.4.2、3.4.5、3.4.8、3.4.10、3.4.14、4.5–4.6、4.9、§9 | ✅ |
+| 25. **本轮 item 10：键盘发现性、上下文帮助、列表过滤、退出确认**（单一绑定表 `src/keymap.rs`；底部动态快捷键提示栏；`?` 上下文帮助与滚动；侧栏/SFTP `/` 过滤与鼠标映射；有会话时退出确认；文档/脚本更新） | `src/keymap.rs`、`src/lib.rs`、`src/app.rs`、`src/ui.rs`、`src/main.rs`、`tests/ui_tests.rs`、`tests/mouse_menu.rs`、`scripts/pty_smoke.py`、`README.md`、`docs/TEST_REPORT.md` | §13 | ✅ |
 | 24. **本轮 item 9：独立命名凭证体系**（凭证 = 名称 + 用户名 + 密码/可选口令，可多主机共享引用；名称唯一、非空校验；旧 `label`/host_id 凭据库兼容；凭证管理界面 `C`/菜单入口 + 键盘鼠标新建/编辑/重命名/删除与被引用阻止；主机编辑器凭证字段选择/内联新建/不使用；连接时凭证用户名优先 + 密码；密码提示列表 `名称（用户名）`、绑定凭证置顶/默认选中、绝不自动发送；密码/口令输入全掩码；侧栏 `p`/`P` 与新模型协同；README 与测试报告更新） | `src/vault.rs`、`src/app.rs`、`src/ui.rs`、`src/menu.rs`、`src/ssh.rs`、`src/main.rs`、`README.md`、`docs/TEST_REPORT.md` | 2.1.9–2.1.12、2.5.47–2.5.61、3.3.5–3.3.6、3.4.24–3.4.25、3.5.28–3.5.32、§12 | ✅ |
 
 ---
@@ -508,7 +509,7 @@ $ cargo fmt --check
 在 Debian 12 / rustc 1.100.1 环境下：
 
 * `cargo build --release` ✅
-* `cargo test` → **205 passed / 0 failed** ✅
+* `cargo test` → **229 passed / 0 failed** ✅（item 10 最新；item 9 时为 205）
 * `cargo clippy --all-targets` → **0 warning** ✅
 * `cargo fmt --check` → **通过** ✅
 * `python3 scripts/pty_smoke.py`（调试版与发布版）→ **通过** ✅
@@ -793,3 +794,94 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 * 凭据密码仍遵守“绝不自动发送”：即使主机已绑定凭证，协议层认证仍弹出选择列表并默认选中绑定凭证，需要用户显式确认。
 * `scripts/pty_smoke.py` 未新增交互式凭据管理步骤（`--no-vault` 流程保持原样，见 §7.18）。
 
+
+
+---
+
+## 13. 本轮变更（item 10：键盘发现性、上下文帮助、列表过滤、退出确认）
+
+### 13.1 改动摘要
+
+* **单一按键绑定表（`src/keymap.rs`）**：
+  * 按上下文声明绑定表：命令模式（终端 / 侧栏 / SFTP 焦点）、终端模式、过滤输入、菜单与各类模态框；
+    每条绑定含 `display`、`keys`（可多个别名，如 `j/↓`）、`intent`、`label`、`shown`/`enabled` 谓词、`priority` 与 `hidden`。
+  * 命令模式 / 焦点按键由绑定表统一解析并派发；字母区分大小写；SFTP 焦点下 `h` 覆盖为隐藏文件开关；
+    `Ctrl`/`Alt`/`Cmd` 组合在命令模式仍被忽略（剪贴板组合除外）；终端模式除 Esc / 回滚键 / 复制粘贴外仍全部发给远端。
+  * 提供 `bindings_for` / `context_for` / `key_bar_items` / `build_key_bar` / `help_lines` 等接口供提示栏与帮助共用。
+* **底部动态快捷键提示栏（`src/ui.rs`）**：
+  * 位于状态栏上方 1 行，单一 `Line` / `Paragraph` 整行绘制、统一背景 `Rgb(30,30,38)`；
+  * 按当前上下文动态生成：命令模式按焦点、终端模式（Esc / 回滚键 / 复制粘贴）、过滤输入、菜单、模态框；
+  * 只显示 `shown` 绑定，`enabled == false` 的项略暗（无活动会话时 `R`/`X` 等）；SFTP 隐藏时不显示 SFTP 文件键；
+  * 宽度 ≤80 列只保留高优先级项；任意宽度超出时按 Unicode 宽度截断并追加 `…`；
+  * 布局新增 `Layout.key_bar`（状态栏上方 1 行），主体高度 = 总行数 − 3，终端 / 侧栏 / SFTP 与鼠标命中矩形随布局更新。
+* **上下文帮助（`?`）**：
+  * 命令模式 `?`（及菜单「帮助/按键说明」）打开的帮助内容由绑定表按当前焦点 / 模式生成，分节显示全局快捷键、
+    当前上下文、其他面板 / 模式与手册式说明；标题显示 `帮助 [起始-结束/总行数]`；
+  * 支持 `j`/`k`/`↑`/`↓`/`PgUp`/`PgDn`/`g`/`G`（含 `Home`/`End`）滚动，`Esc`/`Enter`/`q` 或点击「关闭」关闭并复位；
+  * 终端模式下 `?` 仍编码发给远端，不打开帮助。
+* **列表过滤（`/`）**：
+  * 侧栏 / SFTP 焦点按 `/` 开启过滤输入（优先于命令模式单键）；终端焦点按 `/` 仅给状态栏短提示；
+  * 支持可打印字符、光标左右 / Home / End、Backspace / Delete、`Ctrl+U` 清空；`Enter` 确认保留结果与焦点，`Esc` 清空退出；
+  * 标题显示 `过滤: 词 (匹配数/总数)`；无匹配显示“无匹配项”；
+  * 不区分大小写子串匹配：主机匹配名称 / 地址 / 用户名 / 备注，SFTP 匹配文件名；过滤后选中第一个匹配项；
+  * `j`/`k`/`g`/`G`/`Enter`/`a`/`e`/`d`/`p`/`P`、SFTP 快捷键与鼠标单击 / 双击 / 右键（`Layout.host_rows` / `sftp_rows` 映射原始下标）
+    均作用于过滤后的可见条目；无匹配时操作不作用于隐藏条目；切换焦点保留过滤，SFTP 进入目录 / 返回上级 / 刷新 / 切换隐藏文件清空过滤。
+* **退出确认**：
+  * `App::active_session_count()` 统计存活会话 + 连接中 / 待认证会话（`connecting`）；
+  * 有会话时命令模式 `q` 与菜单「会话 → 退出」弹出确认框 `当前有 N 个活动会话，确定退出？`（`ConfirmAction::Quit`），
+    `Enter`/`y` 确认退出，`Esc`/`n`/「取消」留在界面；按钮支持鼠标点击；无会话时仍立即退出；`Ctrl+C` 行为不变。
+  * `main.rs` 在连接开始递增 / Ready 与 ConnectFailed 递减 `connecting`；SFTP 列目录 / 主页事件与开关面板清空过滤。
+* **文档与脚本**：更新 `README.md`（界面说明与行数、按键表、新 4.9 节、已知限制、测试计数、项目结构）；
+  `scripts/pty_smoke.py` 末尾按 `q` 后等待确认框并发送 `y`（新增 PASS-4）。
+
+### 13.2 新增测试明细（+24，合计 229）
+
+* **`src/keymap.rs`（+7，`cargo test --lib` 150）**：
+  * `keymap_contexts_have_no_duplicate_key_conflicts`：全部 11 个上下文解析后的绑定无重复按键冲突；
+  * `key_bar_order_matches_binding_table`：宽终端提示栏顺序与绑定表（`shown` 过滤后）一致；
+  * `hidden_bindings_are_not_in_key_bar_or_help`：终端焦点隐藏的 `/` 不出现在提示栏与当前上下文帮助；
+  * `help_covers_all_non_hidden_bindings`：各命令焦点 / 终端模式 / 过滤上下文的帮助覆盖其所有非隐藏绑定；
+  * `key_bar_narrow_width_truncates_with_ellipsis`：40/60/80 列均不超宽、带 `…` 且不显示低优先级项，1 列不 panic；
+  * `key_bar_enabled_predicate_dims_without_session`：无活动会话时 `R` 标记不可用并略暗；
+  * `keymap_distinguishes_case_sensitive_letters`：`p` / `P` 大小写严格区分。
+* **`src/app.rs`（+8，`cargo test --lib` 150）**：
+  * `sidebar_filter_filters_selection_and_actions_target_visible_host`：过滤输入优先于单键、光标编辑、Enter/Esc、首项选中、
+    名称/地址/用户名/备注不区分大小写匹配、无匹配不操作隐藏主机、Ctrl+U；
+  * `sidebar_filter_selection_walks_only_visible_matches`：过滤后 j/G/g 只在可见匹配间移动；
+  * `sftp_filter_filters_selection_and_clears_on_dir_and_refresh`：SFTP 过滤输入优先级、大小写不敏感、目录/刷新清空、可见项导航与 Enter/x 操作、无匹配、Esc 恢复；
+  * `filter_persists_across_focus_switch_and_does_not_trigger_on_terminal_focus`：切焦点保留过滤、终端焦点 `/` 只提示；
+  * `quit_requires_confirmation_when_sessions_are_connecting`：连接中会话 `q` 弹确认框、Esc/n 取消、y 产生 `ConfirmAction::Quit` 并置退出；
+  * `menu_session_quit_uses_confirmation_when_sessions_exist`：菜单退出有会话时确认、无会话时立即退出；
+  * `question_mark_in_terminal_mode_is_forwarded_not_help`：终端模式 `?` 不打开帮助；
+  * `help_scroll_keys_update_scroll_and_close_resets`：j/PgDn/PgUp/G/g 滚动与 Esc 复位。
+* **`tests/ui_tests.rs`（+6，共 31）**：
+  * `key_bar_is_single_styled_line_and_follows_context`：key bar 在状态栏上方 1 行、不遮挡终端、统一背景，按终端 / 侧栏 / SFTP / 终端模式 / 菜单 / 确认框变化（120 列侧栏含 `a/e/p/P//`）；
+  * `key_bar_narrow_terminal_truncates_with_ellipsis_and_high_priority`：40/60/80 列填满整行、`…`、高优先级、统一背景；
+  * `context_help_is_generated_from_keymap_and_scrolls`：帮助分节与当前焦点、小窗口滚动位置变化与复位；
+  * `sidebar_filter_ui_shows_title_count_no_match_and_restores_with_esc`：`过滤: bet (1/2)`、隐藏未匹配、无匹配项、Esc 恢复；
+  * `sftp_filter_ui_clears_when_entering_directory`：SFTP 过滤标题与匹配、进入目录清空过滤恢复列表；
+  * `quit_confirmation_modal_renders_message_and_cancel_stays`：退出确认文案、按钮与 Esc 留在界面；
+  * 并在 `vim_modes_with_live_session_send_expected_bytes` 中补充终端模式 `?` 转发与有活动会话 `q` 确认流程。
+* **`tests/mouse_menu.rs`（+3，共 35）**：
+  * `filtered_sidebar_mouse_rows_map_to_original_hosts`：过滤后单击 / 双击 / 右键映射到 beta 原始下标；
+  * `filtered_sftp_mouse_rows_map_to_original_entries`：过滤后 SFTP 行映射到 docs 原始下标；
+  * `quit_confirmation_buttons_are_clickable`：退出确认框「取消」/「确定」鼠标点击。
+* **原有 205 个测试全部保留通过**（仅新增断言/测试文件均无删减）。
+* **`scripts/pty_smoke.py`**：真实二进制流程新增 PASS-4（有活动会话时 `q` 弹出确认框，`y` 确认退出），调试版全流程通过。
+
+### 13.3 测试计数与质量检查（本轮实跑）
+
+* `cargo test`：**229 passed / 0 failed**
+  * `--lib`：**150**（原有 135 + keymap 7 + app 8）
+  * 集成：**79**（`mouse_menu.rs` 35、`ui_tests.rs` 31、`password_prompt.rs` 6、`ssh_integration.rs` 5、`sftp_integration.rs` 2）
+* `cargo clippy --all-targets -- -D warnings`：**0 warning**
+* `cargo fmt --check`：通过
+* `cargo build --release`：通过
+* `python3 scripts/pty_smoke.py`（debug）：PASS-0a–PASS-4 全部通过
+
+### 13.4 遗留 / 已知限制
+
+* 命令模式按键绑定表内置，暂不支持用户自定义改键（回滚键组仍可配置）。
+* 提示栏窄终端（≤80 列）只保留高优先级项并省略其余；完整键位需按 `?` 查看。
+* 列表过滤仅支持不区分大小写的子串匹配，不支持正则 / 模糊匹配；终端焦点不支持过滤。
+* 上下文帮助按折行后的行数滚动，窗口极窄时滚动步进按折行行计算；帮助为只读，菜单 / 模态框不参与上下文帮助生成。

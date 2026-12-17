@@ -18,6 +18,7 @@ use regex::Regex;
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{AppConfig, AuthKind, HostConfig};
 use crate::keybind::{parse_specs, KeySpec};
+use crate::keymap::{self, Context, Intent};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
@@ -63,6 +64,8 @@ pub struct Layout {
     pub sftp: Option<ratatui::layout::Rect>,
     /// 状态栏区域。
     pub status: ratatui::layout::Rect,
+    /// 底部动态快捷键提示栏区域（位于状态栏上方）。
+    pub key_bar: ratatui::layout::Rect,
     /// 顶部菜单条区域。
     pub menu_bar: Rect,
     /// 顶部菜单条每一项的矩形。
@@ -485,8 +488,13 @@ pub struct TextInputModal {
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     DeleteHost(String),
-    DeleteRemote { session: usize, path: String },
+    DeleteRemote {
+        session: usize,
+        path: String,
+    },
     DisconnectSession(usize),
+    /// 用户确认退出程序。
+    Quit,
 }
 
 /// 确认框状态。
@@ -567,6 +575,103 @@ pub enum AppEvent {
     Sftp(SftpEvent),
 }
 
+/// 列表过滤输入状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterState {
+    /// 当前过滤词（不区分大小写的子串匹配）。
+    pub query: String,
+    /// 光标位置（按字符计）。
+    pub cursor: usize,
+    /// 是否正在输入过滤词（`/` 开启，Enter 结束输入但保留过滤，Esc 清空）。
+    pub active: bool,
+}
+
+impl FilterState {
+    /// 过滤词是否非空。
+    pub fn is_filtering(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    /// 字符数。
+    pub fn char_len(&self) -> usize {
+        self.query.chars().count()
+    }
+
+    /// 光标对应的字节偏移。
+    pub fn cursor_byte(&self) -> usize {
+        self.query.char_indices().nth(self.cursor).map(|(i, _)| i).unwrap_or(self.query.len())
+    }
+
+    /// 在光标处插入字符。
+    pub fn insert_char(&mut self, c: char) {
+        let idx = self.cursor_byte();
+        self.query.insert(idx, c);
+        self.cursor += 1;
+    }
+
+    /// 删除光标前一个字符。
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.cursor - 1;
+        let start = self.query.char_indices().nth(prev).map(|(i, _)| i).unwrap_or(0);
+        let end = self.cursor_byte();
+        self.query.replace_range(start..end, "");
+        self.cursor = prev;
+    }
+
+    /// 删除光标处字符。
+    pub fn delete(&mut self) {
+        if self.cursor >= self.char_len() {
+            return;
+        }
+        let start = self.cursor_byte();
+        let end = self.query.char_indices().nth(self.cursor + 1).map(|(i, _)| i).unwrap_or(self.query.len());
+        self.query.replace_range(start..end, "");
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor < self.char_len() {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.char_len();
+    }
+
+    /// 清空过滤词并重置光标。
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.cursor = 0;
+    }
+
+    /// 退出编辑状态并清空过滤。
+    pub fn reset(&mut self) {
+        self.clear();
+        self.active = false;
+    }
+
+    /// 不区分大小写的子串匹配；空过滤词匹配全部。
+    pub fn matches(&self, text: &str) -> bool {
+        if self.query.is_empty() {
+            return true;
+        }
+        text.to_lowercase().contains(&self.query.to_lowercase())
+    }
+}
+
 /// SFTP 面板状态。
 #[derive(Debug, Clone)]
 pub struct SftpPanel {
@@ -611,6 +716,16 @@ pub struct App {
     pub next_session_id: usize,
     pub quit: bool,
     pub layout: Layout,
+    /// 侧栏主机列表过滤状态（切换焦点保留，Esc 清空）。
+    pub sidebar_filter: FilterState,
+    /// SFTP 文件列表过滤状态（进入目录 / 刷新时清空）。
+    pub sftp_filter: FilterState,
+    /// 帮助弹窗滚动偏移（行）。
+    pub help_scroll: usize,
+    /// 帮助弹窗当前最大可滚动偏移（每帧绘制时更新）。
+    pub help_max_scroll: usize,
+    /// 正在进行中的连接数（连接中 / 待认证）。
+    pub connecting: usize,
     pub sftp: Option<SftpPanel>,
     /// SFTP 后台客户端。
     pub sftp_client: Option<SftpClient>,
@@ -667,6 +782,11 @@ impl App {
             next_session_id: 1,
             quit: false,
             layout: Layout::default(),
+            sidebar_filter: FilterState::default(),
+            sftp_filter: FilterState::default(),
+            help_scroll: 0,
+            help_max_scroll: 0,
+            connecting: 0,
             sftp: None,
             sftp_client: None,
             force_redraw: true,
@@ -764,6 +884,7 @@ impl App {
 
     /// 打开顶部菜单条的下拉菜单。
     pub fn open_bar_menu(&mut self, kind: MenuKind) {
+        self.deactivate_filter_input();
         self.menu = Some(OpenMenu { kind, selected: 0, anchor: None });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -772,6 +893,7 @@ impl App {
 
     /// 在指定坐标打开右键上下文菜单。
     pub fn open_context_menu(&mut self, kind: MenuKind, col: u16, row: u16) {
+        self.deactivate_filter_input();
         self.menu = Some(OpenMenu { kind, selected: 0, anchor: Some((col, row)) });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -823,6 +945,7 @@ impl App {
         };
         if self.focus != next {
             self.focus = next;
+            self.deactivate_filter_input();
             self.force_redraw = true;
         }
     }
@@ -846,7 +969,158 @@ impl App {
         };
         if hidden {
             self.focus = Focus::Terminal;
+            self.deactivate_filter_input();
             self.force_redraw = true;
+        }
+    }
+
+    // ---- 退出确认 / 列表过滤 -------------------------------------------
+
+    /// 当前活动会话数量（存活会话 + 连接中 / 待认证的 pending 会话）。
+    pub fn active_session_count(&self) -> usize {
+        let alive = self.sessions.iter().filter(|s| s.alive).count();
+        alive + self.connecting
+    }
+
+    /// 请求退出：有活动/连接中/待认证会话时弹出确认框，否则立即退出。
+    pub fn request_quit(&mut self) {
+        let n = self.active_session_count();
+        if n == 0 {
+            self.quit = true;
+            return;
+        }
+        self.modal = Some(Modal::Confirm(ConfirmModal {
+            message: format!("当前有 {n} 个活动会话，确定退出？"),
+            action: ConfirmAction::Quit,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 目前处于过滤输入状态的焦点面板。
+    pub fn active_filter_panel(&self) -> Option<Focus> {
+        match self.focus {
+            Focus::Sidebar if self.sidebar_filter.active => Some(Focus::Sidebar),
+            Focus::Sftp if self.sftp_filter.active => Some(Focus::Sftp),
+            _ => None,
+        }
+    }
+
+    /// 结束过滤输入状态（保留过滤词与过滤结果）。
+    pub fn deactivate_filter_input(&mut self) {
+        if self.sidebar_filter.active || self.sftp_filter.active {
+            self.sidebar_filter.active = false;
+            self.sftp_filter.active = false;
+            self.force_redraw = true;
+        }
+    }
+
+    /// 侧栏过滤后的可见主机下标（原始 `hosts` 下标，按列表顺序）。
+    pub fn filtered_host_indices(&self) -> Vec<usize> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                let q = &self.sidebar_filter;
+                if q.query.is_empty() {
+                    return true;
+                }
+                let eff_user = self.effective_username(h);
+                q.matches(&h.name)
+                    || q.matches(&h.host)
+                    || q.matches(&h.username)
+                    || q.matches(&eff_user)
+                    || h.note.as_deref().is_some_and(|n| q.matches(n))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 当前选中且在过滤结果中可见的主机下标；过滤后无匹配时为 `None`。
+    pub fn visible_selected_host(&self) -> Option<usize> {
+        let visible = self.filtered_host_indices();
+        if visible.contains(&self.selected_host) {
+            Some(self.selected_host)
+        } else {
+            None
+        }
+    }
+
+    /// SFTP 过滤后的可见条目下标（原始 `entries` 下标）。
+    pub fn filtered_sftp_indices(&self) -> Vec<usize> {
+        let Some(panel) = &self.sftp else {
+            return Vec::new();
+        };
+        let q = &self.sftp_filter;
+        panel
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| q.query.is_empty() || q.matches(&e.name))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 当前选中且在过滤结果中可见的 SFTP 条目下标。
+    pub fn visible_selected_sftp(&self) -> Option<usize> {
+        let panel = self.sftp.as_ref()?;
+        let visible = self.filtered_sftp_indices();
+        if visible.contains(&panel.selected) {
+            Some(panel.selected)
+        } else {
+            None
+        }
+    }
+
+    /// 侧栏过滤条件变化后，把选中项指向过滤后的第一个条目。
+    pub fn sync_sidebar_filter_selection(&mut self) {
+        if let Some(first) = self.filtered_host_indices().first().copied() {
+            self.selected_host = first;
+        }
+        self.force_redraw = true;
+    }
+
+    /// SFTP 过滤条件变化后，把选中项指向过滤后的第一个条目。
+    pub fn sync_sftp_filter_selection(&mut self) {
+        if let Some(first) = self.filtered_sftp_indices().first().copied() {
+            if let Some(panel) = self.sftp.as_mut() {
+                panel.selected = first;
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 清空侧栏过滤（保留当前选中主机）。
+    pub fn clear_sidebar_filter(&mut self) {
+        self.sidebar_filter.reset();
+        self.force_redraw = true;
+    }
+
+    /// 清空 SFTP 过滤（进入目录 / 刷新 / 重开面板时调用）。
+    pub fn clear_sftp_filter(&mut self) {
+        if self.sftp_filter != FilterState::default() {
+            self.sftp_filter = FilterState::default();
+            self.force_redraw = true;
+        }
+    }
+
+    /// 命令模式按 `/`：对当前焦点列表开启过滤输入；终端焦点给出短提示。
+    pub fn start_filter(&mut self) {
+        match self.focus {
+            Focus::Sidebar if self.sidebar_visible => {
+                self.sftp_filter.active = false;
+                self.sidebar_filter.active = true;
+                self.sidebar_filter.cursor = self.sidebar_filter.char_len();
+                self.force_redraw = true;
+            }
+            Focus::Sftp if self.sftp_visible && self.sftp.is_some() => {
+                self.sidebar_filter.active = false;
+                self.sftp_filter.active = true;
+                self.sftp_filter.cursor = self.sftp_filter.char_len();
+                self.force_redraw = true;
+            }
+            _ => {
+                self.set_status("终端焦点不支持过滤（请切换到侧栏或 SFTP）", StatusKind::Info);
+            }
         }
     }
 
@@ -1443,7 +1717,7 @@ impl App {
         match def.command {
             MenuCommand::Reconnect => actions.push(Action::Reconnect),
             MenuCommand::Disconnect => actions.push(Action::Disconnect),
-            MenuCommand::Quit => self.quit = true,
+            MenuCommand::Quit => self.request_quit(),
             MenuCommand::NewHost => actions.push(Action::NewHost),
             MenuCommand::EditHost => actions.push(Action::EditHost),
             MenuCommand::DeleteHost => actions.push(Action::DeleteHost),
@@ -1467,7 +1741,10 @@ impl App {
             }
             MenuCommand::ToggleSftp => actions.push(Action::ToggleSftp),
             MenuCommand::CycleFocus => self.cycle_focus(),
-            MenuCommand::ShowHelp => self.modal = Some(Modal::Help),
+            MenuCommand::ShowHelp => {
+                self.help_scroll = 0;
+                self.modal = Some(Modal::Help);
+            }
             MenuCommand::ShowAbout => {
                 self.modal = Some(Modal::Message {
                     title: "关于".to_string(),
@@ -1622,6 +1899,7 @@ impl App {
                 }
                 if let Some(idx) = self.hit_test_host(m.column, m.row) {
                     self.selected_host = idx;
+                    self.deactivate_filter_input();
                     let now = Instant::now();
                     let double = matches!(
                         self.last_click,
@@ -1641,8 +1919,10 @@ impl App {
                         panel.selected = idx;
                     }
                     self.focus = Focus::Sftp;
+                    self.deactivate_filter_input();
                 } else if self.layout.terminal.contains(Position::new(m.column, m.row)) {
                     self.focus = Focus::Terminal;
+                    self.deactivate_filter_input();
                     // 单击清空旧选区，拖动时再建立新选区。
                     self.mouse_anchor = self.terminal_cell(&m);
                     if let Some(s) = self.active_session_mut() {
@@ -1762,7 +2042,12 @@ impl App {
                 self.modal = Some(Modal::MasterPassword(m));
             }
             Modal::Confirm(c) => match button {
-                Some(ModalButton::Confirm) => actions.push(Action::ConfirmAction(c.action)),
+                Some(ModalButton::Confirm) => {
+                    if matches!(c.action, ConfirmAction::Quit) {
+                        self.quit = true;
+                    }
+                    actions.push(Action::ConfirmAction(c.action));
+                }
                 Some(ModalButton::Cancel | ModalButton::Close) => {}
                 Some(_) => {
                     self.modal = Some(Modal::Confirm(c));
@@ -1956,6 +2241,8 @@ impl App {
             Modal::Help => {
                 if button.is_none() {
                     self.modal = Some(Modal::Help);
+                } else {
+                    self.help_scroll = 0;
                 }
             }
             Modal::Message { title, body } => {
@@ -1998,6 +2285,11 @@ impl App {
             return vec![action];
         }
 
+        // 过滤输入状态优先于命令模式单键。
+        if self.active_filter_panel().is_some() {
+            return self.handle_filter_key(key);
+        }
+
         match self.mode {
             Mode::Command => self.handle_command_key(key),
             Mode::Terminal => self.handle_terminal_mode_key(key),
@@ -2006,114 +2298,429 @@ impl App {
 
     /// 进入终端（编辑）模式。
     fn enter_terminal_mode(&mut self) {
+        self.deactivate_filter_input();
         self.mode = Mode::Terminal;
         self.focus = Focus::Terminal;
         self.force_redraw = true;
     }
 
-    /// 命令模式（Vim 风格 Normal 模式）按键处理：只做本地界面操作，不发给远端。
+    /// 命令模式按键处理：由 [`crate::keymap`] 的绑定表统一解析，再派发到对应动作。
     ///
-    /// 原来的 leader 前缀已移除，全部全局功能改为这里的单键命令；
-    /// 命令模式下带 Ctrl / Alt / Cmd 的按键会被忽略（复制/粘贴已在外层处理，
-    /// Ctrl+O 不再被拦截，但也不在命令模式下产生动作）。
+    /// 命令模式下带 Ctrl / Alt / Cmd 的按键会被忽略（复制/粘贴已在外层处理）。
     fn handle_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Vec::new();
         }
+        let ctx = match self.focus {
+            Focus::Terminal => Context::CommandTerminal,
+            Focus::Sidebar => Context::CommandSidebar,
+            Focus::Sftp => Context::CommandSftp,
+        };
+        let Some(binding) = keymap::bindings_for(ctx).into_iter().find(|b| b.matches(&key)) else {
+            return Vec::new();
+        };
+        self.dispatch_intent(binding.intent)
+    }
+
+    /// 派发绑定表里的动作标识（命令模式上下文）。
+    fn dispatch_intent(&mut self, intent: Intent) -> Vec<Action> {
         let mut actions = Vec::new();
-        // 全局单键命令：任意焦点都可用。
-        match key.code {
-            KeyCode::Char('?') => {
+        match intent {
+            Intent::Help => {
+                self.help_scroll = 0;
                 self.modal = Some(Modal::Help);
-                return actions;
             }
-            KeyCode::Char('q') => {
-                self.quit = true;
-                return actions;
-            }
-            KeyCode::Char('s') => {
-                actions.push(Action::ToggleSftp);
-                return actions;
-            }
-            KeyCode::Char('b') => {
+            Intent::Quit => self.request_quit(),
+            Intent::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 self.ensure_focus_visible();
                 self.force_redraw = true;
-                return actions;
             }
-            KeyCode::Char('R') => {
-                actions.push(Action::Reconnect);
-                return actions;
-            }
-            KeyCode::Char('X') => {
-                actions.push(Action::Disconnect);
-                return actions;
-            }
-            KeyCode::Char('I') => {
-                actions.push(Action::ImportSshConfig);
-                return actions;
-            }
-            KeyCode::Char('C') => {
-                actions.push(Action::ManageCredentials);
-                return actions;
-            }
-            _ => {}
-        }
-        match key.code {
-            KeyCode::Tab => {
-                self.cycle_focus();
-                return actions;
-            }
-            KeyCode::BackTab => {
-                self.cycle_focus_back();
-                return actions;
-            }
-            KeyCode::Esc => {
+            Intent::ToggleSftp => actions.push(Action::ToggleSftp),
+            Intent::Reconnect => actions.push(Action::Reconnect),
+            Intent::Disconnect => actions.push(Action::Disconnect),
+            Intent::ImportSshConfig => actions.push(Action::ImportSshConfig),
+            Intent::ManageCredentials => actions.push(Action::ManageCredentials),
+            Intent::PrevSession => actions.push(Action::PrevSession),
+            Intent::NextSession => actions.push(Action::NextSession),
+            Intent::SendRawEsc => {
                 // 命令模式 Esc：把原始 ESC 字节发给当前活动会话（用于退出远端 vim 的 insert 等）。
                 if let Some(s) = self.active_session() {
                     actions.push(Action::SendInput { session: s.id, bytes: vec![0x1b] });
                 }
-                return actions;
             }
-            KeyCode::Char('[') => {
-                actions.push(Action::PrevSession);
-                return actions;
+            Intent::CycleFocusNext => self.cycle_focus(),
+            Intent::CycleFocusPrev => self.cycle_focus_back(),
+            Intent::EnterTerminalMode => self.enter_terminal_mode(),
+            Intent::StartFilter => self.start_filter(),
+            Intent::ScrollLineDown => {
+                self.scroll_line(KeyCode::Down);
             }
-            KeyCode::Char(']') => {
-                actions.push(Action::NextSession);
-                return actions;
+            Intent::ScrollLineUp => {
+                self.scroll_line(KeyCode::Up);
             }
-            KeyCode::Char('i') => {
-                self.enter_terminal_mode();
-                return actions;
+            Intent::ScrollTop => {
+                self.scroll_page(KeyCode::Home);
             }
-            KeyCode::Left => {
-                self.cycle_focus_back();
-                return actions;
+            Intent::ScrollBottom => {
+                self.scroll_page(KeyCode::End);
             }
-            KeyCode::Right => {
-                self.cycle_focus();
-                return actions;
-            }
-            KeyCode::Char('h') => {
-                if self.focus == Focus::Sftp {
-                    // SFTP 焦点下保留现有 h（隐藏文件开关）快捷操作。
-                    return self.handle_sftp_command_key(key);
+            Intent::SendPageUp | Intent::SendPageDown => {
+                // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端。
+                let code = if intent == Intent::SendPageUp { KeyCode::PageUp } else { KeyCode::PageDown };
+                let term_mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
+                if let Some(bytes) = encode_key(&KeyEvent::new(code, KeyModifiers::NONE), &term_mode) {
+                    if let Some(s) = self.active_session() {
+                        let id = s.id;
+                        actions.push(Action::SendInput { session: id, bytes });
+                    }
                 }
-                self.cycle_focus_back();
-                return actions;
             }
-            KeyCode::Char('l') => {
-                self.cycle_focus();
-                return actions;
+            Intent::ListPrev => match self.focus {
+                Focus::Sidebar => self.sidebar_move_selection(-1),
+                Focus::Sftp => self.sftp_move_selection(-1),
+                Focus::Terminal => {}
+            },
+            Intent::ListNext => match self.focus {
+                Focus::Sidebar => self.sidebar_move_selection(1),
+                Focus::Sftp => self.sftp_move_selection(1),
+                Focus::Terminal => {}
+            },
+            Intent::ListFirst => match self.focus {
+                Focus::Sidebar => self.sidebar_move_to_edge(true),
+                Focus::Sftp => self.sftp_move_to_edge(true),
+                Focus::Terminal => {}
+            },
+            Intent::ListLast => match self.focus {
+                Focus::Sidebar => self.sidebar_move_to_edge(false),
+                Focus::Sftp => self.sftp_move_to_edge(false),
+                Focus::Terminal => {}
+            },
+            Intent::SidebarActivate => {
+                if let Some(idx) = self.visible_selected_host() {
+                    if let Some(h) = self.hosts.get(idx) {
+                        let id = h.id.clone();
+                        self.focus = Focus::Terminal;
+                        self.mode = Mode::Terminal;
+                        self.deactivate_filter_input();
+                        self.force_redraw = true;
+                        actions.push(Action::Connect { host_id: id, password: None });
+                    }
+                } else {
+                    self.set_status("没有匹配的主机", StatusKind::Info);
+                }
             }
+            Intent::NewHost => actions.push(Action::NewHost),
+            Intent::EditHost => {
+                if self.visible_selected_host().is_some() {
+                    actions.push(Action::EditHost);
+                } else {
+                    self.set_status("没有匹配的主机", StatusKind::Info);
+                }
+            }
+            Intent::DeleteHost => {
+                if self.visible_selected_host().is_some() {
+                    actions.push(Action::DeleteHost);
+                } else {
+                    self.set_status("没有匹配的主机", StatusKind::Info);
+                }
+            }
+            Intent::SetHostPassword => {
+                if self.visible_selected_host().is_some() {
+                    actions.push(Action::SetHostPassword);
+                } else {
+                    self.set_status("没有匹配的主机", StatusKind::Info);
+                }
+            }
+            Intent::SetHostKeyPassphrase => {
+                if self.visible_selected_host().is_some() {
+                    actions.push(Action::SetHostKeyPassphrase);
+                } else {
+                    self.set_status("没有匹配的主机", StatusKind::Info);
+                }
+            }
+            Intent::SftpActivate => {
+                let Some(panel) = self.sftp.as_ref() else {
+                    return actions;
+                };
+                let session = panel.session;
+                let entry = self.visible_selected_sftp().and_then(|i| panel.entries.get(i)).cloned();
+                match entry {
+                    Some(e) if e.is_dir => {
+                        self.clear_sftp_filter();
+                        actions.push(Action::SftpEnterDir { session, path: e.path });
+                    }
+                    Some(e) => {
+                        actions.push(Action::SftpDownload { session, remote: e.path });
+                    }
+                    None => {
+                        if !self.filtered_sftp_indices().is_empty() || panel.entries.is_empty() {
+                            // 空列表或没有可见选中项：无操作。
+                        } else {
+                            self.set_status("没有匹配的文件", StatusKind::Info);
+                        }
+                    }
+                }
+            }
+            Intent::SftpUpload => {
+                if let Some(p) = self.sftp.as_ref() {
+                    actions.push(Action::SftpUpload { session: p.session });
+                }
+            }
+            Intent::SftpDownload => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    if self.visible_selected_sftp().is_some() {
+                        actions.push(Action::SftpDownload { session: panel.session, remote: String::new() });
+                    } else {
+                        self.set_status("没有匹配的文件", StatusKind::Info);
+                    }
+                }
+            }
+            Intent::SftpMkdir => {
+                if let Some(p) = self.sftp.as_ref() {
+                    actions.push(Action::SftpMkdir { session: p.session });
+                }
+            }
+            Intent::SftpRename => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    if self.visible_selected_sftp().is_some() {
+                        actions.push(Action::SftpRename { session: panel.session });
+                    } else {
+                        self.set_status("没有匹配的文件", StatusKind::Info);
+                    }
+                }
+            }
+            Intent::SftpRemove => {
+                if let Some(panel) = self.sftp.as_ref() {
+                    if self.visible_selected_sftp().is_some() {
+                        actions.push(Action::SftpRemove { session: panel.session });
+                    } else {
+                        self.set_status("没有匹配的文件", StatusKind::Info);
+                    }
+                }
+            }
+            Intent::SftpToggleHidden => {
+                if let Some(p) = self.sftp.as_mut() {
+                    p.show_hidden = !p.show_hidden;
+                }
+                self.clear_sftp_filter();
+                if let Some(p) = self.sftp.as_ref() {
+                    actions.push(Action::SftpRefresh { session: p.session });
+                }
+            }
+            Intent::SftpRefresh => {
+                self.clear_sftp_filter();
+                if let Some(p) = self.sftp.as_ref() {
+                    actions.push(Action::SftpRefresh { session: p.session });
+                }
+            }
+            Intent::SftpParent => {
+                self.clear_sftp_filter();
+                if let Some(p) = self.sftp.as_ref() {
+                    actions.push(Action::SftpEnterDir { session: p.session, path: "..".into() });
+                }
+            }
+            // 其它上下文（终端模式 / 过滤输入 / 菜单 / 弹窗）的动作不通过命令模式派发。
             _ => {}
         }
-        match self.focus {
-            Focus::Sidebar => self.handle_sidebar_command_key(key),
-            Focus::Sftp => self.handle_sftp_command_key(key),
-            Focus::Terminal => self.handle_terminal_command_key(key),
+        actions
+    }
+
+    /// 侧栏在过滤后的可见主机之间移动选中项。
+    fn sidebar_move_selection(&mut self, delta: isize) {
+        let visible = self.filtered_host_indices();
+        if visible.is_empty() {
+            return;
         }
+        let pos = visible.iter().position(|&i| i == self.selected_host);
+        let next_pos = match pos {
+            Some(p) => {
+                let n = p as isize + delta;
+                if n < 0 {
+                    0
+                } else if n as usize >= visible.len() {
+                    visible.len() - 1
+                } else {
+                    n as usize
+                }
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        self.selected_host = visible[next_pos];
+        self.force_redraw = true;
+    }
+
+    /// 侧栏选中过滤后的第一个 / 最后一个主机。
+    fn sidebar_move_to_edge(&mut self, first: bool) {
+        let visible = self.filtered_host_indices();
+        if let Some(idx) = if first { visible.first() } else { visible.last() } {
+            self.selected_host = *idx;
+            self.force_redraw = true;
+        }
+    }
+
+    /// SFTP 在过滤后的可见条目之间移动选中项。
+    fn sftp_move_selection(&mut self, delta: isize) {
+        let visible = self.filtered_sftp_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let Some(panel) = self.sftp.as_ref() else {
+            return;
+        };
+        let pos = visible.iter().position(|&i| i == panel.selected);
+        let next_pos = match pos {
+            Some(p) => {
+                let n = p as isize + delta;
+                if n < 0 {
+                    0
+                } else if n as usize >= visible.len() {
+                    visible.len() - 1
+                } else {
+                    n as usize
+                }
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        let next = visible[next_pos];
+        if let Some(panel) = self.sftp.as_mut() {
+            panel.selected = next;
+        }
+        self.force_redraw = true;
+    }
+
+    /// SFTP 选中过滤后的第一个 / 最后一个条目。
+    fn sftp_move_to_edge(&mut self, first: bool) {
+        let visible = self.filtered_sftp_indices();
+        let Some(panel) = self.sftp.as_mut() else {
+            return;
+        };
+        if let Some(idx) = if first { visible.first() } else { visible.last() } {
+            panel.selected = *idx;
+            self.force_redraw = true;
+        }
+    }
+
+    /// 过滤输入状态下的按键处理（优先于命令模式单键）。
+    fn handle_filter_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(panel_focus) = self.active_filter_panel() else {
+            return Vec::new();
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+        match key.code {
+            KeyCode::Esc => {
+                if panel_focus == Focus::Sidebar {
+                    self.clear_sidebar_filter();
+                } else {
+                    self.clear_sftp_filter();
+                    if let Some(p) = self.sftp.as_ref() {
+                        if p.selected >= p.entries.len() {
+                            if let Some(p) = self.sftp.as_mut() {
+                                p.selected = p.entries.len().saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if panel_focus == Focus::Sidebar {
+                    self.sidebar_filter.active = false;
+                } else {
+                    self.sftp_filter.active = false;
+                }
+                self.force_redraw = true;
+            }
+            KeyCode::Backspace => match panel_focus {
+                Focus::Sidebar => {
+                    self.sidebar_filter.backspace();
+                    self.sync_sidebar_filter_selection();
+                }
+                Focus::Sftp => {
+                    self.sftp_filter.backspace();
+                    self.sync_sftp_filter_selection();
+                }
+                _ => {}
+            },
+            KeyCode::Delete => match panel_focus {
+                Focus::Sidebar => {
+                    self.sidebar_filter.delete();
+                    self.sync_sidebar_filter_selection();
+                }
+                Focus::Sftp => {
+                    self.sftp_filter.delete();
+                    self.sync_sftp_filter_selection();
+                }
+                _ => {}
+            },
+            KeyCode::Left => match panel_focus {
+                Focus::Sidebar => self.sidebar_filter.move_left(),
+                Focus::Sftp => self.sftp_filter.move_left(),
+                _ => {}
+            },
+            KeyCode::Right => match panel_focus {
+                Focus::Sidebar => self.sidebar_filter.move_right(),
+                Focus::Sftp => self.sftp_filter.move_right(),
+                _ => {}
+            },
+            KeyCode::Home => match panel_focus {
+                Focus::Sidebar => self.sidebar_filter.move_home(),
+                Focus::Sftp => self.sftp_filter.move_home(),
+                _ => {}
+            },
+            KeyCode::End => match panel_focus {
+                Focus::Sidebar => self.sidebar_filter.move_end(),
+                Focus::Sftp => self.sftp_filter.move_end(),
+                _ => {}
+            },
+            KeyCode::Up => match panel_focus {
+                Focus::Sidebar => self.sidebar_move_selection(-1),
+                Focus::Sftp => self.sftp_move_selection(-1),
+                _ => {}
+            },
+            KeyCode::Down => match panel_focus {
+                Focus::Sidebar => self.sidebar_move_selection(1),
+                Focus::Sftp => self.sftp_move_selection(1),
+                _ => {}
+            },
+            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'u') => match panel_focus {
+                Focus::Sidebar => {
+                    self.sidebar_filter.clear();
+                    self.sync_sidebar_filter_selection();
+                }
+                Focus::Sftp => {
+                    self.sftp_filter.clear();
+                    self.sync_sftp_filter_selection();
+                }
+                _ => {}
+            },
+            KeyCode::Char(c) if !ctrl && !blocked => match panel_focus {
+                Focus::Sidebar => {
+                    self.sidebar_filter.insert_char(c);
+                    self.sync_sidebar_filter_selection();
+                }
+                Focus::Sftp => {
+                    self.sftp_filter.insert_char(c);
+                    self.sync_sftp_filter_selection();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.force_redraw = true;
+        Vec::new()
     }
 
     /// 终端输入（编辑）模式按键处理：按键编码后发给远端。
@@ -2148,151 +2755,6 @@ impl App {
                 let id = s.id;
                 actions.push(Action::SendInput { session: id, bytes });
             }
-        }
-        actions
-    }
-
-    /// 命令模式、焦点在终端：h/l/i/Tab/Esc 等已在外层处理，这里处理回滚、
-    /// 进入终端模式，以及把 PgUp/PgDn 作为真实按键发给远端。
-    fn handle_terminal_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        match key.code {
-            KeyCode::Enter => {
-                self.enter_terminal_mode();
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.scroll_line(KeyCode::Down);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.scroll_line(KeyCode::Up);
-            }
-            KeyCode::Char('g') | KeyCode::Home => {
-                self.scroll_page(KeyCode::Home);
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                self.scroll_page(KeyCode::End);
-            }
-            KeyCode::PageUp | KeyCode::PageDown => {
-                // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端
-                // （终端模式下它们默认是本地回滚键，见 README 4.2 / 4.6）。
-                let term_mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
-                if let Some(bytes) = encode_key(&key, &term_mode) {
-                    if let Some(s) = self.active_session() {
-                        let id = s.id;
-                        actions.push(Action::SendInput { session: id, bytes });
-                    }
-                }
-            }
-            _ => {}
-        }
-        actions
-    }
-
-    /// 命令模式、焦点在侧栏。
-    fn handle_sidebar_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_host = self.selected_host.saturating_sub(1);
-                self.force_redraw = true;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_host + 1 < self.hosts.len() {
-                    self.selected_host += 1;
-                }
-                self.force_redraw = true;
-            }
-            KeyCode::Home | KeyCode::Char('g') => {
-                self.selected_host = 0;
-                self.force_redraw = true;
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                self.selected_host = self.hosts.len().saturating_sub(1);
-                self.force_redraw = true;
-            }
-            KeyCode::Enter => {
-                if let Some(h) = self.hosts.get(self.selected_host) {
-                    let id = h.id.clone();
-                    self.focus = Focus::Terminal;
-                    self.mode = Mode::Terminal;
-                    self.force_redraw = true;
-                    actions.push(Action::Connect { host_id: id, password: None });
-                }
-            }
-            KeyCode::Char('a') => actions.push(Action::NewHost),
-            KeyCode::Char('e') => actions.push(Action::EditHost),
-            KeyCode::Char('d') => actions.push(Action::DeleteHost),
-            KeyCode::Char('p') => actions.push(Action::SetHostPassword),
-            KeyCode::Char('P') => actions.push(Action::SetHostKeyPassphrase),
-            _ => {}
-        }
-        actions
-    }
-
-    /// 命令模式、焦点在 SFTP：保留现有快捷操作键与列表导航。
-    fn handle_sftp_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let session = match self.sftp.as_ref() {
-            Some(p) => p.session,
-            None => return actions,
-        };
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.selected = p.selected.saturating_sub(1);
-                }
-                self.force_redraw = true;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    if p.selected + 1 < p.entries.len() {
-                        p.selected += 1;
-                    }
-                }
-                self.force_redraw = true;
-            }
-            KeyCode::Home | KeyCode::Char('g') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.selected = 0;
-                }
-                self.force_redraw = true;
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.selected = p.entries.len().saturating_sub(1);
-                }
-                self.force_redraw = true;
-            }
-            KeyCode::Enter => {
-                let entry = self.sftp.as_ref().and_then(|p| p.entries.get(p.selected)).cloned();
-                match entry {
-                    Some(e) if e.is_dir => {
-                        actions.push(Action::SftpEnterDir { session, path: e.path });
-                    }
-                    Some(e) => {
-                        actions.push(Action::SftpDownload { session, remote: e.path });
-                    }
-                    None => {}
-                }
-            }
-            KeyCode::Char('u') => actions.push(Action::SftpUpload { session }),
-            KeyCode::Char('d') => actions.push(Action::SftpDownload { session, remote: String::new() }),
-            KeyCode::Char('n') => actions.push(Action::SftpMkdir { session }),
-            KeyCode::Char('r') => actions.push(Action::SftpRename { session }),
-            KeyCode::Char('x') => actions.push(Action::SftpRemove { session }),
-            KeyCode::Char('h') => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.show_hidden = !p.show_hidden;
-                }
-                actions.push(Action::SftpRefresh { session });
-            }
-            KeyCode::Char('f') => {
-                actions.push(Action::SftpRefresh { session });
-            }
-            KeyCode::Char('.') | KeyCode::Backspace => {
-                actions.push(Action::SftpEnterDir { session, path: "..".into() });
-            }
-            _ => {}
         }
         actions
     }
@@ -2751,6 +3213,9 @@ impl App {
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
+                    if matches!(c.action, ConfirmAction::Quit) {
+                        self.quit = true;
+                    }
                     actions.push(Action::ConfirmAction(c.action));
                 }
                 _ => {
@@ -2774,11 +3239,38 @@ impl App {
                     self.modal = Some(Modal::TextInput(t));
                 }
             },
-            Modal::Help => {
-                if !matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            Modal::Help => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.help_scroll = (self.help_scroll + 1).min(self.help_max_scroll);
                     self.modal = Some(Modal::Help);
                 }
-            }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Help);
+                }
+                KeyCode::PageDown => {
+                    self.help_scroll = (self.help_scroll + 10).min(self.help_max_scroll);
+                    self.modal = Some(Modal::Help);
+                }
+                KeyCode::PageUp => {
+                    self.help_scroll = self.help_scroll.saturating_sub(10);
+                    self.modal = Some(Modal::Help);
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    self.help_scroll = 0;
+                    self.modal = Some(Modal::Help);
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    self.help_scroll = self.help_max_scroll;
+                    self.modal = Some(Modal::Help);
+                }
+                _ => {
+                    self.modal = Some(Modal::Help);
+                }
+            },
             Modal::Message { title, body } => {
                 if !matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                     self.modal = Some(Modal::Message { title, body });
@@ -4878,5 +5370,320 @@ mod tests {
         // 被两台主机引用时阻止删除并提示 2 台。
         let err = a.delete_credential("cred-1").unwrap_err();
         assert!(err.contains("2 台主机引用"), "{err}");
+    }
+
+    // ---- C. 列表过滤 / 退出确认 / 键盘发现性 -----------------------------
+
+    #[test]
+    fn sidebar_filter_filters_selection_and_actions_target_visible_host() {
+        let mut a = app();
+        a.focus = Focus::Sidebar;
+        a.sidebar_visible = true;
+        a.hosts[0].username = "root".into();
+        a.hosts[0].note = Some("prod db".into());
+        a.hosts[1].username = "admin".into();
+
+        // `/` 开启过滤输入；输入期间字母不会触发命令模式单键（b 不会关侧栏）。
+        let actions = a.handle_key(ch('/'));
+        assert!(actions.is_empty());
+        assert!(a.sidebar_filter.active);
+        assert!(a.sidebar_visible);
+        a.handle_key(ch('b'));
+        assert_eq!(a.sidebar_filter.query, "b", "过滤输入时字母应进入输入框");
+        assert!(a.sidebar_visible, "过滤输入时 b 不应触发侧栏开关");
+        a.handle_key(ch('e'));
+        assert_eq!(a.sidebar_filter.query, "be");
+        assert_eq!(a.selected_host, 1, "过滤后选中项应指向第一个匹配条目");
+        // 光标编辑：左移后插入，Backspace 删除。
+        a.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        a.handle_key(ch('X'));
+        assert_eq!(a.sidebar_filter.query, "bXe");
+        a.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(a.sidebar_filter.query, "be");
+        // Enter 确认并退出输入（保留过滤词与焦点）。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert!(!a.sidebar_filter.active);
+        assert_eq!(a.sidebar_filter.query, "be");
+        assert_eq!(a.focus, Focus::Sidebar);
+        // 过滤后的可见列表只有一个条目，j/k 不越界。
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_host, 1);
+        // 确认后 Enter 作用于过滤后的可见选中项（beta → h2）。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Connect { host_id, .. }] if host_id == "h2"
+        ));
+
+        // 返回侧栏：过滤词保留；重新进入输入按 Esc 清空过滤并恢复完整列表。
+        a.mode = Mode::Command;
+        a.focus = Focus::Sidebar;
+        a.handle_key(ch('/'));
+        assert!(a.sidebar_filter.active);
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert!(!a.sidebar_filter.active);
+        assert!(a.sidebar_filter.query.is_empty());
+        assert_eq!(a.filtered_host_indices(), vec![0, 1]);
+
+        // 匹配名称 / 地址 / 用户名 / 备注；不区分大小写。
+        for (q, expect) in [
+            ("ALP", vec![0]),
+            ("2.2.2", vec![1]),
+            ("ADMIN", vec![1]),
+            ("PROD DB", vec![0]),
+            ("root", vec![0]),
+        ] {
+            a.sidebar_filter.clear();
+            a.sidebar_filter.query = q.to_string();
+            assert_eq!(a.filtered_host_indices(), expect, "过滤词 {q}");
+        }
+        a.sidebar_filter.reset();
+
+        // 无匹配时列表为空，操作不作用于隐藏主机。
+        a.handle_key(ch('/'));
+        for c in "zzz".chars() {
+            a.handle_key(ch(c));
+        }
+        assert!(a.filtered_host_indices().is_empty());
+        assert!(a.visible_selected_host().is_none());
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert!(!a.sidebar_filter.active);
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty(), "无匹配时 Enter 不应连接隐藏主机：{actions:?}");
+        let actions = a.handle_key(ch('d'));
+        assert!(actions.is_empty(), "无匹配时 d 不应删除隐藏主机：{actions:?}");
+        // Ctrl+U 清空过滤（输入状态下）。
+        a.handle_key(ch('/'));
+        a.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(a.sidebar_filter.query.is_empty());
+        assert!(a.sidebar_filter.active);
+    }
+
+    #[test]
+    fn sidebar_filter_selection_walks_only_visible_matches() {
+        let mut a = app();
+        a.hosts.push(HostConfig::new("h3", "gamma", "3.3.3.3"));
+        a.hosts.push(HostConfig::new("h4", "delta", "4.4.4.4"));
+        a.focus = Focus::Sidebar;
+        a.sidebar_visible = true;
+        // 过滤输入输入字符后 Enter 确认，随后命令模式 j/k/g/G 作用于过滤后的可见项。
+        a.handle_key(ch('/'));
+        a.handle_key(ch('a'));
+        assert_eq!(a.sidebar_filter.query, "a");
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let visible = a.filtered_host_indices();
+        assert!(!visible.is_empty());
+        let first = visible[0];
+        assert_eq!(a.selected_host, first);
+        a.handle_key(ch('j'));
+        if visible.len() > 1 {
+            assert_eq!(a.selected_host, visible[1]);
+        }
+        a.handle_key(ch('G'));
+        assert_eq!(a.selected_host, *visible.last().unwrap());
+        a.handle_key(ch('g'));
+        assert_eq!(a.selected_host, visible[0]);
+        // 过滤结果只有 beta 时 Enter 连接 beta。
+        a.sidebar_filter.query = "beta".into();
+        a.sync_sidebar_filter_selection();
+        assert_eq!(a.hosts[a.selected_host].id, "h2");
+        assert_eq!(a.sidebar_filter.query, "beta");
+    }
+
+    #[test]
+    fn sftp_filter_filters_selection_and_clears_on_dir_and_refresh() {
+        let mut a = app_with_sftp();
+        a.focus = Focus::Sftp;
+        let extra = SftpEntry {
+            name: "Beta.log".into(),
+            path: "/home/user/Beta.log".into(),
+            is_dir: false,
+            size: 3,
+            permissions: None,
+        };
+        a.sftp.as_mut().unwrap().entries.push(extra);
+        // entries: a.txt(0), docs(1), Beta.log(2)
+
+        a.handle_key(ch('/'));
+        assert!(a.sftp_filter.active);
+        // 过滤输入期间字母进入输入框（x 不触发删除远端文件）。
+        a.handle_key(ch('x'));
+        assert_eq!(a.sftp_filter.query, "x");
+        assert_eq!(a.filtered_sftp_indices(), vec![0], "a.txt 匹配 x");
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        // Ctrl+U 清空。
+        a.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(a.sftp_filter.query.is_empty());
+        // 不区分大小写子串匹配文件名：doc → docs(1)。
+        for c in "DOC".chars() {
+            a.handle_key(ch(c));
+        }
+        assert_eq!(a.filtered_sftp_indices(), vec![1]);
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 1);
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!a.sftp_filter.active);
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SftpEnterDir { session: 7, path }] if path == "/home/user/docs"
+        ));
+        assert!(a.sftp_filter.query.is_empty(), "进入目录应清空 SFTP 过滤");
+        assert!(!a.sftp_filter.active);
+
+        // 刷新也清空过滤。
+        a.sftp_filter.query = "a.txt".into();
+        a.sftp_filter.active = false;
+        let actions = a.handle_key(ch('f'));
+        assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]));
+        assert!(a.sftp_filter.query.is_empty(), "刷新应清空 SFTP 过滤");
+
+        // 过滤后只有两个匹配项（a.txt 与 Beta.log），导航只在可见项之间移动。
+        a.handle_key(ch('/'));
+        for c in "t".chars() {
+            a.handle_key(ch(c));
+        }
+        // "t" 匹配 a.txt(0) 和 Beta.log(2)（docs 不含 t）。
+        assert_eq!(a.filtered_sftp_indices(), vec![0, 2]);
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        a.handle_key(ch('j'));
+        assert_eq!(a.sftp.as_ref().unwrap().selected, 2);
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::SftpDownload { session: 7, remote }] if remote == "/home/user/Beta.log"
+            ),
+            "Enter 应作用于过滤后的可见选中项：{actions:?}"
+        );
+
+        // 无匹配时不产生操作。
+        a.handle_key(ch('/'));
+        for c in "nope".chars() {
+            a.handle_key(ch(c));
+        }
+        assert!(a.filtered_sftp_indices().is_empty());
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let actions = a.handle_key(ch('x'));
+        assert!(actions.is_empty(), "无匹配时 x 不应删除隐藏条目：{actions:?}");
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty(), "无匹配时 Enter 不应作用于隐藏条目：{actions:?}");
+
+        // Esc 清空并退出输入。
+        a.handle_key(ch('/'));
+        assert!(a.sftp_filter.active);
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!a.sftp_filter.active);
+        assert!(a.sftp_filter.query.is_empty());
+        assert_eq!(a.filtered_sftp_indices(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn filter_persists_across_focus_switch_and_does_not_trigger_on_terminal_focus() {
+        let mut a = app_with_sftp();
+        a.focus = Focus::Sidebar;
+        a.sidebar_visible = true;
+        a.handle_key(ch('/'));
+        a.sidebar_filter.query = "beta".into();
+        a.sync_sidebar_filter_selection();
+        a.sidebar_filter.active = false;
+        // 切换焦点（l / Tab）不清空过滤。
+        a.handle_key(ch('l'));
+        assert_eq!(a.focus, Focus::Sftp);
+        assert_eq!(a.sidebar_filter.query, "beta");
+        assert_eq!(a.filtered_host_indices(), vec![1]);
+        // 终端焦点按 `/` 不开启过滤并给出短提示。
+        a.focus = Focus::Terminal;
+        let actions = a.handle_key(ch('/'));
+        assert!(actions.is_empty());
+        assert!(a.active_filter_panel().is_none());
+        let status = a.status.as_ref().expect("终端焦点按 / 应有状态栏提示");
+        assert!(status.text.contains("过滤"), "{}", status.text);
+    }
+
+    #[test]
+    fn quit_requires_confirmation_when_sessions_are_connecting() {
+        let mut a = app();
+        assert_eq!(a.active_session_count(), 0);
+        a.connecting = 2;
+        assert_eq!(a.active_session_count(), 2);
+        let actions = a.handle_key(ch('q'));
+        assert!(actions.is_empty());
+        assert!(!a.quit, "有连接中会话时 q 不应立即退出");
+        match &a.modal {
+            Some(Modal::Confirm(c)) => {
+                assert!(c.message.contains("当前有 2 个活动会话，确定退出？"), "{}", c.message);
+                assert!(matches!(c.action, ConfirmAction::Quit));
+            }
+            other => panic!("应弹出退出确认框，实际：{other:?}"),
+        }
+        // Esc 取消，留在界面。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert!(!a.quit);
+        assert!(a.modal.is_none(), "取消后应回到界面");
+        // n 取消。
+        a.handle_key(ch('q'));
+        a.handle_key(ch('n'));
+        assert!(!a.quit);
+        assert!(a.modal.is_none());
+        // y 确认：产生 ConfirmAction::Quit（并设置 quit）。
+        a.handle_key(ch('q'));
+        let actions = a.handle_key(ch('y'));
+        assert!(matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::Quit)]));
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn menu_session_quit_uses_confirmation_when_sessions_exist() {
+        let mut a = app();
+        a.connecting = 1;
+        let idx = crate::menu::menu_item_index(MenuKind::Session, MenuCommand::Quit).unwrap();
+        let actions = a.activate_menu_item(MenuKind::Session, idx);
+        assert!(actions.is_empty());
+        assert!(!a.quit);
+        assert!(matches!(a.modal, Some(Modal::Confirm(_))));
+        // 没有会话时立即退出。
+        let mut b = app();
+        let actions = b.activate_menu_item(MenuKind::Session, idx);
+        assert!(actions.is_empty());
+        assert!(b.quit);
+        assert!(b.modal.is_none());
+    }
+
+    #[test]
+    fn question_mark_in_terminal_mode_is_forwarded_not_help() {
+        let mut a = app();
+        a.mode = Mode::Terminal;
+        a.focus = Focus::Terminal;
+        let actions = a.handle_key(ch('?'));
+        assert!(actions.is_empty());
+        assert!(a.modal.is_none(), "终端模式 ? 不应打开帮助");
+        assert_eq!(a.mode, Mode::Terminal);
+    }
+
+    #[test]
+    fn help_scroll_keys_update_scroll_and_close_resets() {
+        let mut a = app();
+        a.modal = Some(Modal::Help);
+        a.help_max_scroll = 20;
+        a.help_scroll = 0;
+        a.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(a.help_scroll, 1);
+        a.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(a.help_scroll, 11);
+        a.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(a.help_scroll, 1);
+        a.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        assert_eq!(a.help_scroll, 20);
+        a.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(a.help_scroll, 0);
+        a.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.modal.is_none());
+        assert_eq!(a.help_scroll, 0);
     }
 }

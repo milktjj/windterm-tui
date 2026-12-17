@@ -196,6 +196,7 @@ async fn event_loop(
 fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
     match ev {
         SshEvent::Ready { session } => {
+            app.connecting = app.connecting.saturating_sub(1);
             let name = session.host.name.clone();
             let target = session.host.target();
             app.sessions.push(*session);
@@ -205,6 +206,7 @@ fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
             Vec::new()
         }
         SshEvent::ConnectFailed { message, .. } => {
+            app.connecting = app.connecting.saturating_sub(1);
             app.set_status(format!("连接失败：{message}"), StatusKind::Error);
             Vec::new()
         }
@@ -243,6 +245,7 @@ fn handle_sftp_event(app: &mut App, ev: SftpEvent) -> Vec<Action> {
                     p.cwd = path;
                 }
             }
+            app.clear_sftp_filter();
             Vec::new()
         }
         SftpEvent::Listed { session, entries } => {
@@ -254,6 +257,8 @@ fn handle_sftp_event(app: &mut App, ev: SftpEvent) -> Vec<Action> {
                     p.message = None;
                 }
             }
+            // 进入目录 / 刷新完成后清空 SFTP 过滤。
+            app.clear_sftp_filter();
             Vec::new()
         }
         SftpEvent::Progress { session, done, total } => {
@@ -467,6 +472,7 @@ async fn exec_action(
             confirm_action(app, action, app_tx);
         }
         Action::SftpEnterDir { session, path } => {
+            app.clear_sftp_filter();
             let dir = if path == ".." {
                 windterm_tui::sftp::remote_parent(&current_dir(app, session))
             } else {
@@ -475,6 +481,7 @@ async fn exec_action(
             sftp_list(app, app_tx, session, dir);
         }
         Action::SftpRefresh { session } => {
+            app.clear_sftp_filter();
             let dir = current_dir(app, session);
             sftp_list(app, app_tx, session, dir);
         }
@@ -619,6 +626,9 @@ fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unbounded
         ConfirmAction::DisconnectSession(id) => {
             app.sessions.retain(|s| s.id != id);
         }
+        ConfirmAction::Quit => {
+            app.quit = true;
+        }
     }
 }
 
@@ -641,6 +651,7 @@ fn do_connect(
     let req = ConnectRequest { host, password, key_passphrase, cols: cols.max(20), rows: rows.max(5) };
     let session_id = app.next_session_id;
     app.next_session_id += 1;
+    app.connecting += 1;
     app.set_status(format!("正在连接 {} ...", req.host.target()), StatusKind::Info);
 
     let tx = ssh_tx.clone();
@@ -662,6 +673,7 @@ async fn toggle_sftp(app: &mut App) {
         app.sftp_visible = false;
         app.sftp = None;
         app.sftp_client = None;
+        app.clear_sftp_filter();
         app.ensure_focus_visible();
         app.force_redraw = true;
         return;
@@ -676,6 +688,7 @@ async fn toggle_sftp(app: &mut App) {
             let client = SftpClient::start(session);
             app.sftp_client = Some(client);
             app.sftp_visible = true;
+            app.clear_sftp_filter();
             app.sftp = Some(SftpPanel {
                 session: app.sessions[idx].id,
                 cwd: String::new(),
