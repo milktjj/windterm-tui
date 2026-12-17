@@ -128,6 +128,10 @@ pub struct SessionRecord {
     pub cancel: Option<tokio::task::AbortHandle>,
     /// 底层 GuardedStream 的取消句柄（取消时唤醒并关闭 socket）。
     pub connect_cancel: Option<CancelHandle>,
+    /// 本轮连续自动重连已使用次数（手动 R 成功/发起时重置为 0）。
+    pub auto_reconnect_attempts: u32,
+    /// 自动重连成功后是否需要重新打开 SFTP（断开前 SFTP 面板属于该会话）。
+    pub reload_sftp_after_reconnect: bool,
 }
 
 impl std::fmt::Debug for SessionRecord {
@@ -143,6 +147,7 @@ impl std::fmt::Debug for SessionRecord {
             .field("creds", &self.creds)
             .field("last_error", &self.last_error)
             .field("user_closed", &self.user_closed)
+            .field("auto_reconnect_attempts", &self.auto_reconnect_attempts)
             .finish()
     }
 }
@@ -167,6 +172,8 @@ impl SessionRecord {
             user_closed: false,
             cancel: None,
             connect_cancel: None,
+            auto_reconnect_attempts: 0,
+            reload_sftp_after_reconnect: false,
         }
     }
 
@@ -212,13 +219,33 @@ impl SessionRecord {
         self.connect_cancel = None;
     }
 
-    /// 进入重连状态（阶段 0 不自动调用，保留给 R2）。
+    /// 进入重连状态。
     pub fn mark_reconnecting(&mut self) {
         self.state = SessionState::Reconnecting;
         self.conn = SessionConn::Reconnecting;
         self.last_error = None;
         self.cancel = None;
         self.connect_cancel = None;
+    }
+
+    /// 自动重连：attempt+1、清空终端并同步窗口尺寸、进入 Reconnecting 等待延迟重试。
+    pub fn begin_auto_reconnect(&mut self, cols: u16, rows: u16) {
+        self.attempt = self.attempt.saturating_add(1);
+        self.state = SessionState::Reconnecting;
+        self.conn = SessionConn::Reconnecting;
+        self.last_error = None;
+        self.user_closed = false;
+        self.cancel = None;
+        self.connect_cancel = None;
+        self.reset_term(cols, rows);
+    }
+
+    /// 延迟结束后真正开始新的连接尝试（Reconnecting → Pending）。
+    pub fn begin_auto_reconnect_connect(&mut self) {
+        if self.state == SessionState::Reconnecting {
+            self.state = SessionState::Pending;
+            self.conn = SessionConn::Pending;
+        }
     }
 
     /// 主动断开：保留终端内容，丢弃传输对象。
@@ -244,7 +271,7 @@ impl SessionRecord {
         self.term = TerminalState::new(cols.max(2), rows.max(1));
     }
 
-    /// 开始新的重连 attempt（attempt+1、清空终端、回到 Pending）。
+    /// 开始新的重连 attempt（attempt+1、清空终端、回到 Pending；手动 R 重置自动计数）。
     pub fn start_new_attempt(&mut self, cols: u16, rows: u16) {
         self.attempt = self.attempt.saturating_add(1);
         self.state = SessionState::Pending;
@@ -253,6 +280,8 @@ impl SessionRecord {
         self.user_closed = false;
         self.cancel = None;
         self.connect_cancel = None;
+        self.auto_reconnect_attempts = 0;
+        self.reload_sftp_after_reconnect = false;
         self.reset_term(cols, rows);
     }
 }

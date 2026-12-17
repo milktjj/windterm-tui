@@ -311,6 +311,8 @@ async fn http_proxy_tunnel_connects_sshd_and_runs_command() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -356,6 +358,8 @@ async fn http_proxy_basic_auth_and_407_retry_rules() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -383,6 +387,8 @@ async fn http_proxy_basic_auth_and_407_retry_rules() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -428,6 +434,8 @@ async fn http_proxy_basic_auth_and_407_retry_rules() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -472,6 +480,8 @@ async fn http_proxy_basic_auth_and_407_retry_rules() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -520,6 +530,8 @@ async fn http_proxy_non_200_huge_header_and_timeout() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(secs),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: mpsc::unbounded_channel().0,
         cancel: None,
     };
@@ -557,6 +569,8 @@ async fn socks5_no_auth_userpass_and_error_codes() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -587,6 +601,8 @@ async fn socks5_no_auth_userpass_and_error_codes() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -620,6 +636,8 @@ async fn socks5_no_auth_userpass_and_error_codes() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: mpsc::unbounded_channel().0,
         cancel: None,
     };
@@ -647,6 +665,8 @@ async fn socks5_no_auth_userpass_and_error_codes() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: mpsc::unbounded_channel().0,
         cancel: None,
     };
@@ -684,6 +704,8 @@ async fn proxy_jump_uses_proxy_for_jump_and_ignores_target_proxy() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(8),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: mpsc::unbounded_channel().0,
         cancel: None,
     };
@@ -733,6 +755,8 @@ async fn proxy_url_userinfo_is_rejected_without_echo_and_app_plan_priority() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(2),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: mpsc::unbounded_channel().0,
         cancel: None,
     };

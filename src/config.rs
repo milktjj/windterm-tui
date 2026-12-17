@@ -136,6 +136,15 @@ fn default_connect_timeout_secs() -> u64 {
 fn is_default_connect_timeout_secs(v: &u64) -> bool {
     *v == default_connect_timeout_secs()
 }
+fn default_auto_reconnect_max_attempts() -> u32 {
+    1
+}
+fn is_default_auto_reconnect_max_attempts(v: &u32) -> bool {
+    *v == default_auto_reconnect_max_attempts()
+}
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 impl HostConfig {
     pub fn new(id: impl Into<String>, name: impl Into<String>, host: impl Into<String>) -> Self {
@@ -270,6 +279,28 @@ pub struct GeneralConfig {
     /// 全局默认代理认证凭证 id（主机 `proxy_auth_ref` 优先）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_proxy_auth_ref: Option<String>,
+    /// 非用户主动断开时是否自动重连。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_reconnect: bool,
+    /// 自动重连最多尝试次数（0 = 不自动重连，1 = 最多自动重连 1 次）。
+    #[serde(
+        default = "default_auto_reconnect_max_attempts",
+        skip_serializing_if = "is_default_auto_reconnect_max_attempts"
+    )]
+    pub auto_reconnect_max_attempts: u32,
+}
+
+impl GeneralConfig {
+    /// 校验通用配置取值范围（中文错误）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.keepalive_max_misses < 1 {
+            return Err("keepalive_max_misses 必须 ≥ 1".to_string());
+        }
+        if self.connect_timeout_secs < 1 {
+            return Err("connect_timeout_secs 必须 ≥ 1".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl Default for GeneralConfig {
@@ -289,6 +320,8 @@ impl Default for GeneralConfig {
             connect_timeout_secs: default_connect_timeout_secs(),
             ssh_proxy: String::new(),
             ssh_proxy_auth_ref: None,
+            auto_reconnect: false,
+            auto_reconnect_max_attempts: default_auto_reconnect_max_attempts(),
         }
     }
 }
@@ -540,6 +573,26 @@ mod tests {
         // 默认值不写出。
         let default_text = toml::to_string_pretty(&GeneralConfig::default()).unwrap();
         assert!(!default_text.contains("ssh_proxy"));
+    }
+
+    #[test]
+    fn auto_reconnect_config_defaults_roundtrip_and_validation() {
+        let g = GeneralConfig::default();
+        assert!(!g.auto_reconnect);
+        assert_eq!(g.auto_reconnect_max_attempts, 1);
+        let text = toml::to_string_pretty(&g).unwrap();
+        assert!(!text.contains("auto_reconnect"), "默认值不写出：{text}");
+        let custom: GeneralConfig =
+            toml::from_str("auto_reconnect = true\nauto_reconnect_max_attempts = 3\n").unwrap();
+        assert!(custom.auto_reconnect);
+        assert_eq!(custom.auto_reconnect_max_attempts, 3);
+        let back: GeneralConfig = toml::from_str(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!(back, custom);
+        assert!(GeneralConfig::default().validate().is_ok());
+        let bad = GeneralConfig { keepalive_max_misses: 0, ..Default::default() };
+        assert!(bad.validate().unwrap_err().contains("keepalive_max_misses"));
+        let bad2 = GeneralConfig { connect_timeout_secs: 0, ..Default::default() };
+        assert!(bad2.validate().unwrap_err().contains("connect_timeout_secs"));
     }
 
     #[test]

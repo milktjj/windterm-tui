@@ -677,6 +677,17 @@ impl StatusKind {
     }
 }
 
+/// 自动重连默认延迟（2 秒，可被用户操作取消）。
+pub const AUTO_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
+/// 非主动断开后计划自动重连的描述（由主循环设置可取消的延迟任务）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReconnectPlan {
+    pub session_id: SessionId,
+    pub attempt: u32,
+    pub delay: Duration,
+}
+
 /// SFTP 后台事件。
 #[derive(Debug)]
 pub enum SftpEvent {
@@ -701,6 +712,8 @@ pub enum AppEvent {
     Ssh(crate::ssh::SshEvent),
     /// SFTP 后台事件。
     Sftp(SftpEvent),
+    /// 自动重连延迟到点（主循环处理：重新发起连接尝试）。
+    ReconnectDue { session_id: SessionId, attempt: u32 },
 }
 
 /// 列表过滤输入状态。
@@ -935,6 +948,9 @@ impl App {
 
         // 配置错误在启动时就提示给用户。
         let mut errors = Vec::new();
+        if let Err(e) = app.config.general.validate() {
+            errors.push(format!("配置无效：{e}"));
+        }
         errors.extend(sb_errors);
         errors.extend(sl_errors);
         if !errors.is_empty() {
@@ -4275,6 +4291,7 @@ impl App {
         let target = self.sessions[idx].host.target();
         let mut session = session;
         let jump = session.take_jump();
+        self.sessions[idx].auto_reconnect_attempts = 0;
         self.sessions[idx].attach_live(session, jump);
         if self.active.is_none() {
             self.active = Some(idx);
@@ -4284,36 +4301,95 @@ impl App {
         true
     }
 
-    /// 处理 `Disconnected` 终态事件：主动关闭 → Disconnected；非主动 → Failed（阶段 0 无自动重连）。
-    pub fn on_ssh_disconnected(&mut self, session_id: SessionId, attempt: u32, reason: SshFailure) {
-        let Some(idx) = self.record_index_by_id(session_id) else {
-            return;
-        };
+    /// 处理 `Disconnected` 终态事件。
+    ///
+    /// * 用户主动断开 → `Disconnected`；
+    /// * 非主动且满足自动重连条件（auto_reconnect=true、max_attempts>0、非认证/主机密钥/代理/
+    ///   配置类失败且仍有次数）→ 进入 `Reconnecting`、attempt+1、清空终端并返回延迟重连计划；
+    /// * 重试耗尽或不可重试 → `Failed`（保留 last_error）。
+    pub fn on_ssh_disconnected(
+        &mut self,
+        session_id: SessionId,
+        attempt: u32,
+        reason: SshFailure,
+    ) -> Option<AutoReconnectPlan> {
+        let idx = self.record_index_by_id(session_id)?;
         if self.sessions[idx].attempt != attempt {
-            return;
+            return None;
         }
         let user_closed = self.sessions[idx].user_closed;
         let already_disconnected = self.sessions[idx].state == SessionState::Disconnected;
+        let had_sftp = self.sftp.as_ref().is_some_and(|p| p.session == session_id) && self.sftp_visible;
+        let mut plan = None;
         if user_closed {
             if !already_disconnected {
                 self.sessions[idx].mark_disconnected(None);
+                self.sessions[idx].reload_sftp_after_reconnect = false;
                 self.set_status("已断开连接", StatusKind::Info);
             }
         } else if matches!(reason, SshFailure::Cancelled) {
             if !already_disconnected {
                 self.sessions[idx].mark_disconnected(Some(reason));
+                self.sessions[idx].reload_sftp_after_reconnect = false;
                 self.set_status("连接已断开", StatusKind::Info);
             }
         } else {
-            let text = reason.to_string();
-            let status =
-                if text.starts_with("连接失败") { text } else { format!("连接失败：{text}") };
-            self.sessions[idx].mark_failed(reason.clone());
-            self.set_status(status, StatusKind::Error);
+            let auto = self.config.general.auto_reconnect;
+            let max_attempts = self.config.general.auto_reconnect_max_attempts;
+            let retryable = reason.is_auto_reconnectable();
+            let used = self.sessions[idx].auto_reconnect_attempts;
+            if auto && max_attempts > 0 && retryable && used < max_attempts {
+                let (cols, rows) = self.sessions[idx].term.size();
+                let next_used = used + 1;
+                {
+                    let rec = &mut self.sessions[idx];
+                    rec.auto_reconnect_attempts = next_used;
+                    rec.begin_auto_reconnect(cols.max(20), rows.max(5));
+                    rec.reload_sftp_after_reconnect = had_sftp;
+                }
+                let next_attempt = self.sessions[idx].attempt;
+                let text = reason.to_string();
+                self.set_status(
+                    format!(
+                        "连接中断（{text}），{} 秒后自动重连（第 {next_used}/{max_attempts} 次）…",
+                        AUTO_RECONNECT_DELAY.as_secs()
+                    ),
+                    StatusKind::Error,
+                );
+                plan = Some(AutoReconnectPlan {
+                    session_id,
+                    attempt: next_attempt,
+                    delay: AUTO_RECONNECT_DELAY,
+                });
+            } else {
+                let text = reason.to_string();
+                let exhausted = auto && max_attempts > 0 && retryable && used >= max_attempts;
+                let status = if exhausted {
+                    format!("自动重连已耗尽（{max_attempts} 次）：{text}")
+                } else if text.starts_with("连接失败") {
+                    text
+                } else {
+                    format!("连接失败：{text}")
+                };
+                let rec = &mut self.sessions[idx];
+                rec.mark_failed(reason.clone());
+                rec.reload_sftp_after_reconnect = false;
+                self.set_status(status, StatusKind::Error);
+            }
         }
         self.drop_credential_requests_for(session_id);
         self.clear_sftp_for_session(session_id);
         self.force_redraw = true;
+        plan
+    }
+
+    /// 取出并清除“重连成功后重新打开 SFTP”标记。
+    pub fn take_reload_sftp_request(&mut self, session_id: SessionId) -> bool {
+        self.record_by_id_mut(session_id).is_some_and(|rec| {
+            let flag = rec.reload_sftp_after_reconnect;
+            rec.reload_sftp_after_reconnect = false;
+            flag
+        })
     }
 
     /// 检测远端密码提示（协议层之外的 shell 提示）。
@@ -6696,7 +6772,7 @@ mod tests {
         assert!(!a.record_by_id(id).unwrap().term.visible_lines().iter().any(|l| l.contains("stale")));
 
         // 非主动断开 → Failed，带 last_error；之后同 attempt 输出丢弃。
-        a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
+        let _ = a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
         let rec = a.record_by_id(id).unwrap();
         assert_eq!(rec.state, SessionState::Failed);
         assert_eq!(rec.last_error, Some(SshFailure::ConnectionClosed));
@@ -6709,7 +6785,7 @@ mod tests {
         let id2 = a.create_session_record(host2);
         a.record_by_id_mut(id2).unwrap().term.feed(b"kept\r\n");
         a.record_by_id_mut(id2).unwrap().user_closed = true;
-        a.on_ssh_disconnected(id2, 1, SshFailure::ConnectionClosed);
+        let _ = a.on_ssh_disconnected(id2, 1, SshFailure::ConnectionClosed);
         let rec2 = a.record_by_id(id2).unwrap();
         assert_eq!(rec2.state, SessionState::Disconnected);
         assert!(rec2.term.visible_lines().iter().any(|l| l.contains("kept")));
@@ -6802,7 +6878,7 @@ mod tests {
         assert!(done_rx.try_recv().is_err(), "被取消任务不应再发送迟到事件");
         // 迟到事件对已移除会话应被忽略且不崩溃。
         a.on_ssh_output(id, 1, b"late\r\n");
-        a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
+        let _ = a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
         assert!(a.sessions.is_empty());
     }
 
@@ -7339,5 +7415,178 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn auto_reconnect_schedules_retries_and_exhausts() {
+        let mut cfg = AppConfig::default();
+        cfg.general.auto_reconnect = true;
+        cfg.general.auto_reconnect_max_attempts = 2;
+        let mut a = App::new(cfg, None);
+        let host = HostConfig::new("h1", "alpha", "10.0.0.1");
+        let id = a.create_session_record(host);
+        a.record_by_id_mut(id).unwrap().term.feed(b"old-output\r\n");
+        a.record_by_id_mut(id).unwrap().state = SessionState::Connected;
+
+        let plan = a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed).expect("应计划自动重连");
+        assert_eq!(plan.session_id, id);
+        assert_eq!(plan.attempt, 2);
+        assert_eq!(plan.delay, AUTO_RECONNECT_DELAY);
+        {
+            let rec = a.record_by_id(id).unwrap();
+            assert_eq!(rec.state, SessionState::Reconnecting);
+            assert_eq!(rec.attempt, 2);
+            assert_eq!(rec.auto_reconnect_attempts, 1);
+            assert!(rec.term.is_empty(), "自动重连应重建/清空终端");
+            assert!(rec.last_error.is_none());
+            assert!(matches!(rec.conn, crate::session::SessionConn::Reconnecting));
+        }
+        assert!(a.status.as_ref().unwrap().text.contains("自动重连"));
+
+        // 延迟到点开始新尝试（Reconnecting → Pending）。
+        a.record_by_id_mut(id).unwrap().begin_auto_reconnect_connect();
+        assert_eq!(a.record_by_id(id).unwrap().state, SessionState::Pending);
+        // 第 2 次失败 → 还有 1 次机会（max=2）。
+        let plan2 = a
+            .on_ssh_disconnected(id, 2, SshFailure::Timeout { phase: "TCP".into() })
+            .expect("应计划第 2 次自动重连");
+        assert_eq!(plan2.attempt, 3);
+        assert_eq!(a.record_by_id(id).unwrap().auto_reconnect_attempts, 2);
+        // 第 3 次失败 → 耗尽 → Failed 保留 last_error。
+        let plan3 = a.on_ssh_disconnected(id, 3, SshFailure::ConnectionClosed);
+        assert!(plan3.is_none());
+        let rec = a.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Failed);
+        assert_eq!(rec.last_error, Some(SshFailure::ConnectionClosed));
+        assert!(a.status.as_ref().unwrap().text.contains("自动重连已耗尽"));
+    }
+
+    #[test]
+    fn auto_reconnect_disabled_zero_or_non_retryable_fails_without_retry() {
+        // 关闭自动重连。
+        let mut a = app();
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        assert!(a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed).is_none());
+        assert_eq!(a.record_by_id(id).unwrap().state, SessionState::Failed);
+
+        // max_attempts=0 等同不自动重连。
+        let mut cfg = AppConfig::default();
+        cfg.general.auto_reconnect = true;
+        cfg.general.auto_reconnect_max_attempts = 0;
+        let mut b = App::new(cfg, None);
+        let id = b.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        assert!(b.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed).is_none());
+        assert_eq!(b.record_by_id(id).unwrap().state, SessionState::Failed);
+
+        // 认证 / 主机密钥 / 代理失败不自动重连。
+        let mut cfg = AppConfig::default();
+        cfg.general.auto_reconnect = true;
+        cfg.general.auto_reconnect_max_attempts = 3;
+        for reason in [
+            SshFailure::Auth("bad".into()),
+            SshFailure::Proxy("407".into()),
+            SshFailure::HostKeyMismatch {
+                role: Role::Target,
+                host: "h".into(),
+                port: 22,
+                expected: "a".into(),
+                actual: "b".into(),
+                name: None,
+            },
+        ] {
+            let mut c = App::new(cfg.clone(), None);
+            let id = c.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+            assert!(c.on_ssh_disconnected(id, 1, reason.clone()).is_none(), "{reason:?}");
+            let rec = c.record_by_id(id).unwrap();
+            assert_eq!(rec.state, SessionState::Failed);
+            assert_eq!(rec.auto_reconnect_attempts, 0);
+        }
+
+        // Cancelled 且非主动 → Disconnected（不重连）；user_closed → Disconnected。
+        let mut d = App::new(cfg.clone(), None);
+        let id = d.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        assert!(d.on_ssh_disconnected(id, 1, SshFailure::Cancelled).is_none());
+        assert_eq!(d.record_by_id(id).unwrap().state, SessionState::Disconnected);
+        let id2 = d.create_session_record(HostConfig::new("h2", "beta", "10.0.0.2"));
+        d.record_by_id_mut(id2).unwrap().user_closed = true;
+        assert!(d.on_ssh_disconnected(id2, 1, SshFailure::ConnectionClosed).is_none());
+        assert_eq!(d.record_by_id(id2).unwrap().state, SessionState::Disconnected);
+    }
+
+    #[test]
+    fn auto_reconnect_records_sftp_reload_and_clears_sftp_panel() {
+        let mut cfg = AppConfig::default();
+        cfg.general.auto_reconnect = true;
+        cfg.general.auto_reconnect_max_attempts = 1;
+        let mut a = App::new(cfg, None);
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        a.sftp_visible = true;
+        a.sftp = Some(SftpPanel {
+            session: id,
+            cwd: "/home".into(),
+            entries: Vec::new(),
+            selected: 0,
+            show_hidden: false,
+            busy: false,
+            message: None,
+        });
+        let plan = a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
+        assert!(plan.is_some());
+        assert!(a.sftp.is_none() && !a.sftp_visible, "断开后应清理旧 SFTP 面板");
+        assert!(a.record_by_id(id).unwrap().reload_sftp_after_reconnect);
+        assert!(a.take_reload_sftp_request(id), "应返回重载标记");
+        assert!(!a.take_reload_sftp_request(id), "标记取出后清零");
+    }
+
+    #[tokio::test]
+    async fn credential_queue_supports_multiple_sessions_and_cancel() {
+        let mut a = app();
+        let id1 = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let id2 = a.create_session_record(HostConfig::new("h2", "beta", "10.0.0.2"));
+        let mk = |rid: u64, sid: SessionId| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                CredentialRequest {
+                    request_id: rid,
+                    session_id: sid,
+                    attempt: 1,
+                    role: Role::Target,
+                    host_label: "host".into(),
+                    kind: CredentialKind::Password,
+                    username_hint: None,
+                    reply: tx,
+                },
+                rx,
+            )
+        };
+        let (r1, mut rx1) = mk(1, id1);
+        let (r2, mut rx2) = mk(2, id2);
+        a.enqueue_credential_request(r1);
+        a.enqueue_credential_request(r2);
+        assert!(matches!(a.modal, Some(Modal::Credentials(_))));
+        assert_eq!(a.credential_queue.len(), 1);
+        // 移除会话 1：其当前模态框被丢弃并应答 None；队列中的会话 2 请求随后可显示。
+        a.remove_session_record(id1);
+        assert!(a.modal.is_none());
+        assert!(
+            matches!(rx1.try_recv(), Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+            "会话 1 请求应收到取消/关闭"
+        );
+        assert_eq!(a.credential_queue.len(), 1);
+        a.show_next_credential_request();
+        match a.modal.as_ref() {
+            Some(Modal::Credentials(c)) => match &c.target {
+                CredentialTarget::ProtocolAuth { request } => {
+                    assert_eq!(request.session_id, id2);
+                    assert_eq!(request.request_id, 2);
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("应显示会话 2 的请求：{other:?}"),
+        }
+        // 移除会话 2：丢弃模态框并取消请求。
+        a.remove_session_record(id2);
+        assert!(a.modal.is_none());
+        assert!(matches!(rx2.try_recv(), Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
     }
 }

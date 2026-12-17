@@ -137,6 +137,20 @@ impl std::fmt::Display for SshFailure {
     }
 }
 
+impl SshFailure {
+    /// 是否属于可自动重连的失败：认证 / 主机密钥 / 代理（配置或认证）/ 取消 / 配置类错误不重试。
+    pub fn is_auto_reconnectable(&self) -> bool {
+        match self {
+            SshFailure::Auth(_)
+            | SshFailure::HostKeyMismatch { .. }
+            | SshFailure::Proxy(_)
+            | SshFailure::Cancelled => false,
+            SshFailure::Other(msg) if msg.contains("配置") || msg.contains("跳板机") => false,
+            _ => true,
+        }
+    }
+}
+
 impl std::error::Error for SshFailure {}
 
 /// SSH 事件（从后台任务发回 UI 线程）。所有事件都携带 `session_id` + `attempt`。
@@ -785,13 +799,33 @@ impl std::fmt::Debug for ConnectRequest {
     }
 }
 
-/// 连接选项（会话 id / attempt / 角色 / 超时 / 事件发送端）。
+/// 根据通用配置构造 russh 客户端配置（保活 / 空闲超时映射）。
+///
+/// * `keepalive_interval_secs > 0`：`keepalive_interval = Some(secs)`、
+///   `keepalive_max = keepalive_max_misses.max(1)`、`inactivity_timeout = None`；
+///   russh 判定 `alive_timeouts > keepalive_max`，即设置 N 时第 N+1 次未响应超时。
+/// * `keepalive_interval_secs == 0`：关闭保活，保留 `inactivity_timeout = Some(600s)`。
+pub fn build_client_config(keepalive_interval_secs: u64, keepalive_max_misses: usize) -> client::Config {
+    let mut config = client::Config { keepalive_max: keepalive_max_misses.max(1), ..Default::default() };
+    if keepalive_interval_secs == 0 {
+        config.keepalive_interval = None;
+        config.inactivity_timeout = Some(Duration::from_secs(600));
+    } else {
+        config.keepalive_interval = Some(Duration::from_secs(keepalive_interval_secs));
+        config.inactivity_timeout = None;
+    }
+    config
+}
+
+/// 连接选项（会话 id / attempt / 角色 / 超时 / 保活 / 事件发送端）。
 pub struct ConnectOptions {
     pub session_id: SessionId,
     pub attempt: u32,
     pub role: Role,
     pub known_fingerprint: Option<String>,
     pub connect_timeout: Duration,
+    pub keepalive_interval_secs: u64,
+    pub keepalive_max_misses: usize,
     pub events: mpsc::UnboundedSender<SshEvent>,
     /// 可选的取消句柄；未提供时内部创建（外部不可取消）。
     pub cancel: Option<CancelHandle>,
@@ -805,6 +839,8 @@ impl std::fmt::Debug for ConnectOptions {
             .field("role", &self.role)
             .field("known_fingerprint", &self.known_fingerprint)
             .field("connect_timeout", &self.connect_timeout)
+            .field("keepalive_interval_secs", &self.keepalive_interval_secs)
+            .field("keepalive_max_misses", &self.keepalive_max_misses)
             .finish()
     }
 }
@@ -1428,10 +1464,7 @@ pub async fn connect_with_options(
     let armed_jump = Arc::new(AtomicBool::new(false));
 
     let result = async {
-        let config = Arc::new(client::Config {
-            inactivity_timeout: Some(Duration::from_secs(600)),
-            ..Default::default()
-        });
+        let config = Arc::new(build_client_config(opts.keepalive_interval_secs, opts.keepalive_max_misses));
 
         let make_target_ctx = |shared: Arc<StdMutex<HostKeyState>>| StreamConnectCtx {
             session_id: opts.session_id,
@@ -1551,6 +1584,8 @@ pub async fn connect(
         role: Role::Target,
         known_fingerprint,
         connect_timeout: Duration::from_secs(15),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events,
         cancel: None,
     };
@@ -1692,6 +1727,8 @@ mod tests {
             role: Role::Target,
             known_fingerprint: None,
             connect_timeout: timeout,
+            keepalive_interval_secs: 30,
+            keepalive_max_misses: 3,
             events: tx,
             cancel,
         }
@@ -1847,5 +1884,65 @@ mod tests {
         cancel.cancel();
         let res = tokio::time::timeout(Duration::from_secs(1), requester).await.expect("应快速取消").unwrap();
         assert_eq!(res.unwrap_err(), SshFailure::Cancelled);
+    }
+
+    #[test]
+    fn keepalive_client_config_mapping() {
+        let on = build_client_config(5, 0);
+        assert_eq!(on.keepalive_interval, Some(Duration::from_secs(5)));
+        assert_eq!(on.keepalive_max, 1, "max_misses 下限为 1");
+        assert_eq!(on.inactivity_timeout, None, "开启保活时关闭空闲超时");
+        let on2 = build_client_config(30, 4);
+        assert_eq!(on2.keepalive_interval, Some(Duration::from_secs(30)));
+        assert_eq!(on2.keepalive_max, 4);
+        let off = build_client_config(0, 3);
+        assert_eq!(off.keepalive_interval, None, "interval=0 关闭保活");
+        assert_eq!(off.inactivity_timeout, Some(Duration::from_secs(600)));
+        assert_eq!(off.keepalive_max, 3);
+    }
+
+    #[test]
+    fn failure_auto_reconnectable_classification() {
+        assert!(SshFailure::ConnectionClosed.is_auto_reconnectable());
+        assert!(SshFailure::KeepaliveTimeout.is_auto_reconnectable());
+        assert!(SshFailure::Timeout { phase: "TCP".into() }.is_auto_reconnectable());
+        assert!(SshFailure::Connect("refused".into()).is_auto_reconnectable());
+        assert!(!SshFailure::Auth("bad".into()).is_auto_reconnectable());
+        assert!(!SshFailure::Proxy("407".into()).is_auto_reconnectable());
+        assert!(!SshFailure::Cancelled.is_auto_reconnectable());
+        assert!(!SshFailure::HostKeyMismatch {
+            role: Role::Target,
+            host: "h".into(),
+            port: 22,
+            expected: "a".into(),
+            actual: "b".into(),
+            name: None,
+        }
+        .is_auto_reconnectable());
+        assert!(!SshFailure::Other("跳板机配置错误".into()).is_auto_reconnectable());
+    }
+
+    #[tokio::test]
+    async fn handler_disconnect_maps_keepalive_and_inactivity_timeouts() {
+        for (err, expected) in [
+            (russh::Error::KeepaliveTimeout, SshFailure::KeepaliveTimeout),
+            (russh::Error::InactivityTimeout, SshFailure::InactivityTimeout),
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let shared = Arc::new(StdMutex::new(HostKeyState::default()));
+            let terminator = AttemptTerminator::new(7, 2, tx);
+            let armed = Arc::new(AtomicBool::new(true));
+            let mut handler =
+                ClientHandler::new(shared, 7, 2, Role::Target, "h".into(), 22, terminator, armed);
+            let res = client::Handler::disconnected(&mut handler, DisconnectReason::Error(err)).await;
+            assert!(res.is_err());
+            match rx.try_recv() {
+                Ok(SshEvent::Disconnected { session_id, attempt, reason }) => {
+                    assert_eq!((session_id, attempt), (7, 2));
+                    assert_eq!(reason, expected);
+                }
+                other => panic!("应发送映射后的 Disconnected：{other:?}"),
+            }
+        }
     }
 }

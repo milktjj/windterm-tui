@@ -274,6 +274,8 @@ async fn event_model_persists_host_key_and_marks_remote_close_failed() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx.clone(),
         cancel: Some(cancel.clone()),
     };
@@ -368,7 +370,7 @@ async fn event_model_persists_host_key_and_marks_remote_close_failed() {
             Ok(Some(SshEvent::Disconnected { session_id: sid, attempt, reason })) => {
                 assert_eq!((sid, attempt), (session_id, 1));
                 disconnected += 1;
-                app.on_ssh_disconnected(sid, attempt, reason);
+                let _ = app.on_ssh_disconnected(sid, attempt, reason);
                 break;
             }
             Ok(Some(_)) => continue,
@@ -403,6 +405,8 @@ async fn connect_failure_emits_single_structured_disconnected() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(1),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };

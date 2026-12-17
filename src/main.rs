@@ -168,8 +168,12 @@ async fn event_loop(
                 let Some(ev) = ev else { break };
                 let actions = match ev {
                     AppEvent::Input(e) => app.handle_event(e),
-                    AppEvent::Ssh(e) => handle_ssh_event(app, e),
+                    AppEvent::Ssh(e) => handle_ssh_event(app, e, app_tx).await,
                     AppEvent::Sftp(e) => handle_sftp_event(app, e),
+                    AppEvent::ReconnectDue { session_id, attempt } => {
+                        handle_reconnect_due(app, session_id, attempt, ssh_tx);
+                        Vec::new()
+                    }
                 };
                 for action in actions {
                     exec_action(app, action, ssh_tx, app_tx, cfg_path).await;
@@ -203,7 +207,11 @@ async fn event_loop(
 }
 
 /// 处理 SSH 后台事件。
-fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
+async fn handle_ssh_event(
+    app: &mut App,
+    ev: SshEvent,
+    app_tx: &mpsc::UnboundedSender<AppEvent>,
+) -> Vec<Action> {
     match ev {
         SshEvent::HostKeyAccepted { session_id, attempt, role, host, port, fingerprint, verdict } => {
             if let Some(result) =
@@ -217,7 +225,14 @@ fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
             Vec::new()
         }
         SshEvent::Ready { session_id, attempt, session } => {
-            app.on_ssh_ready(session_id, attempt, session);
+            let ready = app.on_ssh_ready(session_id, attempt, session);
+            if ready {
+                on_session_reconnected_hooks(app);
+                let reload_sftp = app.take_reload_sftp_request(session_id);
+                if reload_sftp && app.active_session().is_some_and(|r| r.id == session_id) {
+                    open_sftp_for_active(app).await;
+                }
+            }
             Vec::new()
         }
         SshEvent::Output { session_id, attempt, data } => {
@@ -247,10 +262,54 @@ fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
             Vec::new()
         }
         SshEvent::Disconnected { session_id, attempt, reason } => {
-            app.on_ssh_disconnected(session_id, attempt, reason);
+            if let Some(plan) = app.on_ssh_disconnected(session_id, attempt, reason) {
+                let handle = spawn_reconnect_timer(plan.delay, plan.session_id, plan.attempt, app_tx);
+                if let Some(rec) = app.record_by_id_mut(plan.session_id) {
+                    rec.cancel = Some(handle.abort_handle());
+                }
+            }
             Vec::new()
         }
     }
+}
+
+/// 创建可取消的自动重连延迟定时任务；到点发送 `AppEvent::ReconnectDue`。
+fn spawn_reconnect_timer(
+    delay: Duration,
+    session_id: SessionId,
+    attempt: u32,
+    app_tx: &mpsc::UnboundedSender<AppEvent>,
+) -> tokio::task::JoinHandle<()> {
+    let tx = app_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = tx.send(AppEvent::ReconnectDue { session_id, attempt });
+    })
+}
+
+/// 自动重连延迟到点：确认记录仍处于 Reconnecting 且 attempt 未变后发起新连接尝试。
+fn handle_reconnect_due(
+    app: &mut App,
+    session_id: SessionId,
+    attempt: u32,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
+) {
+    let Some(rec) = app.record_by_id_mut(session_id) else { return };
+    if rec.state != SessionState::Reconnecting || rec.attempt != attempt || rec.user_closed {
+        return;
+    }
+    rec.cancel = None;
+    rec.begin_auto_reconnect_connect();
+    let host = rec.host.clone();
+    let jump_host = rec.jump_host.clone();
+    let creds = rec.creds.clone();
+    app.set_status(format!("正在重连 {} ...（第 {} 次）", host.target(), attempt), StatusKind::Info);
+    spawn_connect_task(app, session_id, attempt, host, jump_host, creds, ssh_tx);
+}
+
+/// 重连成功后的扩展钩子（R4 端口转发 `auto_start` 重启在此接入）。
+fn on_session_reconnected_hooks(_app: &mut App) {
+    // 阶段 1 尚无转发引擎；保留与 R2 约定的重连恢复钩子。
 }
 
 /// 处理 SFTP 后台事件。
@@ -774,6 +833,8 @@ fn spawn_connect_task(
         role: Role::Target,
         known_fingerprint: known,
         connect_timeout: Duration::from_secs(timeout_secs),
+        keepalive_interval_secs: app.config.general.keepalive_interval_secs,
+        keepalive_max_misses: app.config.general.keepalive_max_misses,
         events: ssh_tx.clone(),
         cancel: Some(cancel),
     };
@@ -820,6 +881,7 @@ async fn disconnect_active(app: &mut App) {
         if let Some(task) = rec.cancel.take() {
             task.abort();
         }
+        rec.reload_sftp_after_reconnect = false;
         rec.mark_disconnected(None);
     }
     app.drop_credential_requests_for(id);
@@ -893,6 +955,11 @@ async fn toggle_sftp(app: &mut App) {
         app.force_redraw = true;
         return;
     }
+    open_sftp_for_active(app).await;
+}
+
+/// 为当前活动且 Live 的会话打开 SFTP 面板。
+async fn open_sftp_for_active(app: &mut App) {
     let Some(idx) = app.active else {
         app.set_sftp_needs_connection();
         return;
@@ -1267,6 +1334,123 @@ mod tests {
         assert!(status.contains("忽略") && status.contains("代理"), "{status}");
         let rec = app.sessions.first().expect("应创建会话记录");
         assert!(rec.jump_host.is_some(), "应保存跳板机快照");
+        let id = rec.id;
+        app.remove_session_record(id);
+    }
+
+    #[tokio::test]
+    async fn auto_reconnect_timer_sends_due_event_and_can_be_aborted() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let handle = spawn_reconnect_timer(Duration::from_millis(10), 42, 3, &tx);
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("定时任务应触发")
+            .expect("事件通道应打开");
+        match ev {
+            AppEvent::ReconnectDue { session_id, attempt } => {
+                assert_eq!((session_id, attempt), (42, 3));
+            }
+            other => panic!("期望 ReconnectDue：{other:?}"),
+        }
+        handle.await.unwrap();
+
+        // 取消：立即 abort 后不再发送到点事件。
+        let handle2 = spawn_reconnect_timer(Duration::from_secs(30), 43, 4, &tx);
+        handle2.abort();
+        let err =
+            tokio::time::timeout(Duration::from_secs(1), handle2).await.expect("应快速结束").unwrap_err();
+        assert!(err.is_cancelled());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(rx.try_recv().is_err(), "已取消的延迟任务不应再发送事件");
+    }
+
+    #[tokio::test]
+    async fn reconnect_due_starts_new_attempt_and_resets_state() {
+        let mut cfg = AppConfig::default();
+        cfg.general.auto_reconnect = true;
+        cfg.general.auto_reconnect_max_attempts = 1;
+        let mut app = App::new(cfg, None);
+        let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
+        host.port = 1;
+        host.username = "root".into();
+        app.hosts.push(host.clone());
+        let id = app.create_session_record(host);
+        app.record_by_id_mut(id).unwrap().term.feed(b"old\r\n");
+        let plan = app.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed).expect("应计划重连");
+        assert_eq!(plan.attempt, 2);
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        // attempt 不匹配的延迟事件应被忽略。
+        handle_reconnect_due(&mut app, id, 99, &tx);
+        assert_eq!(app.record_by_id(id).unwrap().state, SessionState::Reconnecting);
+        handle_reconnect_due(&mut app, id, 2, &tx);
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Pending, "延迟到点后应进入新的连接尝试");
+        assert_eq!(rec.attempt, 2);
+        assert!(rec.term.is_empty());
+        assert!(app.status.as_ref().unwrap().text.contains("正在重连"));
+        app.remove_session_record(id);
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_manual_reconnect_cancel_timer_and_reset_auto_counter() {
+        let mut cfg = AppConfig::default();
+        cfg.general.auto_reconnect = true;
+        cfg.general.auto_reconnect_max_attempts = 2;
+        let mut app = App::new(cfg, None);
+        let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
+        host.port = 1;
+        host.username = "root".into();
+        app.hosts.push(host.clone());
+        let id = app.create_session_record(host);
+        let plan = app.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed).unwrap();
+        assert_eq!(plan.attempt, 2);
+        assert_eq!(app.record_by_id(id).unwrap().auto_reconnect_attempts, 1);
+        // X 主动断开：取消定时任务、置 user_closed，不进入自动重连。
+        let timer = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        app.record_by_id_mut(id).unwrap().cancel = Some(timer.abort_handle());
+        disconnect_active(&mut app).await;
+        assert!(timer.await.unwrap_err().is_cancelled(), "X 应取消延迟重连任务");
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Disconnected);
+        assert!(rec.user_closed);
+
+        // R 手动重连：重置自动计数，attempt+1，清空终端。
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.auto_reconnect_attempts = 2;
+            rec.term.feed(b"old\r\n");
+        }
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        reconnect_active(&mut app, &tx).await;
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.auto_reconnect_attempts, 0, "手动 R 应重置自动重连计数");
+        assert_eq!(rec.attempt, 3, "手动 R 在当前 attempt=2 基础上 +1");
+        assert!(rec.term.is_empty());
+        app.remove_session_record(id);
+    }
+
+    #[tokio::test]
+    async fn do_connect_does_not_auto_load_vault_password_for_reconnect() {
+        use windterm_tui::vault::{Credential, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vpath, "master").unwrap();
+        let cred_id = vault.add_credential(Credential::with_password("pwcred", "pwuser", "vault-pw"));
+        vault.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+        let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
+        host.port = 1;
+        host.username = "wrong".into();
+        host.credential_ref = Some(cred_id);
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(host);
+        let mut app = App::new(cfg, Some(vault));
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        do_connect(&mut app, "h1", None, &tx);
+        let rec = app.sessions.first().expect("应创建 Pending 记录");
+        assert_eq!(rec.host.username, "pwuser", "凭证用户名仍应生效");
+        assert!(rec.creds.password.is_none(), "初始/自动重连不得静默加载未选择过的 vault 密码");
         let id = rec.id;
         app.remove_session_record(id);
     }

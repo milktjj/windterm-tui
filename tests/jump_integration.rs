@@ -102,6 +102,8 @@ async fn connect_via_jump_runs_command_and_persists_both_host_keys() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(10),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx.clone(),
         cancel: Some(cancel.clone()),
     };
@@ -206,6 +208,8 @@ async fn jump_password_requests_credential_with_jump_role_and_succeeds() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(10),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
@@ -264,6 +268,8 @@ async fn jump_mismatch_is_classified_as_jump_role_with_name() {
         role: Role::Target,
         known_fingerprint: None,
         connect_timeout: Duration::from_secs(5),
+        keepalive_interval_secs: 30,
+        keepalive_max_misses: 3,
         events: tx,
         cancel: None,
     };
