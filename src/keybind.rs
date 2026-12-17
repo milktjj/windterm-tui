@@ -1,6 +1,6 @@
-//! 可配置按键的解析与匹配。
+//! 可配置按键的解析与匹配（唯一匹配实现）。
 //!
-//! 用于 `config.toml` 里的回滚键组：
+//! 用于 `config.toml` 里的回滚键组与自定义按键覆盖：
 //!
 //! ```text
 //! scrollback_keys = ["pgup", "pgdn", "home"]
@@ -10,7 +10,12 @@
 //! 语法为 `<修饰键>+<主键>`，修饰键可以写多个（`ctrl+shift+x`），
 //! 主键可以是单个字符（`u`）、`space`，也可以是功能键名（`pgup`、`home`……）。
 //!
-//! 字母**不区分大小写**：`"CTRL+U"` 与 `"ctrl+u"` 等价。
+//! 匹配规则（v3.1）：
+//! * 修饰键名不区分大小写（`CTRL` / `Ctrl` / `ctrl` 等价）；
+//! * 字母按键**区分大小写**：大写 spec（`R`、`shift+r`，规范化为同一大写 chord）只匹配
+//!   “大写语义事件”（`Char('A'..='Z')` 或小写字母 + SHIFT）；小写 spec 只匹配小写且无 SHIFT；
+//! * 非字母按键（符号、数字、功能键）按最终字符/KeyCode 精确比较并忽略 SHIFT 位；
+//! * 除 Shift 外的修饰键（Ctrl/Alt/Super）必须精确相等。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -35,23 +40,62 @@ fn err(input: &str, reason: impl Into<String>) -> KeyParseError {
     KeyParseError { input: input.to_string(), reason: reason.into() }
 }
 
-/// 一个可配置的按键组合。
-///
-/// 修饰键（Ctrl / Alt / Shift / Super）与按键事件**精确匹配**：
-/// 配置里写了 `ctrl+o`，那么 `Ctrl+Shift+O` 不会命中，
-/// `Alt+Ctrl+O` 也不会命中。
+/// 一个解析后的按键组合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeySpec {
     /// 主键。
     pub code: KeyCode,
-    /// 修饰键。
+    /// 修饰键（字母 spec 规范化后，大写字母会带 SHIFT 语义位）。
     pub modifiers: KeyModifiers,
 }
 
+/// 仅保留常用四个修饰位。
+fn mask(mods: KeyModifiers) -> KeyModifiers {
+    (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER) & mods
+}
+
+/// 非 Shift 修饰位（匹配字母/非字母时都需要精确相等）。
+fn non_shift(mods: KeyModifiers) -> KeyModifiers {
+    mask(mods) & !KeyModifiers::SHIFT
+}
+
+/// 事件是否具有“大写语义”：`Char('A'..='Z')` 或小写字母 + SHIFT。
+pub fn effective_upper(event: &KeyEvent) -> bool {
+    match event.code {
+        KeyCode::Char(c) if c.is_ascii_uppercase() => true,
+        KeyCode::Char(c) if c.is_ascii_lowercase() => event.modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
+    }
+}
+
+/// 事件是否具有“小写语义”：小写字母且不带 SHIFT。
+pub fn effective_lower(event: &KeyEvent) -> bool {
+    matches!(event.code, KeyCode::Char(c) if c.is_ascii_lowercase())
+        && !event.modifiers.contains(KeyModifiers::SHIFT)
+}
+
+/// 把解析出的 code/modifiers 规范化：大写字母带 SHIFT 语义；`shift+小写字母` → 大写字母。
+fn normalize_letter(code: KeyCode, modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
+    match code {
+        KeyCode::Char(c) if c.is_ascii_uppercase() => (code, modifiers | KeyModifiers::SHIFT),
+        KeyCode::Char(c) if c.is_ascii_lowercase() && modifiers.contains(KeyModifiers::SHIFT) => {
+            (KeyCode::Char(c.to_ascii_uppercase()), modifiers)
+        }
+        _ => (code, modifiers),
+    }
+}
+
 impl KeySpec {
-    /// 构造一个不带修饰键的按键。
+    /// 构造一个不带修饰键的按键（字母大写时自动带上 Shift 语义）。
     pub fn plain(code: KeyCode) -> Self {
-        Self { code, modifiers: KeyModifiers::NONE }
+        let (code, modifiers) = normalize_letter(code, KeyModifiers::NONE);
+        Self { code, modifiers }
+    }
+
+    /// 构造大写字母 chord（如 `R`、`shift+r` 规范化后的结果）。
+    pub fn upper(c: char) -> Self {
+        let upper = c.to_ascii_uppercase();
+        Self { code: KeyCode::Char(upper), modifiers: KeyModifiers::SHIFT }
     }
 
     /// 解析按键配置字符串。
@@ -83,21 +127,34 @@ impl KeySpec {
         }
 
         let code = parse_key_code(raw, key_part)?;
+        let (code, modifiers) = normalize_letter(code, modifiers);
         Ok(Self { code, modifiers })
     }
 
-    /// 判断按键事件是否命中该配置。
+    /// 判断按键事件是否命中该配置（唯一匹配实现）。
     pub fn matches(&self, event: &KeyEvent) -> bool {
-        let code_ok = match (self.code, event.code) {
-            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
-            (a, b) => a == b,
-        };
-        if !code_ok {
+        // 非 Shift 修饰键必须完全一致。
+        if non_shift(self.modifiers) != non_shift(event.modifiers) {
             return false;
         }
-        // 修饰键必须完全一致，避免 Ctrl+O 命中 Ctrl+Shift+O。
-        // 只比较四个常用修饰位，忽略平台附加的其它位。
-        mask(event.modifiers) == mask(self.modifiers)
+        match self.code {
+            KeyCode::Char(sc) if sc.is_ascii_alphabetic() => {
+                let spec_upper = sc.is_ascii_uppercase() || self.modifiers.contains(KeyModifiers::SHIFT);
+                if spec_upper {
+                    if !effective_upper(event) {
+                        return false;
+                    }
+                    matches!(event.code, KeyCode::Char(ec) if ec.eq_ignore_ascii_case(&sc))
+                } else {
+                    if !effective_lower(event) {
+                        return false;
+                    }
+                    matches!(event.code, KeyCode::Char(ec) if ec == sc)
+                }
+            }
+            // 非字母：最终字符/KeyCode 精确相等，忽略 SHIFT 位。
+            _ => self.code == event.code,
+        }
     }
 
     /// 可读的按键描述（用于界面提示与文档）。
@@ -120,13 +177,92 @@ impl KeySpec {
     }
 }
 
-/// 只保留常用修饰位（忽略平台附加位）。
-fn mask(mods: KeyModifiers) -> KeyModifiers {
-    (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER) & mods
+/// 自定义按键覆盖使用的规范按键组合。
+///
+/// 只允许无修饰键，或 Shift+字母（大写）键；`"R"` 与 `"shift+r"` 都规范化为
+/// `KeyChord { code: Char('R'), shift: true }`。完整配置解析与 UI 在 R8 接入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyChord {
+    pub code: KeyCode,
+    pub shift: bool,
+}
+
+impl KeyChord {
+    /// 从已解析的 [`KeySpec`] 构造 chord；拒绝 Ctrl/Alt/Super 以及非字母上的 Shift。
+    pub fn from_spec(spec: &KeySpec) -> Result<Self, KeyParseError> {
+        let raw = spec.label();
+        if spec.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return Err(err(&raw, "自定义按键只允许无修饰或 Shift+字母（大写）"));
+        }
+        match spec.code {
+            KeyCode::Char(c) if c.is_ascii_alphabetic() => {
+                let upper = c.is_ascii_uppercase() || spec.modifiers.contains(KeyModifiers::SHIFT);
+                if upper {
+                    Ok(KeyChord { code: KeyCode::Char(c.to_ascii_uppercase()), shift: true })
+                } else {
+                    Ok(KeyChord { code: KeyCode::Char(c.to_ascii_lowercase()), shift: false })
+                }
+            }
+            _ => {
+                if spec.modifiers.contains(KeyModifiers::SHIFT) {
+                    return Err(err(&raw, "自定义按键只允许无修饰或 Shift+字母（大写）"));
+                }
+                Ok(KeyChord { code: spec.code, shift: false })
+            }
+        }
+    }
+
+    /// 解析字符串并规范化为 chord。
+    pub fn parse(input: &str) -> Result<Self, KeyParseError> {
+        let spec = KeySpec::parse(input)?;
+        Self::from_spec(&spec)
+    }
+
+    /// 转回 [`KeySpec`] 以便复用统一匹配器。
+    pub fn to_spec(&self) -> KeySpec {
+        match self.code {
+            KeyCode::Char(c) if c.is_ascii_alphabetic() => {
+                if self.shift {
+                    KeySpec { code: KeyCode::Char(c.to_ascii_uppercase()), modifiers: KeyModifiers::SHIFT }
+                } else {
+                    KeySpec { code: KeyCode::Char(c.to_ascii_lowercase()), modifiers: KeyModifiers::NONE }
+                }
+            }
+            _ => KeySpec {
+                code: self.code,
+                modifiers: if self.shift { KeyModifiers::SHIFT } else { KeyModifiers::NONE },
+            },
+        }
+    }
+
+    /// 使用统一匹配器匹配事件。
+    pub fn matches(&self, event: &KeyEvent) -> bool {
+        self.to_spec().matches(event)
+    }
+
+    /// 界面显示的键名（尽量简洁，不带修饰词）。
+    pub fn display(&self) -> String {
+        match self.code {
+            KeyCode::Char(' ') => "Space".to_string(),
+            KeyCode::Char(c) => c.to_string(),
+            other => key_label(other),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyChord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display())
+    }
 }
 
 /// 解析主键。
 fn parse_key_code(input: &str, key: &str) -> Result<KeyCode, KeyParseError> {
+    // 单字符：保留字母大小写（符号同理）。
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Ok(KeyCode::Char(c));
+    }
     let lower = key.to_ascii_lowercase();
     let code = match lower.as_str() {
         "space" => KeyCode::Char(' '),
@@ -154,11 +290,7 @@ fn parse_key_code(input: &str, key: &str) -> Result<KeyCode, KeyParseError> {
                     }
                 }
             }
-            let mut chars = lower.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => KeyCode::Char(c),
-                _ => return Err(err(input, format!("未知的按键 \"{key}\""))),
-            }
+            return Err(err(input, format!("未知的按键 \"{key}\"")));
         }
     };
     Ok(code)
@@ -217,30 +349,43 @@ pub fn parse_specs(list: &[String]) -> (Vec<KeySpec>, Vec<String>) {
 mod tests {
     use super::*;
 
+    fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
     #[test]
     fn parses_ctrl_plus_letter() {
         let spec = KeySpec::parse("ctrl+o").unwrap();
         assert_eq!(spec.code, KeyCode::Char('o'));
         assert_eq!(spec.modifiers, KeyModifiers::CONTROL);
-        assert!(spec.matches(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)));
+        assert!(spec.matches(&ev(KeyCode::Char('o'), KeyModifiers::CONTROL)));
     }
 
     #[test]
-    fn parsing_is_case_insensitive() {
-        let a = KeySpec::parse("CTRL+O").unwrap();
-        let b = KeySpec::parse("ctrl+o").unwrap();
-        assert_eq!(a, b);
+    fn modifier_names_are_case_insensitive_but_letters_are_not() {
+        assert_eq!(KeySpec::parse("CTRL+o").unwrap(), KeySpec::parse("ctrl+o").unwrap());
+        assert_eq!(
+            KeySpec::parse("Ctrl+Shift+o").unwrap().modifiers,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        );
+        assert_ne!(KeySpec::parse("CTRL+O").unwrap(), KeySpec::parse("ctrl+o").unwrap());
+        assert_eq!(KeySpec::parse("R").unwrap(), KeySpec::parse("shift+r").unwrap());
+        assert_eq!(KeySpec::parse("CTRL+R").unwrap(), KeySpec::parse("Ctrl+shift+r").unwrap());
+        assert_eq!(KeySpec::parse("R").unwrap().code, KeyCode::Char('R'));
+        assert_eq!(KeySpec::parse("r").unwrap().code, KeyCode::Char('r'));
     }
 
     #[test]
     fn parses_space_and_named_keys() {
         assert_eq!(KeySpec::parse("ctrl+space").unwrap().code, KeyCode::Char(' '));
         assert_eq!(KeySpec::parse("pgup").unwrap().code, KeyCode::PageUp);
+        assert_eq!(KeySpec::parse("PGUP").unwrap().code, KeyCode::PageUp);
         assert_eq!(KeySpec::parse("pgdn").unwrap().code, KeyCode::PageDown);
         assert_eq!(KeySpec::parse("home").unwrap().code, KeyCode::Home);
         assert_eq!(KeySpec::parse("alt+up").unwrap().code, KeyCode::Up);
         assert_eq!(KeySpec::parse("alt+up").unwrap().modifiers, KeyModifiers::ALT);
         assert_eq!(KeySpec::parse("f5").unwrap().code, KeyCode::F(5));
+        assert_eq!(KeySpec::parse("F5").unwrap().code, KeyCode::F(5));
     }
 
     #[test]
@@ -258,11 +403,85 @@ mod tests {
     #[test]
     fn modifiers_must_match_exactly() {
         let spec = KeySpec::parse("ctrl+o").unwrap();
-        assert!(
-            !spec.matches(&KeyEvent::new(KeyCode::Char('O'), KeyModifiers::CONTROL | KeyModifiers::SHIFT))
-        );
-        assert!(!spec.matches(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL | KeyModifiers::ALT)));
-        assert!(!spec.matches(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)));
+        assert!(!spec.matches(&ev(KeyCode::Char('O'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert!(!spec.matches(&ev(KeyCode::Char('O'), KeyModifiers::CONTROL)));
+        assert!(!spec.matches(&ev(KeyCode::Char('o'), KeyModifiers::CONTROL | KeyModifiers::ALT)));
+        assert!(!spec.matches(&ev(KeyCode::Char('o'), KeyModifiers::NONE)));
+        assert!(spec.matches(&ev(KeyCode::Char('o'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn letter_case_truth_table() {
+        let lower = KeySpec::parse("r").unwrap();
+        let upper = KeySpec::parse("R").unwrap();
+        let shift_r = KeySpec::parse("shift+r").unwrap();
+        assert_eq!(upper, shift_r);
+
+        let events = [
+            ev(KeyCode::Char('r'), KeyModifiers::NONE),
+            ev(KeyCode::Char('R'), KeyModifiers::NONE),
+            ev(KeyCode::Char('r'), KeyModifiers::SHIFT),
+            ev(KeyCode::Char('R'), KeyModifiers::SHIFT),
+        ];
+        // 大写语义事件：Char('R') 无 SHIFT、Char('r')+SHIFT、Char('R')+SHIFT。
+        let expected_upper = [false, true, true, true];
+        for (event, want_upper) in events.iter().zip(expected_upper) {
+            assert_eq!(lower.matches(event), !want_upper, "lower spec vs {event:?}");
+            assert_eq!(upper.matches(event), want_upper, "upper spec vs {event:?}");
+            assert_eq!(shift_r.matches(event), want_upper, "shift+r spec vs {event:?}");
+        }
+        // 真值表 4×2：effective_upper / effective_lower
+        let expected_eff = [(false, true), (true, false), (true, false), (true, false)];
+        for (event, (up, low)) in events.iter().zip(expected_eff) {
+            assert_eq!(effective_upper(event), up, "{event:?}");
+            assert_eq!(effective_lower(event), low, "{event:?}");
+        }
+        // 不同字母不匹配。
+        assert!(!upper.matches(&ev(KeyCode::Char('A'), KeyModifiers::NONE)));
+        assert!(!upper.matches(&ev(KeyCode::Char('a'), KeyModifiers::SHIFT)));
+    }
+
+    #[test]
+    fn boundary_ctrl_r_and_question_mark() {
+        // "CTRL+R" 是大写 R（Shift 语义），不匹配单纯 Ctrl+r。
+        let ctrl_upper = KeySpec::parse("CTRL+R").unwrap();
+        let ctrl_lower = KeySpec::parse("ctrl+r").unwrap();
+        assert!(ctrl_upper.matches(&ev(KeyCode::Char('R'), KeyModifiers::CONTROL)));
+        assert!(ctrl_upper.matches(&ev(KeyCode::Char('r'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert!(ctrl_upper.matches(&ev(KeyCode::Char('R'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert!(!ctrl_upper.matches(&ev(KeyCode::Char('r'), KeyModifiers::CONTROL)));
+        assert!(ctrl_lower.matches(&ev(KeyCode::Char('r'), KeyModifiers::CONTROL)));
+        assert!(!ctrl_lower.matches(&ev(KeyCode::Char('R'), KeyModifiers::CONTROL)));
+        assert!(!ctrl_lower.matches(&ev(KeyCode::Char('r'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+
+        // 符号键忽略 SHIFT 位（终端上报 `?` 常带 SHIFT）。
+        let q = KeySpec::parse("?").unwrap();
+        assert!(q.matches(&ev(KeyCode::Char('?'), KeyModifiers::NONE)));
+        assert!(q.matches(&ev(KeyCode::Char('?'), KeyModifiers::SHIFT)));
+        assert!(!q.matches(&ev(KeyCode::Char('?'), KeyModifiers::CONTROL)));
+        // 功能键忽略 SHIFT，但 Ctrl/Alt 精确。
+        let pgup = KeySpec::parse("shift+pgup").unwrap();
+        assert!(pgup.matches(&ev(KeyCode::PageUp, KeyModifiers::NONE)));
+        assert!(pgup.matches(&ev(KeyCode::PageUp, KeyModifiers::SHIFT)));
+        assert!(!pgup.matches(&ev(KeyCode::PageUp, KeyModifiers::ALT)));
+    }
+
+    #[test]
+    fn key_chords_normalize_and_restrict_modifiers() {
+        let r = KeyChord::parse("R").unwrap();
+        let shift_r = KeyChord::parse("shift+r").unwrap();
+        assert_eq!(r, shift_r);
+        assert_eq!(r, KeyChord { code: KeyCode::Char('R'), shift: true });
+        assert_eq!(KeyChord::parse("r").unwrap(), KeyChord { code: KeyCode::Char('r'), shift: false });
+        assert_eq!(KeyChord::parse("?").unwrap(), KeyChord { code: KeyCode::Char('?'), shift: false });
+        assert!(r.matches(&ev(KeyCode::Char('R'), KeyModifiers::NONE)));
+        assert!(r.matches(&ev(KeyCode::Char('r'), KeyModifiers::SHIFT)));
+        assert!(!r.matches(&ev(KeyCode::Char('r'), KeyModifiers::NONE)));
+        assert!(KeyChord::parse("ctrl+r").is_err());
+        assert!(KeyChord::parse("alt+up").is_err());
+        assert!(KeyChord::parse("shift+pgup").is_err());
+        assert_eq!(r.display(), "R");
+        assert_eq!(KeyChord::parse("?").unwrap().display(), "?");
     }
 
     #[test]

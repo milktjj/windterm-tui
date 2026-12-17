@@ -5,9 +5,9 @@
 //! * 把 [`crossterm::event::Event`] 转换成 [`Action`]；
 //! * 命中测试（鼠标双击主机列表）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -18,11 +18,14 @@ use regex::Regex;
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{AppConfig, AuthKind, HostConfig};
 use crate::keybind::{parse_specs, KeySpec};
-use crate::keymap::{self, Context, Intent};
+use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
+use crate::session::{SessionId, SessionRecord, SessionState};
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
-use crate::ssh::{CredentialReply, SshSession};
+use crate::ssh::{
+    CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, Role, SshFailure,
+};
 use crate::vault::{Credential, Vault};
 
 /// 弹窗里可点击按钮的类型。
@@ -150,12 +153,24 @@ pub struct CredentialItem {
 }
 
 /// 凭据选择的目标。
-#[derive(Debug)]
 pub enum CredentialTarget {
-    /// SSH 协议层认证。
-    ProtocolAuth { host_id: String, reply: Option<tokio::sync::oneshot::Sender<Option<CredentialReply>>> },
+    /// SSH 协议层认证/口令/代理凭据请求。
+    ProtocolAuth { request: CredentialRequest },
     /// 远端 shell 里的密码提示。
-    ShellPrompt { session: usize },
+    ShellPrompt { session: SessionId },
+}
+
+impl std::fmt::Debug for CredentialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CredentialTarget::ProtocolAuth { request } => {
+                f.debug_struct("ProtocolAuth").field("request", request).finish()
+            }
+            CredentialTarget::ShellPrompt { session } => {
+                f.debug_struct("ShellPrompt").field("session", session).finish()
+            }
+        }
+    }
 }
 
 /// 凭据选择框状态。
@@ -196,6 +211,7 @@ impl HostEditorModal {
                 note: String::new(),
                 key_passphrase_ref: None,
                 credential_ref: None,
+                last_connected_at: 0,
             },
             field: 0,
             editing: true,
@@ -392,6 +408,8 @@ pub struct HostDraft {
     pub key_passphrase_ref: Option<String>,
     /// 登录密码在凭据库中的条目 id（编辑已有主机时必须保留）。
     pub credential_ref: Option<String>,
+    /// 最近成功连接时间（编辑保存时保留）。
+    pub last_connected_at: u64,
 }
 
 impl HostDraft {
@@ -408,6 +426,7 @@ impl HostDraft {
             note: h.note.clone().unwrap_or_default(),
             key_passphrase_ref: h.key_passphrase_ref.clone(),
             credential_ref: h.credential_ref.clone(),
+            last_connected_at: h.last_connected_at,
         }
     }
 
@@ -448,6 +467,7 @@ impl HostDraft {
             key_passphrase_ref: self.key_passphrase_ref.clone(),
             credential_ref: self.credential_ref.clone(),
             note: if self.note.is_empty() { None } else { Some(self.note.clone()) },
+            last_connected_at: self.last_connected_at,
         }
     }
 }
@@ -465,13 +485,13 @@ pub enum TextTarget {
     /// 手动输入密码（用于协议层认证）。
     ManualPassword { target: Box<CredentialTarget> },
     /// SFTP 新建目录。
-    SftpMkdir { session: usize },
+    SftpMkdir { session: SessionId },
     /// SFTP 重命名。
-    SftpRename { session: usize, path: String },
+    SftpRename { session: SessionId, path: String },
     /// SFTP 下载到指定路径。
-    SftpDownloadPath { session: usize, remote: String },
+    SftpDownloadPath { session: SessionId, remote: String },
     /// SFTP 上传时选择本地文件路径。
-    SftpUploadPath { session: usize },
+    SftpUploadPath { session: SessionId },
 }
 
 /// 文本输入框状态。
@@ -489,10 +509,10 @@ pub struct TextInputModal {
 pub enum ConfirmAction {
     DeleteHost(String),
     DeleteRemote {
-        session: usize,
+        session: SessionId,
         path: String,
     },
-    DisconnectSession(usize),
+    DisconnectSession(SessionId),
     /// 用户确认退出程序。
     Quit,
 }
@@ -553,15 +573,15 @@ impl StatusKind {
 #[derive(Debug)]
 pub enum SftpEvent {
     /// 远端家目录。
-    Home { session: usize, path: String },
+    Home { session: SessionId, path: String },
     /// 目录列表。
-    Listed { session: usize, entries: Vec<SftpEntry> },
+    Listed { session: SessionId, entries: Vec<SftpEntry> },
     /// 进度。
-    Progress { session: usize, done: u64, total: u64 },
+    Progress { session: SessionId, done: u64, total: u64 },
     /// 完成。
-    Done { session: usize, message: String },
+    Done { session: SessionId, message: String },
     /// 失败。
-    Failed { session: usize, message: String },
+    Failed { session: SessionId, message: String },
 }
 
 /// 主事件循环使用的事件。
@@ -675,7 +695,7 @@ impl FilterState {
 /// SFTP 面板状态。
 #[derive(Debug, Clone)]
 pub struct SftpPanel {
-    pub session: usize,
+    pub session: SessionId,
     pub cwd: String,
     pub entries: Vec<SftpEntry>,
     pub selected: usize,
@@ -697,8 +717,8 @@ pub struct App {
     pub mode: Mode,
     pub sidebar_visible: bool,
     pub sftp_visible: bool,
-    /// 已建立的会话。
-    pub sessions: Vec<SshSession>,
+    /// 会话记录（含连接中 / 已连接 / 已断开 / 失败）。
+    pub sessions: Vec<SessionRecord>,
     /// 当前激活会话在 `sessions` 中的下标。
     pub active: Option<usize>,
     pub modal: Option<Modal>,
@@ -713,7 +733,7 @@ pub struct App {
     pub last_click: Option<(usize, Instant)>,
     /// 双击判定窗口。
     pub double_click_window: Duration,
-    pub next_session_id: usize,
+    pub next_session_id: SessionId,
     pub quit: bool,
     pub layout: Layout,
     /// 侧栏主机列表过滤状态（切换焦点保留，Esc 清空）。
@@ -724,8 +744,12 @@ pub struct App {
     pub help_scroll: usize,
     /// 帮助弹窗当前最大可滚动偏移（每帧绘制时更新）。
     pub help_max_scroll: usize,
-    /// 正在进行中的连接数（连接中 / 待认证）。
-    pub connecting: usize,
+    /// 显式配置文件路径（由主程序或测试设置；为 `None` 时跳过自动保存）。
+    pub config_path: Option<PathBuf>,
+    /// 等待用户处理的凭据请求队列（一次只显示一个模态框）。
+    pub credential_queue: VecDeque<CredentialRequest>,
+    /// 自定义按键覆盖（R8 完整解析；阶段 0 默认空）。
+    pub key_overrides: KeyOverrides,
     pub sftp: Option<SftpPanel>,
     /// SFTP 后台客户端。
     pub sftp_client: Option<SftpClient>,
@@ -786,7 +810,9 @@ impl App {
             sftp_filter: FilterState::default(),
             help_scroll: 0,
             help_max_scroll: 0,
-            connecting: 0,
+            config_path: None,
+            credential_queue: VecDeque::new(),
+            key_overrides: KeyOverrides::new(),
             sftp: None,
             sftp_client: None,
             force_redraw: true,
@@ -809,14 +835,116 @@ impl App {
         app
     }
 
-    /// 当前激活会话。
-    pub fn active_session(&self) -> Option<&SshSession> {
+    /// 当前激活会话记录。
+    pub fn active_session(&self) -> Option<&SessionRecord> {
         self.active.and_then(|i| self.sessions.get(i))
     }
 
-    /// 当前激活会话（可变）。
-    pub fn active_session_mut(&mut self) -> Option<&mut SshSession> {
+    /// 当前激活会话记录（可变）。
+    pub fn active_session_mut(&mut self) -> Option<&mut SessionRecord> {
         self.active.and_then(|i| self.sessions.get_mut(i))
+    }
+
+    /// 按会话 id 查找记录。
+    pub fn record_by_id(&self, id: SessionId) -> Option<&SessionRecord> {
+        self.sessions.iter().find(|r| r.id == id)
+    }
+
+    /// 按会话 id 查找记录（可变）。
+    pub fn record_by_id_mut(&mut self, id: SessionId) -> Option<&mut SessionRecord> {
+        self.sessions.iter_mut().find(|r| r.id == id)
+    }
+
+    /// 按会话 id 查找记录下标。
+    pub fn record_index_by_id(&self, id: SessionId) -> Option<usize> {
+        self.sessions.iter().position(|r| r.id == id)
+    }
+
+    /// 设置显式配置文件路径，用于自动保存 known_hosts / 导入结果等。
+    pub fn set_config_path(&mut self, path: impl Into<PathBuf>) {
+        self.config_path = Some(path.into());
+    }
+
+    /// 新建一条 Pending 会话记录并选中它，返回新会话 id。
+    pub fn create_session_record(&mut self, host: HostConfig) -> SessionId {
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let (w, h) = self.term_size;
+        let record = SessionRecord::new(id, host, w.max(20), h.max(5));
+        self.sessions.push(record);
+        self.active = Some(self.sessions.len() - 1);
+        self.force_redraw = true;
+        id
+    }
+
+    /// 移除会话记录并清理其凭据请求、连接任务、SFTP 面板；必要时调整 active。
+    pub fn remove_session_record(&mut self, id: SessionId) -> Option<SessionRecord> {
+        let idx = self.record_index_by_id(id)?;
+        let removed = self.sessions.remove(idx);
+        if let Some(cancel) = &removed.connect_cancel {
+            cancel.cancel();
+        }
+        if let Some(task) = &removed.cancel {
+            task.abort();
+        }
+        if let Some(active) = self.active {
+            if self.sessions.is_empty() {
+                self.active = None;
+            } else if active > idx {
+                self.active = Some(active - 1);
+            } else if active == idx {
+                self.active = Some(idx.min(self.sessions.len() - 1));
+            }
+        }
+        self.drop_credential_requests_for(id);
+        self.clear_sftp_for_session(id);
+        self.force_redraw = true;
+        Some(removed)
+    }
+
+    /// 丢弃某会话的所有待处理凭据请求（队列与当前模态框），并关闭其 oneshot。
+    pub fn drop_credential_requests_for(&mut self, session_id: SessionId) {
+        let mut kept = VecDeque::new();
+        while let Some(req) = self.credential_queue.pop_front() {
+            if req.session_id == session_id {
+                req.answer(None);
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.credential_queue = kept;
+        let target_session = match self.modal.as_ref() {
+            Some(Modal::Credentials(c)) => match &c.target {
+                CredentialTarget::ProtocolAuth { request } => Some(request.session_id),
+                CredentialTarget::ShellPrompt { .. } => None,
+            },
+            Some(Modal::TextInput(t)) => match &t.target {
+                TextTarget::ManualPassword { target } => match target.as_ref() {
+                    CredentialTarget::ProtocolAuth { request } => Some(request.session_id),
+                    CredentialTarget::ShellPrompt { .. } => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if target_session == Some(session_id) {
+            // 丢弃模态框（其内部的 CredentialRequest 被 drop，connect 任务收到取消）。
+            self.modal = None;
+        }
+    }
+
+    /// 若某个会话不再可用，关闭其 SFTP 单例面板与客户端。
+    pub fn clear_sftp_for_session(&mut self, session_id: SessionId) {
+        if self.sftp.as_ref().is_some_and(|p| p.session == session_id) {
+            self.sftp = None;
+            self.sftp_client = None;
+            self.sftp_filter = FilterState::default();
+            if self.sftp_visible {
+                self.sftp_visible = false;
+                self.ensure_focus_visible();
+            }
+            self.force_redraw = true;
+        }
     }
 
     /// 设置状态栏消息（重新计时，刷新过期时间）。
@@ -847,9 +975,31 @@ impl App {
         self.config.save(path).map_err(|e| format!("保存配置失败: {e}"))
     }
 
-    /// 主机列表中某个主机是否已经是活动会话。
-    pub fn session_of_host(&self, host_id: &str) -> Option<usize> {
-        self.sessions.iter().position(|s| s.host.id == host_id)
+    /// 使用显式配置路径保存；没有配置路径（例如某些测试构造）时静默跳过。
+    pub fn save_config_if_known(&mut self) -> Result<(), String> {
+        if let Some(path) = self.config_path.clone() {
+            self.save_config(&path)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 某个主机当前是否已有已连接会话（返回会话 id）。
+    pub fn session_of_host(&self, host_id: &str) -> Option<SessionId> {
+        self.sessions.iter().find(|s| s.host_id == host_id && s.is_connected()).map(|s| s.id)
+    }
+
+    /// 正在连接 / 等待认证 / 重连中的会话数量（从记录派生）。
+    pub fn connecting_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    SessionState::Pending | SessionState::Authenticating | SessionState::Reconnecting
+                )
+            })
+            .count()
     }
 
     /// 命中测试：鼠标位置落在哪个主机项上。
@@ -976,10 +1126,10 @@ impl App {
 
     // ---- 退出确认 / 列表过滤 -------------------------------------------
 
-    /// 当前活动会话数量（存活会话 + 连接中 / 待认证的 pending 会话）。
+    /// 当前活动会话数量（Pending / Authenticating / Connected / Reconnecting；
+    /// Disconnected / Failed 不计入退出确认）。
     pub fn active_session_count(&self) -> usize {
-        let alive = self.sessions.iter().filter(|s| s.alive).count();
-        alive + self.connecting
+        self.sessions.iter().filter(|s| s.state.is_active_for_quit()).count()
     }
 
     /// 请求退出：有活动/连接中/待认证会话时弹出确认框，否则立即退出。
@@ -1847,10 +1997,10 @@ impl App {
             }
             Event::Paste(text) => {
                 let mut actions = Vec::new();
-                if let Some(idx) = self.active {
-                    let mode = self.sessions[idx].term.mode();
+                if let Some(rec) = self.active_session().filter(|r| r.is_connected()) {
+                    let mode = rec.term.mode();
                     let bytes = crate::keys::encode_paste_for_mode(&text, &mode);
-                    actions.push(Action::SendInput { session: self.sessions[idx].id, bytes });
+                    actions.push(Action::SendInput { session: rec.id, bytes });
                 }
                 actions
             }
@@ -2316,7 +2466,9 @@ impl App {
             Focus::Sidebar => Context::CommandSidebar,
             Focus::Sftp => Context::CommandSftp,
         };
-        let Some(binding) = keymap::bindings_for(ctx).into_iter().find(|b| b.matches(&key)) else {
+        let Some(binding) =
+            keymap::resolve_bindings(ctx, &self.key_overrides).into_iter().find(|b| b.matches(&key))
+        else {
             return Vec::new();
         };
         self.dispatch_intent(binding.intent)
@@ -2339,13 +2491,14 @@ impl App {
             Intent::ToggleSftp => actions.push(Action::ToggleSftp),
             Intent::Reconnect => actions.push(Action::Reconnect),
             Intent::Disconnect => actions.push(Action::Disconnect),
+            Intent::CloseSession => actions.push(Action::CloseSession),
             Intent::ImportSshConfig => actions.push(Action::ImportSshConfig),
             Intent::ManageCredentials => actions.push(Action::ManageCredentials),
             Intent::PrevSession => actions.push(Action::PrevSession),
             Intent::NextSession => actions.push(Action::NextSession),
             Intent::SendRawEsc => {
                 // 命令模式 Esc：把原始 ESC 字节发给当前活动会话（用于退出远端 vim 的 insert 等）。
-                if let Some(s) = self.active_session() {
+                if let Some(s) = self.active_session().filter(|r| r.is_connected()) {
                     actions.push(Action::SendInput { session: s.id, bytes: vec![0x1b] });
                 }
             }
@@ -2368,12 +2521,13 @@ impl App {
             Intent::SendPageUp | Intent::SendPageDown => {
                 // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端。
                 let code = if intent == Intent::SendPageUp { KeyCode::PageUp } else { KeyCode::PageDown };
-                let term_mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
+                let Some(rec) = self.active_session().filter(|r| r.is_connected()) else {
+                    return actions;
+                };
+                let term_mode = rec.term.mode();
+                let id = rec.id;
                 if let Some(bytes) = encode_key(&KeyEvent::new(code, KeyModifiers::NONE), &term_mode) {
-                    if let Some(s) = self.active_session() {
-                        let id = s.id;
-                        actions.push(Action::SendInput { session: id, bytes });
-                    }
+                    actions.push(Action::SendInput { session: id, bytes });
                 }
             }
             Intent::ListPrev => match self.focus {
@@ -2749,12 +2903,13 @@ impl App {
             }
             // 配置要求同时发给远端（例如让 less / vim 也能用 PgUp），继续往下走。
         }
-        let term_mode = self.active_session().map(|s| s.term.mode()).unwrap_or_default();
+        let Some(rec) = self.active_session().filter(|r| r.is_connected()) else {
+            return actions;
+        };
+        let term_mode = rec.term.mode();
+        let id = rec.id;
         if let Some(bytes) = encode_key(&key, &term_mode) {
-            if let Some(s) = self.active_session() {
-                let id = s.id;
-                actions.push(Action::SendInput { session: id, bytes });
-            }
+            actions.push(Action::SendInput { session: id, bytes });
         }
         actions
     }
@@ -2877,17 +3032,17 @@ impl App {
     ///
     /// 远端开了 bracketed paste（`TermMode::BRACKETED_PASTE`）时用标记包裹，
     /// 否则发送原始文本。返回 `None` 表示没有活动会话。
-    pub fn paste_from_clipboard(&mut self) -> Result<Option<(usize, Vec<u8>)>, String> {
+    pub fn paste_from_clipboard(&mut self) -> Result<Option<(SessionId, Vec<u8>)>, String> {
         let text = self.clipboard.paste().map_err(|e| e.to_string())?;
         if text.is_empty() {
             return Err("剪贴板是空的".to_string());
         }
-        let Some(idx) = self.active else {
+        let Some(rec) = self.active_session().filter(|r| r.is_connected()) else {
             return Err("没有活动的会话".to_string());
         };
-        let mode = self.sessions[idx].term.mode();
+        let mode = rec.term.mode();
         let bytes = crate::keys::encode_paste_for_mode(&text, &mode);
-        Ok(Some((self.sessions[idx].id, bytes)))
+        Ok(Some((rec.id, bytes)))
     }
 
     /// 模态框按键处理。
@@ -3283,10 +3438,19 @@ impl App {
     /// 凭据库中的凭据列表（用于密码提示弹窗）：只列出有密码的凭证，
     /// 展示为 `名称（用户名）`，最后是“手动输入密码…”。
     pub fn credential_items(&self) -> Vec<CredentialItem> {
+        self.credential_items_for_kind(CredentialKind::Password)
+    }
+
+    /// 按凭据请求类型列出可选的已保存凭证。
+    pub fn credential_items_for_kind(&self, kind: CredentialKind) -> Vec<CredentialItem> {
         let mut items = Vec::new();
         if let Some(vault) = &self.vault {
             for (id, cred) in vault.list() {
-                if cred.password.is_some() {
+                let has_secret = match kind {
+                    CredentialKind::Password | CredentialKind::ProxyPassword => cred.password.is_some(),
+                    CredentialKind::KeyPassphrase => cred.key_passphrase.is_some(),
+                };
+                if has_secret {
                     items.push(CredentialItem {
                         id: id.clone(),
                         label: cred.display_label(),
@@ -3295,42 +3459,123 @@ impl App {
                 }
             }
         }
+        let manual_label = match kind {
+            CredentialKind::KeyPassphrase => "手动输入口令…",
+            CredentialKind::Password | CredentialKind::ProxyPassword => "手动输入密码…",
+        };
         items.push(CredentialItem {
             id: "__manual__".into(),
-            label: "手动输入密码…".into(),
+            label: manual_label.into(),
             source: CredentialSource::Manual,
         });
         items
     }
 
+    /// 某个凭据目标对应的凭据类型。
+    pub fn credential_kind_for_target(target: &CredentialTarget) -> CredentialKind {
+        match target {
+            CredentialTarget::ProtocolAuth { request } => request.kind,
+            CredentialTarget::ShellPrompt { .. } => CredentialKind::Password,
+        }
+    }
+
     /// 目标（协议认证主机 / shell 会话）当前绑定的凭证 id（用于选择列表置顶）。
     pub fn bound_credential_for_target(&self, target: &CredentialTarget) -> Option<String> {
         match target {
-            CredentialTarget::ProtocolAuth { host_id, .. } => self
-                .hosts
-                .iter()
-                .find(|h| &h.id == host_id)
-                .or_else(|| self.config.hosts.iter().find(|h| &h.id == host_id))
-                .and_then(|h| h.credential_ref.clone()),
+            CredentialTarget::ProtocolAuth { request } => self
+                .record_by_id(request.session_id)
+                .and_then(|r| r.host.credential_ref.clone())
+                .or_else(|| {
+                    self.record_by_id(request.session_id)
+                        .and_then(|r| self.hosts.iter().find(|h| h.id == r.host_id))
+                        .and_then(|h| h.credential_ref.clone())
+                }),
             CredentialTarget::ShellPrompt { session } => {
-                self.sessions.get(*session).and_then(|s| s.host.credential_ref.clone())
+                self.record_by_id(*session).and_then(|r| r.host.credential_ref.clone())
             }
         }
     }
 
-    /// 处理远端输出。
-    pub fn on_ssh_output(&mut self, session: usize, data: &[u8]) {
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
-            s.term.feed(data);
-            self.dirty = true;
+    /// 处理远端输出（仅接受当前 attempt 且会话尚未关闭/失败的输出）。
+    pub fn on_ssh_output(&mut self, session_id: SessionId, attempt: u32, data: &[u8]) {
+        let Some(rec) = self.record_by_id_mut(session_id) else {
+            return;
+        };
+        if rec.attempt != attempt || rec.user_closed {
+            return;
         }
+        if !matches!(
+            rec.state,
+            SessionState::Pending | SessionState::Authenticating | SessionState::Connected
+        ) {
+            return;
+        }
+        rec.term.feed(data);
+        self.dirty = true;
+    }
+
+    /// 把连接任务的凭据请求加入队列；若没有模态框则立即弹出第一个请求。
+    pub fn enqueue_credential_request(&mut self, request: CredentialRequest) {
+        let valid = self.sessions.iter().find(|r| r.id == request.session_id).is_some_and(|r| {
+            r.attempt == request.attempt
+                && !r.user_closed
+                && matches!(
+                    r.state,
+                    SessionState::Pending
+                        | SessionState::Authenticating
+                        | SessionState::Connected
+                        | SessionState::Reconnecting
+                )
+        });
+        if !valid {
+            request.answer(None);
+            return;
+        }
+        if let Some(rec) = self.record_by_id_mut(request.session_id) {
+            rec.mark_authenticating();
+        }
+        self.credential_queue.push_back(request);
+        self.show_next_credential_request();
+    }
+
+    /// 若当前没有模态框且队列中有请求，弹出队首请求。
+    pub fn show_next_credential_request(&mut self) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(request) = self.credential_queue.pop_front() else {
+            return;
+        };
+        // 请求所属会话可能已经取消/移除。
+        let still_valid = self.record_by_id(request.session_id).is_some_and(|r| {
+            r.attempt == request.attempt
+                && !r.user_closed
+                && matches!(
+                    r.state,
+                    SessionState::Pending
+                        | SessionState::Authenticating
+                        | SessionState::Connected
+                        | SessionState::Reconnecting
+                )
+        });
+        if !still_valid {
+            request.answer(None);
+            return;
+        }
+        let title = match request.kind {
+            CredentialKind::Password => "选择密码（SSH 认证）",
+            CredentialKind::KeyPassphrase => "选择私钥口令（SSH 认证）",
+            CredentialKind::ProxyPassword => "选择代理密码",
+        };
+        self.open_credential_picker(CredentialTarget::ProtocolAuth { request }, title);
     }
 
     /// 打开凭据选择弹窗。
     ///
     /// 当前主机绑定的凭证排在最前并默认选中（但绝不自动发送，仍需用户显式确认）。
     pub fn open_credential_picker(&mut self, target: CredentialTarget, title: &str) {
-        let mut items = self.credential_items();
+        let kind = Self::credential_kind_for_target(&target);
+        let mut items = self.credential_items_for_kind(kind);
         let bound = self.bound_credential_for_target(&target);
         let mut selected = 0;
         if let Some(bound_id) = bound {
@@ -3351,35 +3596,157 @@ impl App {
 
     /// 使用选中的凭据。
     ///
-    /// * 协议层认证：把密码回传给等待中的连接任务；
+    /// * 协议层认证：记录到 `SessionCreds` 并回传给等待中的连接任务；
     /// * 远端 shell 提示：把密码 + 回车发送到当前会话。
-    pub async fn apply_credential(
-        &mut self,
-        target: CredentialTarget,
-        password: Option<String>,
-        username: Option<String>,
-    ) {
+    pub async fn apply_credential(&mut self, target: CredentialTarget, answer: Option<CredentialAnswer>) {
         match target {
-            CredentialTarget::ProtocolAuth { reply, .. } => {
-                if let Some(tx) = reply {
-                    let reply = password.map(|pw| CredentialReply {
-                        username: username.filter(|u| !u.trim().is_empty()),
-                        password: Some(pw),
-                    });
-                    let _ = tx.send(reply);
+            CredentialTarget::ProtocolAuth { request } => {
+                if let Some(answer) = answer {
+                    let kind = request.kind;
+                    let session_id = request.session_id;
+                    let attempt = request.attempt;
+                    if let Some(rec) = self.record_by_id_mut(session_id) {
+                        if rec.attempt == attempt {
+                            match kind {
+                                CredentialKind::Password => {
+                                    rec.creds.password = Some(answer.secret.clone());
+                                }
+                                CredentialKind::KeyPassphrase => {
+                                    rec.creds.key_passphrase = Some(answer.secret.clone());
+                                }
+                                CredentialKind::ProxyPassword => {
+                                    rec.creds.proxy_user =
+                                        answer.username.clone().filter(|u| !u.trim().is_empty());
+                                    rec.creds.proxy_password = Some(answer.secret.clone());
+                                }
+                            }
+                        }
+                    }
+                    request.answer(Some(answer));
+                } else {
+                    request.answer(None);
                 }
             }
             CredentialTarget::ShellPrompt { session } => {
-                if let Some(pw) = password {
-                    if let Some(s) = self.sessions.get(session) {
-                        let mut bytes = pw.into_bytes();
-                        bytes.push(b'\r');
-                        let _ = s.send(&bytes).await;
-                        self.set_status("已发送密码", StatusKind::Success);
+                if let Some(answer) = answer {
+                    if !answer.secret.is_empty() {
+                        if let Some(rec) = self.record_by_id(session) {
+                            if let Some(live) = rec.live() {
+                                let mut bytes = answer.secret.as_bytes().to_vec();
+                                bytes.push(b'\r');
+                                let _ = live.send(&bytes).await;
+                                self.set_status("已发送密码", StatusKind::Success);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// 处理主机密钥被接受事件：更新 known_hosts 与 last_connected_at，并合并保存一次配置。
+    ///
+    /// 返回 `None` 表示事件属于已取消/旧 attempt（丢弃）；`Some(Ok(msg))` 为状态栏文案；
+    /// `Some(Err(msg))` 表示配置保存失败。
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_host_key_accepted(
+        &mut self,
+        session_id: SessionId,
+        attempt: u32,
+        role: Role,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+        verdict: HostKeyAcceptVerdict,
+    ) -> Option<Result<String, String>> {
+        let record_host_id = {
+            let rec = self.record_by_id(session_id)?;
+            if rec.attempt != attempt || rec.user_closed {
+                return None;
+            }
+            rec.host_id.clone()
+        };
+        let key = format!("{host}:{port}");
+        self.config.known_hosts.insert(key, fingerprint.to_string());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // 更新内存中的主机最近连接时间（目标跳与记录主机一致时）。
+        let is_record_host =
+            self.record_by_id(session_id).is_some_and(|r| r.host.host == host && r.host.port == port);
+        if is_record_host || role == Role::Target {
+            if let Some(rec) = self.record_by_id_mut(session_id) {
+                rec.host.last_connected_at = now;
+                if let Some(h) = self.hosts.iter_mut().find(|h| h.id == record_host_id) {
+                    h.last_connected_at = now;
+                }
+            }
+        } else if let Some(h) = self.hosts.iter_mut().find(|h| h.host == host && h.port == port) {
+            h.last_connected_at = now;
+        }
+        let status = match verdict {
+            HostKeyAcceptVerdict::Accepted => format!("首次连接，已记录主机密钥指纹 {fingerprint}"),
+            HostKeyAcceptVerdict::Matched => format!("主机密钥校验通过（{fingerprint}）"),
+        };
+        match self.save_config_if_known() {
+            Ok(()) => Some(Ok(status)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// 处理连接成功：把传输层会话挂到记录上并进入 Connected。
+    pub fn on_ssh_ready(
+        &mut self,
+        session_id: SessionId,
+        attempt: u32,
+        session: Box<crate::ssh::SshSession>,
+    ) -> bool {
+        let Some(idx) = self.record_index_by_id(session_id) else {
+            // 会话已移除：直接丢弃（Drop 会取消底层流）。
+            return false;
+        };
+        if self.sessions[idx].attempt != attempt || self.sessions[idx].user_closed {
+            return false;
+        }
+        let name = self.sessions[idx].host_label.clone();
+        let target = self.sessions[idx].host.target();
+        self.sessions[idx].attach_live(session, None);
+        if self.active.is_none() {
+            self.active = Some(idx);
+        }
+        self.force_redraw = true;
+        self.set_status(format!("已连接到 {name} ({target})"), StatusKind::Success);
+        true
+    }
+
+    /// 处理 `Disconnected` 终态事件：主动关闭 → Disconnected；非主动 → Failed（阶段 0 无自动重连）。
+    pub fn on_ssh_disconnected(&mut self, session_id: SessionId, attempt: u32, reason: SshFailure) {
+        let Some(idx) = self.record_index_by_id(session_id) else {
+            return;
+        };
+        if self.sessions[idx].attempt != attempt {
+            return;
+        }
+        let user_closed = self.sessions[idx].user_closed;
+        let already_disconnected = self.sessions[idx].state == SessionState::Disconnected;
+        if user_closed {
+            if !already_disconnected {
+                self.sessions[idx].mark_disconnected(None);
+                self.set_status("已断开连接", StatusKind::Info);
+            }
+        } else if matches!(reason, SshFailure::Cancelled) {
+            if !already_disconnected {
+                self.sessions[idx].mark_disconnected(Some(reason));
+                self.set_status("连接已断开", StatusKind::Info);
+            }
+        } else {
+            let text = reason.to_string();
+            let status =
+                if text.starts_with("连接失败") { text } else { format!("连接失败：{text}") };
+            self.sessions[idx].mark_failed(reason.clone());
+            self.set_status(status, StatusKind::Error);
+        }
+        self.drop_credential_requests_for(session_id);
+        self.clear_sftp_for_session(session_id);
+        self.force_redraw = true;
     }
 
     /// 检测远端密码提示（协议层之外的 shell 提示）。
@@ -3390,13 +3757,9 @@ impl App {
             return false;
         }
         self.dirty = false;
-        let session = match self.active {
-            Some(i) => i,
-            None => return false,
-        };
-        let s = match self.sessions.get(session) {
-            Some(s) => s,
-            None => return false,
+        let s = match self.active_session() {
+            Some(s) if s.is_connected() => s,
+            _ => return false,
         };
         let line = match s.term.last_non_empty_line() {
             Some(l) => l,
@@ -3473,12 +3836,12 @@ pub enum Action {
     None,
     /// 向会话发送输入。
     SendInput {
-        session: usize,
+        session: SessionId,
         bytes: Vec<u8>,
     },
     /// 通知所有会话窗口尺寸变化。
     ResizeAll {
-        session: usize,
+        session: SessionId,
         cols: u16,
         rows: u16,
     },
@@ -3487,8 +3850,10 @@ pub enum Action {
         host_id: String,
         password: Option<String>,
     },
-    /// 断开当前会话。
+    /// 断开当前会话（保留记录与只读终端内容）。
     Disconnect,
+    /// 关闭当前会话（移除记录并清理）。
+    CloseSession,
     /// 重连当前会话。
     Reconnect,
     /// 切换到下一个 / 上一个会话。
@@ -3546,33 +3911,33 @@ pub enum Action {
     ConfirmAction(ConfirmAction),
     /// SFTP：进入目录。
     SftpEnterDir {
-        session: usize,
+        session: SessionId,
         path: String,
     },
     /// SFTP：刷新。
     SftpRefresh {
-        session: usize,
+        session: SessionId,
     },
     /// SFTP：上传（由 UI 弹出本地路径选择）。
     SftpUpload {
-        session: usize,
+        session: SessionId,
     },
     /// SFTP：下载。
     SftpDownload {
-        session: usize,
+        session: SessionId,
         remote: String,
     },
     /// SFTP：新建目录。
     SftpMkdir {
-        session: usize,
+        session: SessionId,
     },
     /// Sftp：重命名。
     SftpRename {
-        session: usize,
+        session: SessionId,
     },
     /// SFTP：删除。
     SftpRemove {
-        session: usize,
+        session: SessionId,
     },
     /// 复制选中内容。
     CopySelection,
@@ -3610,17 +3975,26 @@ pub fn scroll_action(key: &KeyEvent, scrollback: &[KeySpec], line: &[KeySpec]) -
 /// * `Ctrl+Shift+C` / `Ctrl+Shift+V`；
 /// * macOS 的 `Command+C` / `Command+V`（crossterm 报告为 `SUPER` 修饰键）。
 fn clipboard_action(key: &KeyEvent) -> Option<Action> {
-    let ctrl_shift =
-        key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT);
-    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
-    if !ctrl_shift && !super_key {
-        return None;
+    let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    // 统一匹配器：大写 spec + CONTROL|SHIFT 同时兼容 Char('C') 与 Char('c')+SHIFT
+    // 两种终端上报形态；macOS 的 SUPER+C/V 保留小写与大写形态。
+    let copy = [
+        KeySpec { code: KeyCode::Char('C'), modifiers: ctrl_shift },
+        KeySpec { code: KeyCode::Char('c'), modifiers: KeyModifiers::SUPER },
+        KeySpec { code: KeyCode::Char('C'), modifiers: KeyModifiers::SUPER },
+    ];
+    let paste = [
+        KeySpec { code: KeyCode::Char('V'), modifiers: ctrl_shift },
+        KeySpec { code: KeyCode::Char('v'), modifiers: KeyModifiers::SUPER },
+        KeySpec { code: KeyCode::Char('V'), modifiers: KeyModifiers::SUPER },
+    ];
+    if copy.iter().any(|s| s.matches(key)) {
+        return Some(Action::CopySelection);
     }
-    match key.code {
-        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => Some(Action::CopySelection),
-        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v') => Some(Action::PasteFromClipboard),
-        _ => None,
+    if paste.iter().any(|s| s.matches(key)) {
+        return Some(Action::PasteFromClipboard);
     }
+    None
 }
 
 /// 把凭据库条目写入凭据库。
@@ -3686,6 +4060,7 @@ mod tests {
     use super::*;
     use crate::clipboard::MemoryClipboard;
     use ratatui::layout::Rect;
+    use zeroize::Zeroizing;
 
     fn app() -> App {
         let mut cfg = AppConfig::default();
@@ -3931,6 +4306,17 @@ mod tests {
         let actions =
             a.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
         assert!(matches!(actions[0], Action::CopySelection));
+    }
+
+    #[test]
+    fn ctrl_shift_lowercase_c_and_v_trigger_copy_and_paste() {
+        let mut a = app();
+        let actions =
+            a.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert!(matches!(actions.as_slice(), [Action::CopySelection]), "{actions:?}");
+        let actions =
+            a.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert!(matches!(actions.as_slice(), [Action::PasteFromClipboard]), "{actions:?}");
     }
 
     #[test]
@@ -5073,10 +5459,33 @@ mod tests {
             note: String::new(),
             key_passphrase_ref: None,
             credential_ref: None,
+            last_connected_at: 0,
         };
         assert!(d.validate().unwrap_err().contains("用户名"));
         d.credential_ref = Some("cred-1".into());
         assert!(d.validate().is_ok(), "绑定凭证时主机不必单独填用户名");
+    }
+
+    fn cred_request_target(
+        session_id: SessionId,
+        kind: CredentialKind,
+    ) -> (CredentialTarget, tokio::sync::oneshot::Receiver<Option<CredentialAnswer>>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            CredentialTarget::ProtocolAuth {
+                request: CredentialRequest {
+                    request_id: 1,
+                    session_id,
+                    attempt: 1,
+                    role: Role::Target,
+                    host_label: "alpha".into(),
+                    kind,
+                    username_hint: None,
+                    reply: tx,
+                },
+            },
+            rx,
+        )
     }
 
     #[tokio::test]
@@ -5084,7 +5493,9 @@ mod tests {
         let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
         h.username = "local".into();
         h.credential_ref = Some("cred-b".into());
-        let (mut a, dir, _cfg) = cred_app(vec![h]);
+        let (mut a, dir, _cfg) = cred_app(vec![h.clone()]);
+        a.sessions.push(SessionRecord::new(1, h, 80, 24));
+        a.active = Some(0);
         {
             let v = a.vault.as_mut().unwrap();
             v.set("cred-a", Credential::with_password("备用", "ops", "pw-a"));
@@ -5092,8 +5503,7 @@ mod tests {
             v.set("cred-nopw", Credential::named("仅口令", "keyuser"));
             v.save().unwrap();
         }
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let target = CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: Some(tx) };
+        let (target, mut rx) = cred_request_target(1, CredentialKind::Password);
         a.open_credential_picker(target, "选择密码（SSH 认证）");
         match a.modal.as_ref() {
             Some(Modal::Credentials(c)) => {
@@ -5113,40 +5523,52 @@ mod tests {
             Some(Modal::Credentials(c)) => c.items[c.selected].clone(),
             _ => panic!(),
         };
-        let cred = a.vault.as_ref().unwrap().get("cred-b").unwrap().clone();
-        a.apply_credential(CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: None }, None, None)
-            .await;
         assert!(matches!(item.source, CredentialSource::Vault(ref id) if id == "cred-b"));
-        let reply =
-            CredentialReply { username: Some(cred.username.clone()), password: cred.password.clone() };
-        // 直接通过另一个 oneshot 验证 apply_credential 的协议层回复内容。
-        let (tx2, rx2) = tokio::sync::oneshot::channel();
-        a.apply_credential(
-            CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: Some(tx2) },
-            cred.password.clone(),
-            Some(cred.username.clone()),
-        )
-        .await;
+        let cred = a.vault.as_ref().unwrap().get("cred-b").unwrap().clone();
+        let answer = CredentialAnswer {
+            username: Some(cred.username.clone()),
+            secret: Zeroizing::new(cred.password.clone().unwrap_or_default()),
+        };
+        // 验证 apply_credential 的协议层回复内容。
+        let (target2, rx2) = cred_request_target(1, CredentialKind::Password);
+        a.apply_credential(target2, Some(answer.clone())).await;
         let got = rx2.await.unwrap().unwrap();
-        assert_eq!(got, reply);
+        assert_eq!(got, answer);
+        assert!(got.secret.as_str() == "pw-b");
         let _ = dir;
     }
 
     #[tokio::test]
     async fn unified_password_roundtrip_through_oneshot() {
         let (mut a, _dir, _cfg) = cred_app(vec![]);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        a.apply_credential(
-            CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: Some(tx) },
-            Some("once-pw".into()),
-            Some("user".into()),
-        )
-        .await;
+        let (target, rx) = cred_request_target(1, CredentialKind::Password);
+        let answer =
+            CredentialAnswer { username: Some("user".into()), secret: Zeroizing::new("once-pw".into()) };
+        a.apply_credential(target, Some(answer)).await;
         let got = rx.await.unwrap().unwrap();
         assert_eq!(got.username.as_deref(), Some("user"));
-        assert_eq!(got.password.as_deref(), Some("once-pw"));
+        assert_eq!(got.secret.as_str(), "once-pw");
         let dbg = format!("{got:?}");
         assert!(!dbg.contains("once-pw"), "Debug 输出不应包含密码明文：{dbg}");
+    }
+
+    #[tokio::test]
+    async fn credential_request_none_cancels_and_records_credentials() {
+        let (mut a, _dir, _cfg) = cred_app(vec![]);
+        let h = HostConfig::new("h1", "alpha", "1.1.1.1");
+        a.sessions.push(SessionRecord::new(1, h, 80, 24));
+        a.active = Some(0);
+        let (target, rx) = cred_request_target(1, CredentialKind::Password);
+        a.apply_credential(
+            target,
+            Some(CredentialAnswer { username: None, secret: Zeroizing::new("pw".into()) }),
+        )
+        .await;
+        assert!(rx.await.unwrap().is_some());
+        assert_eq!(a.sessions[0].creds.password.as_ref().map(|s| s.as_str()), Some("pw"));
+        let (target2, rx2) = cred_request_target(1, CredentialKind::Password);
+        a.apply_credential(target2, None).await;
+        assert!(rx2.await.unwrap().is_none());
     }
 
     #[test]
@@ -5605,10 +6027,254 @@ mod tests {
     }
 
     #[test]
+    fn host_key_accepted_updates_known_hosts_and_saves_once_with_explicit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        let host = HostConfig::new("h1", "alpha", "10.0.0.1");
+        cfg.hosts.push(host.clone());
+        let mut a = app_with(cfg);
+        a.set_config_path(&cfg_path);
+        let id = a.create_session_record(host);
+        let res = a
+            .on_host_key_accepted(
+                id,
+                1,
+                Role::Target,
+                "10.0.0.1",
+                22,
+                "SHA256:abc",
+                HostKeyAcceptVerdict::Accepted,
+            )
+            .expect("当前 attempt 应接受事件");
+        assert!(res.unwrap().contains("首次连接"));
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:abc"));
+        assert!(saved.hosts[0].last_connected_at > 0, "应在同一次保存里更新 last_connected_at");
+        assert_eq!(a.record_by_id(id).unwrap().host.last_connected_at, saved.hosts[0].last_connected_at);
+
+        // 旧 attempt / 已取消会话的事件应丢弃且不改写配置。
+        assert!(a
+            .on_host_key_accepted(
+                id,
+                2,
+                Role::Target,
+                "10.0.0.1",
+                22,
+                "SHA256:stale",
+                HostKeyAcceptVerdict::Accepted,
+            )
+            .is_none());
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:abc"));
+    }
+
+    #[test]
+    fn host_key_accepted_without_config_path_skips_save_without_crashing() {
+        let mut cfg = AppConfig::default();
+        let host = HostConfig::new("h1", "alpha", "10.0.0.1");
+        cfg.hosts.push(host.clone());
+        let mut a = app_with(cfg);
+        let id = a.create_session_record(host);
+        let res = a
+            .on_host_key_accepted(
+                id,
+                1,
+                Role::Target,
+                "10.0.0.1",
+                22,
+                "SHA256:abc",
+                HostKeyAcceptVerdict::Matched,
+            )
+            .expect("事件应被接受");
+        assert!(res.is_ok(), "无配置路径时应静默跳过保存");
+        assert_eq!(a.config.known_hosts.get("10.0.0.1:22").map(String::as_str), Some("SHA256:abc"));
+    }
+
+    #[test]
+    fn output_and_disconnected_follow_attempt_and_state_rules() {
+        let mut a = app();
+        let host = HostConfig::new("h1", "alpha", "1.1.1.1");
+        let id = a.create_session_record(host);
+        {
+            let rec = a.record_by_id_mut(id).unwrap();
+            rec.mark_authenticating();
+            rec.term.feed(b"hello\r\n");
+        }
+        // 当前 attempt、合理状态下写入终端。
+        a.on_ssh_output(id, 1, b"world\r\n");
+        assert!(a.record_by_id(id).unwrap().term.visible_lines().iter().any(|l| l.contains("world")));
+        // 旧 attempt 丢弃。
+        a.on_ssh_output(id, 2, b"stale\r\n");
+        assert!(!a.record_by_id(id).unwrap().term.visible_lines().iter().any(|l| l.contains("stale")));
+
+        // 非主动断开 → Failed，带 last_error；之后同 attempt 输出丢弃。
+        a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
+        let rec = a.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Failed);
+        assert_eq!(rec.last_error, Some(SshFailure::ConnectionClosed));
+        assert!(rec.term.visible_lines().iter().any(|l| l.contains("hello")), "终端内容应保留");
+        a.on_ssh_output(id, 1, b"after-fail\r\n");
+        assert!(!a.record_by_id(id).unwrap().term.visible_lines().iter().any(|l| l.contains("after-fail")));
+
+        // 主动断开（user_closed）→ Disconnected，保留内容且不报错状态。
+        let host2 = HostConfig::new("h2", "beta", "2.2.2.2");
+        let id2 = a.create_session_record(host2);
+        a.record_by_id_mut(id2).unwrap().term.feed(b"kept\r\n");
+        a.record_by_id_mut(id2).unwrap().user_closed = true;
+        a.on_ssh_disconnected(id2, 1, SshFailure::ConnectionClosed);
+        let rec2 = a.record_by_id(id2).unwrap();
+        assert_eq!(rec2.state, SessionState::Disconnected);
+        assert!(rec2.term.visible_lines().iter().any(|l| l.contains("kept")));
+    }
+
+    #[test]
+    fn pending_session_removal_aborts_task_clamps_active_and_cleans_sftp() {
+        let mut a = app();
+        let id1 = a.create_session_record(HostConfig::new("h1", "a", "1.1.1.1"));
+        let id2 = a.create_session_record(HostConfig::new("h2", "b", "2.2.2.2"));
+        a.remove_session_record(id2);
+        assert_eq!(a.active, Some(0));
+        assert_eq!(a.sessions.len(), 1);
+        assert_eq!(a.sessions[0].id, id1);
+
+        // SFTP 面板属于被关闭的会话时一并清理。
+        a.sftp_visible = true;
+        a.sftp = Some(SftpPanel {
+            session: id1,
+            cwd: "/".into(),
+            entries: Vec::new(),
+            selected: 0,
+            show_hidden: false,
+            busy: false,
+            message: None,
+        });
+        a.remove_session_record(id1);
+        assert!(a.sftp.is_none());
+        assert!(!a.sftp_visible);
+        assert!(a.sessions.is_empty());
+        assert_eq!(a.active, None);
+    }
+
+    #[tokio::test]
+    async fn credential_queue_cancelled_on_session_removal_and_next_request_shown_after_modal() {
+        let mut a = app();
+        let host = HostConfig::new("h1", "alpha", "1.1.1.1");
+        let id = a.create_session_record(host.clone());
+        let mk = |rid: u64| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                CredentialRequest {
+                    request_id: rid,
+                    session_id: id,
+                    attempt: 1,
+                    role: Role::Target,
+                    host_label: "alpha".into(),
+                    kind: CredentialKind::Password,
+                    username_hint: None,
+                    reply: tx,
+                },
+                rx,
+            )
+        };
+        let (req1, _rx1) = mk(1);
+        let (req2, mut rx2) = mk(2);
+        a.enqueue_credential_request(req1);
+        assert!(matches!(a.modal, Some(Modal::Credentials(_))));
+        assert_eq!(a.record_by_id(id).unwrap().state, SessionState::Authenticating);
+        // 第二个请求排队等待（一次一个模态框）。
+        a.enqueue_credential_request(req2);
+        assert_eq!(a.credential_queue.len(), 1);
+        // 会话移除时丢弃其队列请求与当前模态框，下一个请求不会被打开。
+        a.remove_session_record(id);
+        assert!(a.modal.is_none());
+        assert!(a.credential_queue.is_empty());
+        assert!(matches!(rx2.try_recv(), Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn removing_pending_record_aborts_task_cancels_stream_and_ignores_late_events() {
+        let mut a = app();
+        let host = HostConfig::new("h1", "alpha", "1.1.1.1");
+        let id = a.create_session_record(host);
+        let cancel = crate::ssh::CancelHandle::new();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let _ = done_tx.send(());
+        });
+        {
+            let rec = a.record_by_id_mut(id).unwrap();
+            rec.cancel = Some(task.abort_handle());
+            rec.connect_cancel = Some(cancel.clone());
+        }
+        a.remove_session_record(id);
+        assert!(cancel.is_cancelled(), "移除 Pending 记录应触发 GuardedStream 取消");
+        let join_res = tokio::time::timeout(Duration::from_secs(1), task).await.expect("连接任务应被 abort");
+        assert!(join_res.unwrap_err().is_cancelled());
+        assert!(done_rx.try_recv().is_err(), "被取消任务不应再发送迟到事件");
+        // 迟到事件对已移除会话应被忽略且不崩溃。
+        a.on_ssh_output(id, 1, b"late\r\n");
+        a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
+        assert!(a.sessions.is_empty());
+    }
+
+    #[test]
+    fn key_overrides_affect_command_mode_dispatch() {
+        let mut a = app();
+        a.focus = Focus::Sidebar;
+        a.sidebar_visible = true;
+        a.key_overrides
+            .insert(crate::keymap::IntentId::NewHost, crate::keybind::KeyChord::parse("n").unwrap());
+        let actions = a.handle_key(ch('n'));
+        assert!(matches!(actions.as_slice(), [Action::NewHost]), "{actions:?}");
+        let actions = a.handle_key(ch('a'));
+        assert!(actions.is_empty(), "被覆盖的旧键 a 不应再触发 NewHost：{actions:?}");
+    }
+
+    #[test]
+    fn pending_cancel_and_close_key_emit_expected_actions() {
+        let mut a = app();
+        a.create_session_record(HostConfig::new("p1", "p1", "127.0.0.1"));
+        let actions = a.handle_key(ch('X'));
+        assert!(matches!(actions.as_slice(), [Action::Disconnect]), "{actions:?}");
+        let actions = a.handle_key(ch('w'));
+        assert!(matches!(actions.as_slice(), [Action::CloseSession]), "{actions:?}");
+    }
+
+    #[test]
+    fn reconnect_key_enabled_for_failed_and_disconnected_records() {
+        for state in [SessionState::Failed, SessionState::Disconnected, SessionState::Connected] {
+            let mut a = app();
+            let host = HostConfig::new("h1", "alpha", "1.1.1.1");
+            let id = a.create_session_record(host);
+            {
+                let rec = a.record_by_id_mut(id).unwrap();
+                if state == SessionState::Failed {
+                    rec.mark_failed(SshFailure::ConnectionClosed);
+                } else if state == SessionState::Disconnected {
+                    rec.mark_disconnected(None);
+                } else {
+                    // Connected 需要 Live 才会 is_connected；这里直接检查 keymap 谓词用的状态集合。
+                    rec.state = SessionState::Connected;
+                }
+            }
+            let items = keymap::key_bar_items(&a);
+            let reconnect = items.iter().find(|it| it.display == "R").expect("R 应在提示栏");
+            assert!(reconnect.enabled, "{state:?} 时 R 应可用");
+            if state != SessionState::Connected {
+                let actions = a.handle_key(ch('R'));
+                assert!(matches!(actions.as_slice(), [Action::Reconnect]), "{state:?}: {actions:?}");
+            }
+        }
+    }
+
+    #[test]
     fn quit_requires_confirmation_when_sessions_are_connecting() {
         let mut a = app();
         assert_eq!(a.active_session_count(), 0);
-        a.connecting = 2;
+        a.create_session_record(HostConfig::new("p1", "p1", "127.0.0.1"));
+        a.create_session_record(HostConfig::new("p2", "p2", "127.0.0.1"));
         assert_eq!(a.active_session_count(), 2);
         let actions = a.handle_key(ch('q'));
         assert!(actions.is_empty());
@@ -5640,7 +6306,7 @@ mod tests {
     #[test]
     fn menu_session_quit_uses_confirmation_when_sessions_exist() {
         let mut a = app();
-        a.connecting = 1;
+        a.create_session_record(HostConfig::new("p1", "p1", "127.0.0.1"));
         let idx = crate::menu::menu_item_index(MenuKind::Session, MenuCommand::Quit).unwrap();
         let actions = a.activate_menu_item(MenuKind::Session, idx);
         assert!(actions.is_empty());

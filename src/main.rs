@@ -20,11 +20,16 @@ use windterm_tui::app::{
     SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::config::AppConfig;
+use windterm_tui::prompt;
+use windterm_tui::session::{SessionCreds, SessionId, SessionState};
 use windterm_tui::sftp::SftpClient;
-use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
+use windterm_tui::ssh::{
+    self, CancelHandle, ConnectOptions, ConnectRequest, CredentialAnswer, CredentialKind, CredentialRequest,
+    Role, SshEvent,
+};
 use windterm_tui::ui;
 use windterm_tui::vault::Vault;
-use windterm_tui::{config_path, prompt, vault_path};
+use zeroize::Zeroizing;
 
 /// 类 WindTerm 的 TUI SSH 客户端。
 #[derive(Parser, Debug)]
@@ -53,8 +58,10 @@ fn main() -> Result<()> {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     }
 
-    let cfg_path = cli.config.unwrap_or_else(config_path);
-    let vault_file = cli.vault.unwrap_or_else(vault_path);
+    let paths = windterm_tui::resolve_paths(cli.config.as_deref(), cli.vault.as_deref())?;
+    let cfg_path = paths.config.clone();
+    let vault_file = paths.vault.clone();
+    let _ = (&paths.config_root, &paths.forwards);
 
     let config = AppConfig::load(&cfg_path)?;
     let vault = unlock_vault(&vault_file, cli.no_vault)?;
@@ -95,6 +102,7 @@ fn unlock_vault(path: &std::path::Path, no_vault: bool) -> Result<Option<Vault>>
 /// 主循环。
 async fn run(config: AppConfig, vault: Option<Vault>, cfg_path: PathBuf) -> Result<()> {
     let mut app = App::new(config, vault);
+    app.set_config_path(cfg_path.clone());
 
     let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
     let (ssh_tx, mut ssh_rx) = mpsc::unbounded_channel::<SshEvent>();
@@ -172,11 +180,13 @@ async fn event_loop(
 
         // 1.5 清理过期的临时状态消息（无需输入也会自动消失并重绘）。
         app.expire_status(Instant::now());
+        app.show_next_credential_request();
 
         // 2. 检测远端 shell 里的密码提示。
         if app.modal.is_none() && app.detect_password_prompt() {
-            let session = app.active.unwrap_or(0);
-            app.open_credential_picker(CredentialTarget::ShellPrompt { session }, "选择密码（远端提示）");
+            if let Some(session) = app.active_session().map(|r| r.id) {
+                app.open_credential_picker(CredentialTarget::ShellPrompt { session }, "选择密码（远端提示）");
+            }
         }
 
         // 3. 同步终端尺寸。
@@ -195,42 +205,49 @@ async fn event_loop(
 /// 处理 SSH 后台事件。
 fn handle_ssh_event(app: &mut App, ev: SshEvent) -> Vec<Action> {
     match ev {
-        SshEvent::Ready { session } => {
-            app.connecting = app.connecting.saturating_sub(1);
-            let name = session.host.name.clone();
-            let target = session.host.target();
-            app.sessions.push(*session);
-            app.active = Some(app.sessions.len() - 1);
-            app.force_redraw = true;
-            app.set_status(format!("已连接到 {name} ({target})"), StatusKind::Success);
-            Vec::new()
-        }
-        SshEvent::ConnectFailed { message, .. } => {
-            app.connecting = app.connecting.saturating_sub(1);
-            app.set_status(format!("连接失败：{message}"), StatusKind::Error);
-            Vec::new()
-        }
-        SshEvent::Connected { .. } => Vec::new(),
-        SshEvent::Closed { session } => {
-            if let Some(s) = app.sessions.iter_mut().find(|s| s.id == session) {
-                s.alive = false;
+        SshEvent::HostKeyAccepted { session_id, attempt, role, host, port, fingerprint, verdict } => {
+            if let Some(result) =
+                app.on_host_key_accepted(session_id, attempt, role, &host, port, &fingerprint, verdict)
+            {
+                match result {
+                    Ok(msg) => app.set_status(msg, StatusKind::Success),
+                    Err(e) => app.set_status(e, StatusKind::Error),
+                }
             }
-            app.set_status("会话已关闭", StatusKind::Info);
             Vec::new()
         }
-        SshEvent::Error { message, .. } => {
-            app.set_status(format!("错误：{message}"), StatusKind::Error);
+        SshEvent::Ready { session_id, attempt, session } => {
+            app.on_ssh_ready(session_id, attempt, session);
             Vec::new()
         }
-        SshEvent::Output { session, data } => {
-            app.on_ssh_output(session, &data);
+        SshEvent::Output { session_id, attempt, data } => {
+            app.on_ssh_output(session_id, attempt, &data);
             Vec::new()
         }
-        SshEvent::NeedCredential { host_id, reply } => {
-            app.open_credential_picker(
-                CredentialTarget::ProtocolAuth { host_id, reply: Some(reply) },
-                "选择密码（SSH 认证）",
-            );
+        SshEvent::CredentialRequest {
+            request_id,
+            session_id,
+            attempt,
+            role,
+            host_label,
+            kind,
+            username_hint,
+            reply,
+        } => {
+            app.enqueue_credential_request(CredentialRequest {
+                request_id,
+                session_id,
+                attempt,
+                role,
+                host_label,
+                kind,
+                username_hint,
+                reply,
+            });
+            Vec::new()
+        }
+        SshEvent::Disconnected { session_id, attempt, reason } => {
+            app.on_ssh_disconnected(session_id, attempt, reason);
             Vec::new()
         }
     }
@@ -309,16 +326,20 @@ async fn sync_terminal_size(app: &mut App) {
     if cols == 0 || rows == 0 {
         return;
     }
-    let mut changed: Vec<(usize, u16, u16)> = Vec::new();
-    for s in &mut app.sessions {
-        if s.term.size() != (cols, rows) {
-            s.term.resize(cols, rows);
-            changed.push((s.id, cols, rows));
+    let mut changed: Vec<SessionId> = Vec::new();
+    for rec in &mut app.sessions {
+        if rec.term.size() != (cols, rows) {
+            rec.term.resize(cols, rows);
+            if rec.is_connected() {
+                changed.push(rec.id);
+            }
         }
     }
-    for (id, c, r) in changed {
-        if let Some(s) = app.sessions.iter().find(|s| s.id == id) {
-            let _ = s.resize(c, r).await;
+    for id in changed {
+        if let Some(rec) = app.record_by_id(id) {
+            if let Some(live) = rec.live() {
+                let _ = live.resize(cols, rows).await;
+            }
         }
     }
 }
@@ -334,35 +355,25 @@ async fn exec_action(
     match action {
         Action::None | Action::ResizeAll { .. } => {}
         Action::SendInput { session, bytes } => {
-            if let Some(s) = app.sessions.iter().find(|s| s.id == session) {
-                let _ = s.send(&bytes).await;
+            if let Some(rec) = app.record_by_id(session) {
+                if rec.is_connected() {
+                    if let Some(live) = rec.live() {
+                        let _ = live.send(&bytes).await;
+                    }
+                }
             }
         }
         Action::Connect { host_id, password } => {
             do_connect(app, &host_id, password, ssh_tx);
         }
         Action::Disconnect => {
-            if let Some(idx) = app.active {
-                let id = app.sessions[idx].id;
-                if let Some(s) = app.sessions.iter().find(|s| s.id == id) {
-                    s.close().await;
-                }
-                app.sessions.remove(idx);
-                app.active =
-                    if app.sessions.is_empty() { None } else { Some(idx.min(app.sessions.len() - 1)) };
-                app.force_redraw = true;
-                app.set_status("已断开连接", StatusKind::Info);
-            }
+            disconnect_active(app).await;
+        }
+        Action::CloseSession => {
+            close_active_session(app).await;
         }
         Action::Reconnect => {
-            if let Some(idx) = app.active {
-                let host_id = app.sessions[idx].host.id.clone();
-                app.sessions.remove(idx);
-                app.active =
-                    if app.sessions.is_empty() { None } else { Some(idx.min(app.sessions.len() - 1)) };
-                app.force_redraw = true;
-                do_connect(app, &host_id, None, ssh_tx);
-            }
+            reconnect_active(app, ssh_tx).await;
         }
         Action::NextSession => {
             if !app.sessions.is_empty() {
@@ -402,7 +413,7 @@ async fn exec_action(
             let _ = app.save_host(draft, is_new, cfg_path);
         }
         Action::ImportSshConfig => {
-            import_ssh_config(app);
+            import_ssh_config(app, cfg_path);
         }
         Action::ManageCredentials => {
             app.open_credential_manager();
@@ -434,16 +445,23 @@ async fn exec_action(
         }
         Action::PickCredential { item, target } => match item.source {
             CredentialSource::Manual => {
+                let kind = App::credential_kind_for_target(&target);
+                let (title, hint) = match kind {
+                    CredentialKind::Password => ("手动输入密码", "输入密码后回车"),
+                    CredentialKind::KeyPassphrase => ("手动输入私钥口令", "输入私钥口令后回车"),
+                    CredentialKind::ProxyPassword => ("手动输入代理密码", "输入代理密码后回车"),
+                };
                 app.modal = Some(Modal::TextInput(TextInputModal {
-                    title: "手动输入密码".into(),
-                    hint: "输入密码后回车".into(),
+                    title: title.into(),
+                    hint: hint.into(),
                     input: String::new(),
                     target: TextTarget::ManualPassword { target: Box::new(target) },
                     error: None,
                 }));
             }
             CredentialSource::Vault(id) => {
-                let (password, username) = app
+                let kind = App::credential_kind_for_target(&target);
+                let (secret, username) = app
                     .vault
                     .as_ref()
                     .and_then(|v| v.get(&id))
@@ -453,15 +471,20 @@ async fn exec_action(
                         } else {
                             Some(c.username.trim().to_string())
                         };
-                        (c.password.clone(), username)
+                        let secret = match kind {
+                            CredentialKind::Password | CredentialKind::ProxyPassword => c.password.clone(),
+                            CredentialKind::KeyPassphrase => c.key_passphrase.clone(),
+                        };
+                        (secret, username)
                     })
                     .unwrap_or((None, None));
-                app.apply_credential(target, password, username).await;
+                let answer = secret.map(|s| CredentialAnswer { username, secret: Zeroizing::new(s) });
+                app.apply_credential(target, answer).await;
             }
         },
         Action::CancelCredential { target } => {
-            if let CredentialTarget::ProtocolAuth { reply: Some(tx), .. } = target {
-                let _ = tx.send(None);
+            if let CredentialTarget::ProtocolAuth { request } = target {
+                request.answer(None);
             }
             app.set_status("已取消凭据选择", StatusKind::Info);
         }
@@ -549,8 +572,10 @@ async fn exec_action(
         },
         Action::PasteFromClipboard => match app.paste_from_clipboard() {
             Ok(Some((session, bytes))) => {
-                if let Some(s) = app.sessions.iter().find(|s| s.id == session) {
-                    let _ = s.send(&bytes).await;
+                if let Some(rec) = app.record_by_id(session) {
+                    if let Some(live) = rec.live() {
+                        let _ = live.send(&bytes).await;
+                    }
                 }
                 let n = bytes.len();
                 app.set_status(format!("已粘贴 {n} 个字节到远端"), StatusKind::Success);
@@ -562,7 +587,7 @@ async fn exec_action(
 }
 
 /// 当前 SFTP 目录。
-fn current_dir(app: &App, session: usize) -> String {
+fn current_dir(app: &App, session: SessionId) -> String {
     app.sftp
         .as_ref()
         .filter(|p| p.session == session)
@@ -580,7 +605,12 @@ async fn submit_text_input(
 ) {
     match target {
         TextTarget::ManualPassword { target } => {
-            app.apply_credential(*target, if input.is_empty() { None } else { Some(input) }, None).await;
+            let answer = if input.is_empty() {
+                None
+            } else {
+                Some(CredentialAnswer { username: None, secret: Zeroizing::new(input) })
+            };
+            app.apply_credential(*target, answer).await;
         }
         TextTarget::SetHostKeyPassphrase { host_id } => {
             let _ = app.save_key_passphrase(&host_id, input, cfg_path);
@@ -624,7 +654,7 @@ fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unbounded
             sftp_remove(app, app_tx, session, path);
         }
         ConfirmAction::DisconnectSession(id) => {
-            app.sessions.retain(|s| s.id != id);
+            app.remove_session_record(id);
         }
         ConfirmAction::Quit => {
             app.quit = true;
@@ -632,7 +662,7 @@ fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unbounded
     }
 }
 
-/// 发起连接。
+/// 发起连接：立即创建 Pending 记录并后台连接。
 fn do_connect(
     app: &mut App,
     host_id: &str,
@@ -646,25 +676,156 @@ fn do_connect(
     // 绑定凭证的用户名（非空时）优先于 host.username；私钥口令优先取绑定凭证里的。
     let host = app.prepare_host_for_connect(&host_cfg);
     let key_passphrase = app.key_passphrase_for_host(&host_cfg);
-    let known = app.config.known_hosts.get(&host.known_hosts_key()).cloned();
-    let (cols, rows) = app.term_size;
-    let req = ConnectRequest { host, password, key_passphrase, cols: cols.max(20), rows: rows.max(5) };
-    let session_id = app.next_session_id;
-    app.next_session_id += 1;
-    app.connecting += 1;
-    app.set_status(format!("正在连接 {} ...", req.host.target()), StatusKind::Info);
+    let session_id = app.create_session_record(host.clone());
+    if let Some(rec) = app.record_by_id_mut(session_id) {
+        rec.creds.key_passphrase = key_passphrase.map(Zeroizing::new);
+        if let Some(pw) = password {
+            rec.creds.password = Some(Zeroizing::new(pw));
+        }
+    }
+    app.set_status(format!("正在连接 {} ...", host.target()), StatusKind::Info);
+    let creds = app.record_by_id(session_id).map(|r| r.creds.clone()).unwrap_or_default();
+    spawn_connect_task(app, session_id, 1, host, creds, ssh_tx);
+}
 
+/// 为已有会话记录启动一次连接尝试（首次或重连）。
+fn spawn_connect_task(
+    app: &mut App,
+    session_id: SessionId,
+    attempt: u32,
+    host: windterm_tui::config::HostConfig,
+    creds: SessionCreds,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
+) {
+    let known = app.config.known_hosts.get(&host.known_hosts_key()).cloned();
+    let timeout_secs = app.config.general.connect_timeout_secs.max(1);
+    let (cols, rows) = app
+        .record_by_id(session_id)
+        .map(|r| r.term.size())
+        .unwrap_or((app.term_size.0.max(20), app.term_size.1.max(5)));
+    let cancel = CancelHandle::new();
+    if let Some(rec) = app.record_by_id_mut(session_id) {
+        rec.connect_cancel = Some(cancel.clone());
+    }
+    let req = ConnectRequest {
+        host,
+        password: creds.password.clone(),
+        key_passphrase: creds.key_passphrase.clone(),
+        cols: cols.max(20),
+        rows: rows.max(5),
+    };
+    let opts = ConnectOptions {
+        session_id,
+        attempt,
+        role: Role::Target,
+        known_fingerprint: known,
+        connect_timeout: Duration::from_secs(timeout_secs),
+        events: ssh_tx.clone(),
+        cancel: Some(cancel),
+    };
     let tx = ssh_tx.clone();
-    tokio::spawn(async move {
-        match ssh::connect(req, known, tx.clone(), session_id).await {
+    let task = tokio::spawn(async move {
+        match ssh::connect_with_options(req, opts).await {
             Ok(session) => {
-                let _ = tx.send(SshEvent::Ready { session: Box::new(session) });
+                let _ = tx.send(SshEvent::Ready { session_id, attempt, session: Box::new(session) });
             }
-            Err(e) => {
-                let _ = tx.send(SshEvent::ConnectFailed { session: session_id, message: e.to_string() });
+            Err(_) => {
+                // connect_with_options 已保证发送一次 Disconnected。
             }
         }
     });
+    if let Some(rec) = app.record_by_id_mut(session_id) {
+        rec.cancel = Some(task.abort_handle());
+    }
+}
+
+/// 主动 `X` 断开：置 user_closed → 有界 ≤2s 关闭 → 取消任务/流 → Disconnected（保留记录与终端内容）。
+async fn disconnect_active(app: &mut App) {
+    let Some(idx) = app.active else { return };
+    let Some(rec) = app.sessions.get(idx) else { return };
+    let id = rec.id;
+    if !rec.state.is_active_for_quit() {
+        return;
+    }
+    {
+        let rec = &mut app.sessions[idx];
+        rec.user_closed = true;
+    }
+    {
+        let rec = &mut app.sessions[idx];
+        if let Some(live) = rec.live() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), live.close()).await;
+            live.cancel_transport();
+        }
+    }
+    {
+        let rec = &mut app.sessions[idx];
+        if let Some(cancel) = &rec.connect_cancel {
+            cancel.cancel();
+        }
+        if let Some(task) = rec.cancel.take() {
+            task.abort();
+        }
+        rec.mark_disconnected(None);
+    }
+    app.drop_credential_requests_for(id);
+    app.clear_sftp_for_session(id);
+    app.force_redraw = true;
+    app.set_status("已断开连接", StatusKind::Info);
+}
+
+/// `w` 关闭当前会话：取消任务、关闭传输、移除记录并清理 SFTP。
+async fn close_active_session(app: &mut App) {
+    let Some(idx) = app.active else { return };
+    let Some(rec) = app.sessions.get(idx) else { return };
+    let id = rec.id;
+    {
+        let rec = &mut app.sessions[idx];
+        rec.user_closed = true;
+        if let Some(cancel) = &rec.connect_cancel {
+            cancel.cancel();
+        }
+        if let Some(live) = rec.live() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), live.close()).await;
+            live.cancel_transport();
+        }
+    }
+    app.remove_session_record(id);
+    app.set_status("会话已关闭", StatusKind::Info);
+}
+
+/// `R` 手动重连：对 Live 先关闭，再以同一 SessionId、attempt+1 新建尝试（清空终端）。
+async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent>) {
+    let Some(idx) = app.active else { return };
+    let Some(rec) = app.sessions.get(idx) else { return };
+    let id = rec.id;
+    if rec.state == SessionState::Pending || rec.state == SessionState::Authenticating {
+        return; // 正在连接/等待认证中，避免重叠尝试
+    }
+    {
+        let rec = &mut app.sessions[idx];
+        rec.user_closed = false;
+        if let Some(cancel) = &rec.connect_cancel {
+            cancel.cancel();
+        }
+        if let Some(live) = rec.live() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), live.close()).await;
+            live.cancel_transport();
+        }
+        if let Some(task) = rec.cancel.take() {
+            task.abort();
+        }
+    }
+    app.drop_credential_requests_for(id);
+    app.clear_sftp_for_session(id);
+    let (cols, rows) = app.term_size;
+    let (host, creds, attempt) = {
+        let rec = &mut app.sessions[idx];
+        rec.start_new_attempt(cols.max(20), rows.max(5));
+        (rec.host.clone(), rec.creds.clone(), rec.attempt)
+    };
+    app.set_status(format!("正在重连 {} ...", host.target()), StatusKind::Info);
+    spawn_connect_task(app, id, attempt, host, creds, ssh_tx);
 }
 
 /// 打开 / 关闭 SFTP 面板。
@@ -682,7 +843,19 @@ async fn toggle_sftp(app: &mut App) {
         app.set_sftp_needs_connection();
         return;
     };
-    let handle = app.sessions[idx].handle.clone();
+    let Some(rec) = app.sessions.get(idx) else {
+        app.set_sftp_needs_connection();
+        return;
+    };
+    if !rec.is_connected() {
+        app.set_status("会话未连接，无法打开 SFTP", StatusKind::Info);
+        return;
+    }
+    let Some(handle) = rec.live().map(|l| l.handle.clone()) else {
+        app.set_sftp_needs_connection();
+        return;
+    };
+    let session_id = rec.id;
     match ssh::open_sftp(&handle).await {
         Ok(session) => {
             let client = SftpClient::start(session);
@@ -690,7 +863,7 @@ async fn toggle_sftp(app: &mut App) {
             app.sftp_visible = true;
             app.clear_sftp_filter();
             app.sftp = Some(SftpPanel {
-                session: app.sessions[idx].id,
+                session: session_id,
                 cwd: String::new(),
                 entries: Vec::new(),
                 selected: 0,
@@ -707,7 +880,7 @@ async fn toggle_sftp(app: &mut App) {
 }
 
 /// 列出远程目录。
-fn sftp_list(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: usize, path: String) {
+fn sftp_list(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: SessionId, path: String) {
     let Some(client) = app.sftp_client.clone() else { return };
     let show_hidden = app.sftp.as_ref().map(|p| p.show_hidden).unwrap_or(false);
     let tx = app_tx.clone();
@@ -724,7 +897,7 @@ fn sftp_list(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: u
 fn sftp_upload(
     app: &mut App,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: usize,
+    session: SessionId,
     local: String,
     remote: String,
 ) {
@@ -751,7 +924,7 @@ fn sftp_upload(
 fn sftp_download(
     app: &mut App,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: usize,
+    session: SessionId,
     remote: String,
     local: String,
 ) {
@@ -775,7 +948,7 @@ fn sftp_download(
 }
 
 /// 新建目录。
-fn sftp_mkdir(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: usize, path: String) {
+fn sftp_mkdir(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: SessionId, path: String) {
     let Some(client) = app.sftp_client.clone() else { return };
     let tx = app_tx.clone();
     tokio::spawn(async move {
@@ -791,7 +964,7 @@ fn sftp_mkdir(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: 
 fn sftp_rename(
     app: &mut App,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: usize,
+    session: SessionId,
     old: String,
     new: String,
 ) {
@@ -807,7 +980,7 @@ fn sftp_rename(
 }
 
 /// 删除。
-fn sftp_remove(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: usize, path: String) {
+fn sftp_remove(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: SessionId, path: String) {
     let Some(client) = app.sftp_client.clone() else { return };
     let tx = app_tx.clone();
     tokio::spawn(async move {
@@ -819,13 +992,18 @@ fn sftp_remove(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session:
     });
 }
 
-/// 导入 `~/.ssh/config`。
-fn import_ssh_config(app: &mut App) {
+/// 导入 `~/.ssh/config`（成功后保存配置）。
+fn import_ssh_config(app: &mut App, cfg_path: &std::path::Path) {
     let Some(path) = windterm_tui::ssh_config::default_path() else {
         app.set_status("找不到 ~/.ssh/config", StatusKind::Error);
         return;
     };
-    match windterm_tui::ssh_config::parse_file(&path) {
+    import_ssh_config_from(app, &path, cfg_path);
+}
+
+/// 从指定路径导入 ssh config 并保存配置（便于测试注入路径，不触碰真实用户目录）。
+fn import_ssh_config_from(app: &mut App, path: &std::path::Path, cfg_path: &std::path::Path) {
+    match windterm_tui::ssh_config::parse_file(path) {
         Ok(entries) => {
             let hosts = windterm_tui::ssh_config::to_host_configs(&entries);
             if hosts.is_empty() {
@@ -841,7 +1019,16 @@ fn import_ssh_config(app: &mut App) {
                 app.hosts.push(h);
                 added += 1;
             }
-            app.set_status(format!("已从 ~/.ssh/config 导入 {added} 个主机"), StatusKind::Success);
+            if added > 0 {
+                match app.save_config(cfg_path) {
+                    Ok(()) => {
+                        app.set_status(format!("已从 ~/.ssh/config 导入 {added} 个主机"), StatusKind::Success)
+                    }
+                    Err(e) => app.set_status(e, StatusKind::Error),
+                }
+            } else {
+                app.set_status(format!("已从 ~/.ssh/config 导入 {added} 个主机"), StatusKind::Success);
+            }
         }
         Err(e) => app.set_status(format!("读取 ~/.ssh/config 失败: {e}"), StatusKind::Error),
     }
@@ -850,4 +1037,118 @@ fn import_ssh_config(app: &mut App) {
 /// 当前用户名。
 fn whoami() -> String {
     std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "root".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windterm_tui::config::HostConfig;
+    use windterm_tui::session::SessionState;
+    use windterm_tui::ssh::SshFailure;
+
+    fn app_with_pending() -> (App, SessionId) {
+        let mut cfg = AppConfig::default();
+        let host = HostConfig::new("h1", "alpha", "127.0.0.1");
+        cfg.hosts.push(host.clone());
+        let mut app = App::new(cfg, None);
+        let id = app.create_session_record(host);
+        (app, id)
+    }
+
+    #[tokio::test]
+    async fn close_session_removes_pending_record_and_cleans_up() {
+        let (mut app, id) = app_with_pending();
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.active, Some(0));
+        close_active_session(&mut app).await;
+        assert!(app.record_by_id(id).is_none());
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.active, None);
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("会话已关闭")));
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_record_with_readonly_state() {
+        let (mut app, id) = app_with_pending();
+        app.record_by_id_mut(id).unwrap().term.feed(b"keep-me\r\n");
+        disconnect_active(&mut app).await;
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Disconnected);
+        assert!(rec.user_closed);
+        assert!(rec.term.visible_lines().iter().any(|l| l.contains("keep-me")));
+        assert!(matches!(rec.conn, windterm_tui::session::SessionConn::Disconnected));
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("已断开")));
+    }
+
+    #[tokio::test]
+    async fn reconnect_resets_attempt_and_term_for_failed_record() {
+        let (mut app, id) = app_with_pending();
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.term.feed(b"old-output\r\n");
+            rec.mark_failed(SshFailure::ConnectionClosed);
+        }
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        reconnect_active(&mut app, &tx).await;
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.attempt, 2, "手动重连应新建 attempt");
+        assert_eq!(rec.state, SessionState::Pending);
+        assert!(rec.last_error.is_none());
+        assert!(rec.term.is_empty(), "重连应清空旧终端内容");
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("正在重连")));
+        // 清理后台连接任务（不等待真实网络结果）。
+        app.remove_session_record(id);
+    }
+
+    #[tokio::test]
+    async fn do_connect_stores_vault_key_passphrase_in_session_creds_for_reconnect() {
+        use windterm_tui::vault::{Credential, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vpath, "master").unwrap();
+        let mut cred = Credential::named("keyhost", "keyuser");
+        cred.key_passphrase = Some("kp-secret".into());
+        let cred_id = vault.add_credential(cred);
+        vault.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+
+        let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
+        host.port = 1;
+        host.username = "wrong".into();
+        host.credential_ref = Some(cred_id);
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(host);
+        let mut app = App::new(cfg, Some(vault));
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        do_connect(&mut app, "h1", None, &tx);
+        let rec = app.sessions.first().expect("do_connect 应立即创建 Pending 记录");
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.host.username, "keyuser", "凭证用户名应覆盖主机用户名");
+        assert_eq!(
+            rec.creds.key_passphrase.as_ref().map(|s| s.as_str()),
+            Some("kp-secret"),
+            "vault 取用的私钥口令应存入 SessionCreds"
+        );
+        assert!(!format!("{rec:?}").contains("kp-secret"), "Debug 不应泄露口令");
+        let id = rec.id;
+        app.remove_session_record(id);
+    }
+
+    #[test]
+    fn import_ssh_config_persists_to_explicit_config_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_cfg = dir.path().join("ssh_config");
+        std::fs::write(&ssh_cfg, "Host imported\n  HostName 192.0.2.10\n  Port 2222\n  User alice\n")
+            .unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut app = App::new(AppConfig::default(), None);
+        import_ssh_config_from(&mut app, &ssh_cfg, &cfg_path);
+        assert_eq!(app.hosts.len(), 1);
+        assert_eq!(app.hosts[0].name, "imported");
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.hosts.len(), 1, "导入后应写入显式配置路径");
+        assert_eq!(saved.hosts[0].host, "192.0.2.10");
+        assert_eq!(saved.hosts[0].port, 2222);
+        assert_eq!(saved.hosts[0].username, "alice");
+    }
 }

@@ -59,19 +59,19 @@ def run(cmd, **kw):
 
 
 def vault_phase(binary, tmp):
-    """阶段 A：凭据库的创建与解锁（真实二进制 + PTY）。"""
-    import re as _re
-
+    """阶段 A：凭据库的创建与解锁（真实二进制 + PTY，隔离 HOME/XDG_CONFIG_HOME）。"""
     vault_file = os.path.join(tmp, "vault.bin")
+    app_cfg = os.path.join(tmp, "config.toml")
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
+    env["HOME"] = tmp
+    env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg")
 
     def spawn():
         pid, fd = pty.fork()
         if pid == 0:
             os.environ.update(env)
-            os.environ["XDG_CONFIG_HOME"] = tmp
-            os.execv(binary, [binary, "--vault", vault_file])
+            os.execv(binary, [binary, "--config", app_cfg, "--vault", vault_file])
             os._exit(127)
         return pid, fd
 
@@ -202,6 +202,7 @@ def main():
             "UsePAM no\n"
             "StrictModes no\n"
             "PrintMotd no\n"
+            "AllowTcpForwarding yes\n"
             "LogLevel ERROR\n"
             "Subsystem sftp /usr/lib/openssh/sftp-server\n"
         )
@@ -251,6 +252,9 @@ def main():
     env["TERM"] = "xterm-256color"
     env["COLUMNS"] = "120"
     env["LINES"] = "40"
+    # 隔离真实用户目录：配置/凭据/根目录都指向临时目录。
+    env["HOME"] = tmp
+    env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg")
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(repo)

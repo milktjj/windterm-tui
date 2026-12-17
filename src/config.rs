@@ -51,7 +51,9 @@ pub fn default_port() -> u16 {
 }
 
 /// 单个 SSH 主机条目。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `last_connected_at` 是运行期记录（Unix 秒），不参与相等比较，也不影响主机草稿校验。
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     /// 稳定唯一 id，用于关联凭据与已知主机密钥。
     pub id: String,
@@ -80,6 +82,47 @@ pub struct HostConfig {
     /// 备注。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 最近一次成功建立连接的 Unix 时间戳（秒）；0 表示从未连接。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_connected_at: u64,
+}
+
+impl PartialEq for HostConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.auth == other.auth
+            && self.private_key_path == other.private_key_path
+            && self.key_passphrase_ref == other.key_passphrase_ref
+            && self.credential_ref == other.credential_ref
+            && self.note == other.note
+    }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn default_keepalive_interval_secs() -> u64 {
+    30
+}
+fn is_default_keepalive_interval_secs(v: &u64) -> bool {
+    *v == default_keepalive_interval_secs()
+}
+fn default_keepalive_max_misses() -> usize {
+    3
+}
+fn is_default_keepalive_max_misses(v: &usize) -> bool {
+    *v == default_keepalive_max_misses()
+}
+fn default_connect_timeout_secs() -> u64 {
+    15
+}
+fn is_default_connect_timeout_secs(v: &u64) -> bool {
+    *v == default_connect_timeout_secs()
 }
 
 impl HostConfig {
@@ -95,6 +138,7 @@ impl HostConfig {
             key_passphrase_ref: None,
             credential_ref: None,
             note: None,
+            last_connected_at: 0,
         }
     }
 
@@ -134,6 +178,24 @@ pub struct GeneralConfig {
     /// 默认 `false`：PgUp/PgDn/Home（以及 Alt+Up/Alt+Down）只做本地回滚查看。
     /// 设为 `true` 时既做本地回滚、也把按键发给远端（例如让 `less` / `vim` 也能用 PgUp）。
     pub send_scrollback_to_remote: bool,
+    /// 保活间隔（秒），0 表示关闭（具体保活行为在 R2 启用）。
+    #[serde(
+        default = "default_keepalive_interval_secs",
+        skip_serializing_if = "is_default_keepalive_interval_secs"
+    )]
+    pub keepalive_interval_secs: u64,
+    /// 保活最大未响应次数（≥1）。
+    #[serde(
+        default = "default_keepalive_max_misses",
+        skip_serializing_if = "is_default_keepalive_max_misses"
+    )]
+    pub keepalive_max_misses: usize,
+    /// 连接超时（秒，仅 TCP 建连 / 握手阶段使用；≥1）。
+    #[serde(
+        default = "default_connect_timeout_secs",
+        skip_serializing_if = "is_default_connect_timeout_secs"
+    )]
+    pub connect_timeout_secs: u64,
 }
 
 impl Default for GeneralConfig {
@@ -148,6 +210,9 @@ impl Default for GeneralConfig {
             scrollback_keys: DEFAULT_SCROLLBACK_KEYS.iter().map(|s| s.to_string()).collect(),
             scroll_line_keys: DEFAULT_SCROLL_LINE_KEYS.iter().map(|s| s.to_string()).collect(),
             send_scrollback_to_remote: false,
+            keepalive_interval_secs: default_keepalive_interval_secs(),
+            keepalive_max_misses: default_keepalive_max_misses(),
+            connect_timeout_secs: default_connect_timeout_secs(),
         }
     }
 }
@@ -286,6 +351,38 @@ mod tests {
         cfg.save(&out).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(!text.contains("leader"), "保存的配置不应再包含 leader：\n{text}");
+    }
+
+    #[test]
+    fn connection_timeout_and_keepalive_defaults_roundtrip() {
+        let g = GeneralConfig::default();
+        assert_eq!(g.keepalive_interval_secs, 30);
+        assert_eq!(g.keepalive_max_misses, 3);
+        assert_eq!(g.connect_timeout_secs, 15);
+        let text = toml::to_string_pretty(&g).unwrap();
+        // 默认值不写出，但旧配置/缺省配置加载后仍是默认值。
+        assert!(!text.contains("connect_timeout_secs"));
+        let back: GeneralConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, g);
+        let custom: GeneralConfig = toml::from_str(
+            "connect_timeout_secs = 5\nkeepalive_interval_secs = 0\nkeepalive_max_misses = 2\n",
+        )
+        .unwrap();
+        assert_eq!(custom.connect_timeout_secs, 5);
+        assert_eq!(custom.keepalive_interval_secs, 0);
+        assert_eq!(custom.keepalive_max_misses, 2);
+    }
+
+    #[test]
+    fn last_connected_at_is_ignored_for_equality_and_serialized_when_set() {
+        let mut a = HostConfig::new("id", "n", "h");
+        let b = a.clone();
+        a.last_connected_at = 12345;
+        assert_eq!(a, b, "last_connected_at 不应参与相等比较");
+        let text = toml::to_string_pretty(&a).unwrap();
+        assert!(text.contains("last_connected_at = 12345"));
+        let zero = HostConfig::new("id", "n", "h");
+        assert!(!toml::to_string_pretty(&zero).unwrap().contains("last_connected_at"));
     }
 
     #[test]

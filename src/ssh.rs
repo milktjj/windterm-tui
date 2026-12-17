@@ -3,74 +3,241 @@
 //! 使用 `russh` 实现客户端：
 //! * 认证方式：公钥（可选口令）、密码；
 //! * 主机密钥：**TOFU**（首次连接记录指纹，之后不一致则拒绝并告警）；
-//! * 远端输出通过 `mpsc` 通道送到 UI 线程，由 [`crate::term::TerminalState`] 解析。
+//! * 连接核心与终端状态解耦：本模块只返回传输层对象 [`SshSession`]，
+//!   远端输出通过结构化 [`SshEvent`] 送到 UI 线程，由会话记录持有的终端解析；
+//! * 握手阶段的底层流包在 [`GuardedStream`] 中，可被超时/取消唤醒并关闭。
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use russh::client::Msg;
-use russh::client::{self, Handle};
+use russh::client::{self, DisconnectReason, Handle};
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::Channel;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
+use zeroize::Zeroizing;
 
 use crate::config::{AuthKind, HostConfig};
-use crate::term::TerminalState;
+use crate::session::SessionId;
 
-/// SSH 事件（从后台任务发回 UI 线程）。
+/// 连接跳/角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// 目标主机。
+    Target,
+    /// 跳板机（R1）。
+    Jump,
+    /// 代理认证（R14）。
+    Proxy,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Role::Target => "目标主机",
+            Role::Jump => "跳板机",
+            Role::Proxy => "代理",
+        })
+    }
+}
+
+/// 主机密钥被接受的方式（用于 [`SshEvent::HostKeyAccepted`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyAcceptVerdict {
+    /// 首次连接，TOFU 接受。
+    Accepted,
+    /// 与已记录指纹一致。
+    Matched,
+}
+
+/// SSH 失败原因（Display 为中文且不包含任何秘密）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshFailure {
+    /// 某阶段超时。
+    Timeout { phase: String },
+    /// TCP 连接失败。
+    Connect(String),
+    /// 代理握手失败（R14）。
+    Proxy(String),
+    /// 主机密钥与已知记录不一致。
+    HostKeyMismatch { role: Role, host: String, port: u16, expected: String, actual: String },
+    /// 认证失败。
+    Auth(String),
+    /// 保活超时。
+    KeepaliveTimeout,
+    /// 空闲超时。
+    InactivityTimeout,
+    /// 连接被对端或本地关闭。
+    ConnectionClosed,
+    /// 连接被取消。
+    Cancelled,
+    /// 其它错误。
+    Other(String),
+}
+
+/// 去掉控制字符并限制长度，避免错误文本污染界面或泄露超长敏感内容。
+fn sanitize_detail(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for c in text.chars() {
+        if c.is_control() || c == '\u{1b}' {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        out.push(c);
+        last_space = c == ' ';
+        if out.chars().count() >= 200 {
+            out.push('…');
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+impl std::fmt::Display for SshFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SshFailure::Timeout { phase } if phase.trim().is_empty() => f.write_str("连接超时"),
+            SshFailure::Timeout { phase } => write!(f, "连接超时（{}）", sanitize_detail(phase)),
+            SshFailure::Connect(msg) => write!(f, "连接失败：{}", sanitize_detail(msg)),
+            SshFailure::Proxy(msg) => write!(f, "代理错误：{}", sanitize_detail(msg)),
+            SshFailure::HostKeyMismatch { role, host, port, expected, actual } => write!(
+                f,
+                "主机密钥校验失败：{role} {host}:{port} 指纹不一致（期望 {expected}，实际 {actual}）"
+            ),
+            SshFailure::Auth(msg) => write!(f, "认证失败：{}", sanitize_detail(msg)),
+            SshFailure::KeepaliveTimeout => f.write_str("保活超时"),
+            SshFailure::InactivityTimeout => f.write_str("空闲超时"),
+            SshFailure::ConnectionClosed => f.write_str("连接已关闭"),
+            SshFailure::Cancelled => f.write_str("已取消"),
+            SshFailure::Other(msg) => write!(f, "{}", sanitize_detail(msg)),
+        }
+    }
+}
+
+impl std::error::Error for SshFailure {}
+
+/// SSH 事件（从后台任务发回 UI 线程）。所有事件都携带 `session_id` + `attempt`。
 #[derive(Debug)]
 pub enum SshEvent {
-    /// 连接成功，会话已建立。
-    Ready { session: Box<SshSession> },
-    /// 连接失败。
-    ConnectFailed { session: usize, message: String },
+    /// 每一跳认证成功、进入就绪阶段时产生。
+    HostKeyAccepted {
+        session_id: SessionId,
+        attempt: u32,
+        role: Role,
+        host: String,
+        port: u16,
+        fingerprint: String,
+        verdict: HostKeyAcceptVerdict,
+    },
+    /// 连接任务完成，返回已建立的传输层会话。
+    Ready { session_id: SessionId, attempt: u32, session: Box<SshSession> },
     /// 远端输出。
-    Output { session: usize, data: Vec<u8> },
-    /// 连接成功。
-    Connected { session: usize },
-    /// 会话结束。
-    Closed { session: usize },
-    /// 出错。
-    Error { session: usize, message: String },
-    /// 协议层需要密码：请用户从已保存凭据中选择。
-    NeedCredential { host_id: String, reply: oneshot::Sender<Option<CredentialReply>> },
+    Output { session_id: SessionId, attempt: u32, data: Vec<u8> },
+    /// 连接流程请求凭据（等待期间不设硬超时，由取消中止）。
+    CredentialRequest {
+        request_id: u64,
+        session_id: SessionId,
+        attempt: u32,
+        role: Role,
+        host_label: String,
+        kind: CredentialKind,
+        username_hint: Option<String>,
+        reply: oneshot::Sender<Option<CredentialAnswer>>,
+    },
+    /// 每次尝试恰好一次的终态事件。
+    Disconnected { session_id: SessionId, attempt: u32, reason: SshFailure },
 }
 
-/// 用户在凭据选择弹窗里选定（或手动输入）的认证答复。
-///
-/// `username` 非空时优先于主机配置的用户名（命名凭证自带用户名）；
-/// `password` 为实际密码。`Debug` 实现绝不输出密码明文。
+/// 凭据请求类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialKind {
+    /// 登录密码。
+    Password,
+    /// 私钥口令。
+    KeyPassphrase,
+    /// 代理密码（R14）。
+    ProxyPassword,
+}
+
+impl CredentialKind {
+    /// 中文提示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            CredentialKind::Password => "密码",
+            CredentialKind::KeyPassphrase => "私钥口令",
+            CredentialKind::ProxyPassword => "代理密码",
+        }
+    }
+}
+
+/// 用户在凭据选择弹窗里的答复。
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct CredentialReply {
+pub struct CredentialAnswer {
+    /// 命名凭证/代理提供的用户名（可选）。
     pub username: Option<String>,
-    pub password: Option<String>,
+    /// 密码或私钥口令（`Zeroizing`，Debug 不输出明文）。
+    pub secret: Zeroizing<String>,
 }
 
-impl std::fmt::Debug for CredentialReply {
+impl std::fmt::Debug for CredentialAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CredentialReply")
-            .field("username", &self.username)
-            .field("password", &self.password.as_ref().map(|_| "***"))
+        f.debug_struct("CredentialAnswer").field("username", &self.username).field("secret", &"***").finish()
+    }
+}
+
+/// 凭据请求队列中的条目（App 侧持有）。
+pub struct CredentialRequest {
+    pub request_id: u64,
+    pub session_id: SessionId,
+    pub attempt: u32,
+    pub role: Role,
+    pub host_label: String,
+    pub kind: CredentialKind,
+    pub username_hint: Option<String>,
+    pub reply: oneshot::Sender<Option<CredentialAnswer>>,
+}
+
+impl std::fmt::Debug for CredentialRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialRequest")
+            .field("request_id", &self.request_id)
+            .field("session_id", &self.session_id)
+            .field("attempt", &self.attempt)
+            .field("role", &self.role)
+            .field("host_label", &self.host_label)
+            .field("kind", &self.kind)
+            .field("username_hint", &self.username_hint)
             .finish()
     }
 }
 
-/// SSH 错误。
-#[derive(Debug, thiserror::Error)]
-pub enum SshError {
-    #[error("网络错误: {0}")]
-    Network(String),
-    #[error("认证失败: {0}")]
-    AuthFailed(String),
-    #[error("主机密钥校验失败（期望 {expected}，实际 {actual}），已拒绝连接")]
-    HostKeyMismatch { expected: String, actual: String },
-    #[error("连接被取消")]
-    Cancelled,
-    #[error("{0}")]
-    Other(String),
+impl CredentialRequest {
+    /// 把答复（`Option<CredentialAnswer>`）送回连接任务。
+    pub fn answer(self, answer: Option<CredentialAnswer>) {
+        let _ = self.reply.send(answer);
+    }
 }
+
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 生成单调递增的凭据请求 id。
+pub fn next_credential_request_id() -> u64 {
+    NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// SSH 错误（非连接类操作的简化别名，保持内部调用点清晰）。
+pub type SshError = SshFailure;
 
 /// 主机密钥校验结论。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +261,13 @@ pub struct HostKeyState {
     pub verdict: Option<HostKeyVerdict>,
 }
 
+impl HostKeyState {
+    /// 服务端出示的指纹（若已收到）。
+    pub fn presented_fingerprint(&self) -> Option<&str> {
+        self.presented.as_deref()
+    }
+}
+
 /// 计算主机密钥指纹（SHA256）。
 pub fn fingerprint(key: &PublicKeyOrCertificate) -> String {
     match key {
@@ -104,14 +278,114 @@ pub fn fingerprint(key: &PublicKeyOrCertificate) -> String {
     }
 }
 
+/// 每次尝试的终态去重器：保证每个 attempt 恰好发送一次 `Disconnected`。
+#[derive(Clone)]
+pub struct AttemptTerminator {
+    session_id: SessionId,
+    attempt: u32,
+    events: mpsc::UnboundedSender<SshEvent>,
+    fired: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for AttemptTerminator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttemptTerminator")
+            .field("session_id", &self.session_id)
+            .field("attempt", &self.attempt)
+            .field("fired", &self.is_fired())
+            .finish()
+    }
+}
+
+impl AttemptTerminator {
+    pub fn new(session_id: SessionId, attempt: u32, events: mpsc::UnboundedSender<SshEvent>) -> Self {
+        Self { session_id, attempt, events, fired: Arc::new(AtomicBool::new(false)) }
+    }
+
+    pub fn is_fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+
+    /// 发送终态事件；若已经发送过则返回 false。
+    pub fn fire(&self, reason: SshFailure) -> bool {
+        if self.fired.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let _ = self.events.send(SshEvent::Disconnected {
+            session_id: self.session_id,
+            attempt: self.attempt,
+            reason,
+        });
+        true
+    }
+}
+
 /// SSH 客户端事件处理器。
+#[allow(dead_code)] // session_id/attempt 供后续转发注册表（R4/R1）使用
 pub struct ClientHandler {
     shared: Arc<StdMutex<HostKeyState>>,
+    session_id: SessionId,
+    attempt: u32,
+    role: Role,
+    host: String,
+    port: u16,
+    terminator: AttemptTerminator,
+    /// 仅在 SSH 握手完成（kex 成功）后才允许通过 `disconnected` 发送终态事件，
+    /// 这样握手失败时由连接核心统一分类（尤其是 HostKeyMismatch / Timeout）。
+    armed: Arc<AtomicBool>,
 }
 
 impl ClientHandler {
-    pub fn new(shared: Arc<StdMutex<HostKeyState>>) -> Self {
-        Self { shared }
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        shared: Arc<StdMutex<HostKeyState>>,
+        session_id: SessionId,
+        attempt: u32,
+        role: Role,
+        host: String,
+        port: u16,
+        terminator: AttemptTerminator,
+        armed: Arc<AtomicBool>,
+    ) -> Self {
+        Self { shared, session_id, attempt, role, host, port, terminator, armed }
+    }
+
+    fn classify_disconnect(&self, reason: &DisconnectReason<russh::Error>) -> SshFailure {
+        {
+            let state = self.shared.lock().unwrap();
+            if let Some(HostKeyVerdict::Mismatch { expected, actual }) = state.verdict.as_ref() {
+                return SshFailure::HostKeyMismatch {
+                    role: self.role,
+                    host: self.host.clone(),
+                    port: self.port,
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                };
+            }
+        }
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => SshFailure::ConnectionClosed,
+            DisconnectReason::Error(e) => map_russh_error(e),
+        }
+    }
+}
+
+fn map_russh_error(e: &russh::Error) -> SshFailure {
+    match e {
+        russh::Error::KeepaliveTimeout => SshFailure::KeepaliveTimeout,
+        russh::Error::InactivityTimeout => SshFailure::InactivityTimeout,
+        russh::Error::ConnectionTimeout => SshFailure::Timeout { phase: "SSH 连接".into() },
+        russh::Error::Disconnect | russh::Error::HUP => SshFailure::ConnectionClosed,
+        russh::Error::IO(io) => match io.kind() {
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected => SshFailure::ConnectionClosed,
+            std::io::ErrorKind::TimedOut => SshFailure::Timeout { phase: "SSH 连接".into() },
+            _ => SshFailure::Other(format!("连接错误：{}", sanitize_detail(&io.to_string()))),
+        },
+        other => SshFailure::Other(sanitize_detail(&other.to_string())),
     }
 }
 
@@ -134,6 +408,17 @@ impl client::Handler for ClientHandler {
         state.verdict = Some(verdict);
         Ok(accept)
     }
+
+    async fn disconnected(&mut self, reason: DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        let failure = self.classify_disconnect(&reason);
+        if self.armed.load(Ordering::SeqCst) {
+            self.terminator.fire(failure);
+        }
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(e) => Err(e),
+        }
+    }
 }
 
 /// 展开 `~` 前缀。
@@ -151,24 +436,261 @@ pub fn expand_tilde(path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
-impl std::fmt::Debug for SshSession {
+// ---- 可取消底层流 ----------------------------------------------------------
+
+struct CancelState {
+    cancelled: AtomicBool,
+    deadline: StdMutex<Option<Instant>>,
+    wakers: StdMutex<Vec<Waker>>,
+    tx: tokio::sync::watch::Sender<bool>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// 连接取消 / 截止时间句柄（可克隆，句柄跨任务共享）。
+#[derive(Clone)]
+pub struct CancelHandle {
+    state: Arc<CancelState>,
+}
+
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CancelHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SshSession")
-            .field("id", &self.id)
-            .field("host", &self.host.name)
-            .field("alive", &self.alive)
+        f.debug_struct("CancelHandle")
+            .field("cancelled", &self.is_cancelled())
+            .field("deadline", &self.deadline())
             .finish()
     }
 }
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            state: Arc::new(CancelState {
+                cancelled: AtomicBool::new(false),
+                deadline: StdMutex::new(None),
+                wakers: StdMutex::new(Vec::new()),
+                tx,
+                rx,
+            }),
+        }
+    }
+
+    /// 触发取消：标记并唤醒所有等待中的 stream 任务与异步等待者。
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        let _ = self.state.tx.send_replace(true);
+        self.wake_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 设置（或用 `None` 清除）底层流的截止时间。
+    pub fn set_deadline(&self, deadline: Option<Instant>) {
+        *self.state.deadline.lock().unwrap() = deadline;
+        self.wake_all();
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        *self.state.deadline.lock().unwrap()
+    }
+
+    /// 等待取消触发。
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.state.rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn register_waker(&self, waker: &Waker) {
+        let mut wakers = self.state.wakers.lock().unwrap();
+        if !wakers.iter().any(|w| w.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
+
+    fn wake_all(&self) {
+        let wakers: Vec<Waker> = {
+            let mut guard = self.state.wakers.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    fn snapshot(&self) -> (bool, Option<Instant>) {
+        (self.state.cancelled.load(Ordering::SeqCst), *self.state.deadline.lock().unwrap())
+    }
+}
+
+/// 包装底层流的可取消 / 可超时适配器。
+///
+/// `poll_read` / `poll_write` 同时轮询取消通知与截止时间定时器：即使底层流一直
+/// 返回 `Pending`，超时或取消也能唤醒 russh 内部任务并关闭底层 socket。
+pub struct GuardedStream<S> {
+    inner: S,
+    cancel: CancelHandle,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    failed: Option<std::io::ErrorKind>,
+}
+
+impl<S> GuardedStream<S> {
+    pub fn new(inner: S, cancel: CancelHandle) -> Self {
+        Self { inner, cancel, sleep: None, failed: None }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> GuardedStream<S> {
+    fn check_state(&mut self, cx: &mut Context<'_>) -> Result<(), std::io::Error> {
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::new(kind, "连接已取消或超时"));
+        }
+        let (cancelled, deadline) = self.cancel.snapshot();
+        if cancelled {
+            return Err(self.trigger(cx, std::io::ErrorKind::ConnectionAborted));
+        }
+        match deadline {
+            Some(deadline) => {
+                if Instant::now() >= deadline {
+                    return Err(self.trigger(cx, std::io::ErrorKind::TimedOut));
+                }
+                let boxed_deadline = tokio::time::Instant::from_std(deadline);
+                let need_new = self.sleep.as_ref().is_none_or(|s| s.deadline() != boxed_deadline);
+                if need_new {
+                    self.sleep = Some(Box::pin(tokio::time::sleep_until(boxed_deadline)));
+                }
+                if let Some(sleep) = self.sleep.as_mut() {
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        return Err(self.trigger(cx, std::io::ErrorKind::TimedOut));
+                    }
+                }
+            }
+            None => {
+                self.sleep = None;
+            }
+        }
+        self.cancel.register_waker(cx.waker());
+        Ok(())
+    }
+
+    fn trigger(&mut self, cx: &mut Context<'_>, kind: std::io::ErrorKind) -> std::io::Error {
+        self.failed = Some(kind);
+        self.sleep = None;
+        // 触发时立即对底层流发起 shutdown，让 russh 内部任务收到错误并退出。
+        let _ = Pin::new(&mut self.inner).poll_shutdown(cx);
+        std::io::Error::new(kind, "连接已取消或超时")
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GuardedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Err(e) = self.check_state(cx) {
+            return Poll::Ready(Err(e));
+        }
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Pending => {
+                this.cancel.register_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => {
+                // 如果读取完成的同时截止时间已到，仍按超时处理。
+                let (cancelled, deadline) = this.cancel.snapshot();
+                if cancelled {
+                    return Poll::Ready(Err(this.trigger(cx, std::io::ErrorKind::ConnectionAborted)));
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Poll::Ready(Err(this.trigger(cx, std::io::ErrorKind::TimedOut)));
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                if this.cancel.is_cancelled() {
+                    Poll::Ready(Err(this.trigger(cx, std::io::ErrorKind::ConnectionAborted)))
+                } else if this.cancel.deadline().is_some_and(|d| Instant::now() >= d) {
+                    Poll::Ready(Err(this.trigger(cx, std::io::ErrorKind::TimedOut)))
+                } else {
+                    Poll::Ready(Err(e))
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if let Err(e) = self.check_state(cx) {
+            return Poll::Ready(Err(e));
+        }
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                this.cancel.register_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+            Poll::Ready(Err(e)) => {
+                if this.cancel.is_cancelled() {
+                    Poll::Ready(Err(this.trigger(cx, std::io::ErrorKind::ConnectionAborted)))
+                } else {
+                    Poll::Ready(Err(e))
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Err(e) = self.check_state(cx) {
+            return Poll::Ready(Err(e));
+        }
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.cancel.register_waker(cx.waker());
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+// ---- 连接请求与会话 --------------------------------------------------------
 
 /// 连接请求。
 #[derive(Clone)]
 pub struct ConnectRequest {
     pub host: HostConfig,
     /// 已知密码（用户已从凭据库选择）。
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     /// 私钥口令。
-    pub key_passphrase: Option<String>,
+    pub key_passphrase: Option<Zeroizing<String>>,
     /// 初始终端尺寸。
     pub cols: u16,
     pub rows: u16,
@@ -186,20 +708,62 @@ impl std::fmt::Debug for ConnectRequest {
     }
 }
 
-/// 一个已建立的 SSH 会话。
+/// 连接选项（会话 id / attempt / 角色 / 超时 / 事件发送端）。
+pub struct ConnectOptions {
+    pub session_id: SessionId,
+    pub attempt: u32,
+    pub role: Role,
+    pub known_fingerprint: Option<String>,
+    pub connect_timeout: Duration,
+    pub events: mpsc::UnboundedSender<SshEvent>,
+    /// 可选的取消句柄；未提供时内部创建（外部不可取消）。
+    pub cancel: Option<CancelHandle>,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("session_id", &self.session_id)
+            .field("attempt", &self.attempt)
+            .field("role", &self.role)
+            .field("known_fingerprint", &self.known_fingerprint)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
+}
+
+/// 跳板机连接的传输句柄（R1 实现完整生命周期；阶段 0 保留类型）。
+pub struct JumpHandle {
+    pub handle: Arc<Mutex<Handle<ClientHandler>>>,
+    pub cancel: CancelHandle,
+}
+
+impl std::fmt::Debug for JumpHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JumpHandle")
+    }
+}
+
+impl std::fmt::Debug for SshSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshSession").field("id", &self.id).field("host", &self.host.name).finish()
+    }
+}
+
+/// 一个已建立的 SSH 会话（仅传输层；终端状态由 `SessionRecord.term` 持有）。
 pub struct SshSession {
     /// 会话 id（在 App 内唯一）。
-    pub id: usize,
+    pub id: SessionId,
     /// 主机配置。
     pub host: HostConfig,
-    /// 终端状态。
-    pub term: TerminalState,
     /// 写半边。
     writer: russh::ChannelWriteHalf<Msg>,
     /// SSH 客户端句柄（用于在同一连接上开 SFTP 通道）。
     pub handle: Arc<Mutex<Handle<ClientHandler>>>,
-    /// 连接是否仍然可用。
-    pub alive: bool,
+    /// 底层流取消句柄。
+    cancel: CancelHandle,
+    /// 读取远端输出的后台任务句柄。
+    reader_task: Option<tokio::task::AbortHandle>,
 }
 
 impl SshSession {
@@ -211,7 +775,7 @@ impl SshSession {
         self.writer
             .data_bytes(bytes.to_vec())
             .await
-            .map_err(|e| SshError::Other(format!("发送数据失败: {e}")))?;
+            .map_err(|e| SshFailure::Other(format!("发送数据失败: {e}")))?;
         Ok(())
     }
 
@@ -220,170 +784,479 @@ impl SshSession {
         self.writer
             .window_change(cols as u32, rows as u32, 0, 0)
             .await
-            .map_err(|e| SshError::Other(format!("发送窗口大小失败: {e}")))?;
+            .map_err(|e| SshFailure::Other(format!("发送窗口大小失败: {e}")))?;
         Ok(())
     }
 
-    /// 关闭会话。
+    /// 关闭会话（发送 EOF / CLOSE）。
     pub async fn close(&self) {
         let _ = self.writer.eof().await;
         let _ = self.writer.close().await;
     }
-}
 
-/// 连接到远端并打开一个带 PTY 的 shell。
-///
-/// 当既没有可用私钥、也没有预先提供密码时，会通过 `events` 发出
-/// [`SshEvent::NeedCredential`]，等待用户从已保存凭据中选择。
-pub async fn connect(
-    req: ConnectRequest,
-    known_fingerprint: Option<String>,
-    events: mpsc::UnboundedSender<SshEvent>,
-    session_id: usize,
-) -> Result<SshSession, SshError> {
-    let host = req.host.clone();
-    let shared =
-        Arc::new(StdMutex::new(HostKeyState { expected: known_fingerprint, presented: None, verdict: None }));
-
-    let config =
-        Arc::new(client::Config { inactivity_timeout: Some(Duration::from_secs(600)), ..Default::default() });
-
-    let handler = ClientHandler::new(shared.clone());
-    let addr = (host.host.clone(), host.port);
-    let connect_result = client::connect(config, addr, handler).await;
-
-    // 主机密钥校验：无论连接成功与否都要检查结论。
-    {
-        let state = shared.lock().unwrap();
-        if let Some(HostKeyVerdict::Mismatch { expected, actual }) = state.verdict.clone() {
-            return Err(SshError::HostKeyMismatch { expected, actual });
+    /// 取消底层流并唤醒 russh 内部任务（强制关闭 socket）。
+    pub fn cancel_transport(&self) {
+        self.cancel.cancel();
+        if let Some(task) = &self.reader_task {
+            task.abort();
         }
     }
 
-    let mut handle: Handle<ClientHandler> =
-        connect_result.map_err(|e| SshError::Network(format!("无法连接到 {}: {}", host.target(), e)))?;
+    /// 访问底层取消句柄。
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+}
 
-    // 认证：先尝试公钥，再尝试密码。
-    let mut password = req.password.clone();
+impl Drop for SshSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = &self.reader_task {
+            task.abort();
+        }
+    }
+}
+
+/// 直连 TCP（带连接超时与取消）。
+pub async fn connect_direct(
+    host: &HostConfig,
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> Result<TcpStream, SshFailure> {
+    let fut = TcpStream::connect((host.host.as_str(), host.port));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(SshFailure::Cancelled),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(e)) => Err(SshFailure::Connect(format!("无法连接到 {}: {}", host.target(), e))),
+            Err(_) => Err(SshFailure::Timeout { phase: "TCP 连接".into() }),
+        }
+    }
+}
+
+/// `connect_over_stream` 的上下文参数（凭据、终端尺寸、事件与取消句柄等）。
+pub struct StreamConnectCtx {
+    pub session_id: SessionId,
+    pub attempt: u32,
+    pub role: Role,
+    pub cols: u16,
+    pub rows: u16,
+    pub events: mpsc::UnboundedSender<SshEvent>,
+    pub terminator: AttemptTerminator,
+    pub cancel: CancelHandle,
+    pub shared: Arc<StdMutex<HostKeyState>>,
+    pub password: Option<Zeroizing<String>>,
+    pub key_passphrase: Option<Zeroizing<String>>,
+    pub connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for StreamConnectCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamConnectCtx")
+            .field("session_id", &self.session_id)
+            .field("attempt", &self.attempt)
+            .field("role", &self.role)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
+}
+
+fn classify_connect_error(
+    shared: &StdMutex<HostKeyState>,
+    role: Role,
+    host: &HostConfig,
+    err: &russh::Error,
+) -> SshFailure {
+    let verdict = shared.lock().unwrap().verdict.clone();
+    if let Some(HostKeyVerdict::Mismatch { expected, actual }) = verdict {
+        return SshFailure::HostKeyMismatch {
+            role,
+            host: host.host.clone(),
+            port: host.port,
+            expected,
+            actual,
+        };
+    }
+    match err {
+        russh::Error::ConnectionTimeout => SshFailure::Timeout { phase: "SSH 握手".into() },
+        russh::Error::KeepaliveTimeout => SshFailure::KeepaliveTimeout,
+        russh::Error::InactivityTimeout => SshFailure::InactivityTimeout,
+        _ => SshFailure::Connect(format!("SSH 握手失败：{}", sanitize_detail(&err.to_string()))),
+    }
+}
+
+async fn request_credential(
+    ctx: &StreamConnectCtx,
+    host: &HostConfig,
+    kind: CredentialKind,
+    username_hint: Option<String>,
+) -> Result<Option<CredentialAnswer>, SshFailure> {
+    let (tx, rx) = oneshot::channel();
+    let ev = SshEvent::CredentialRequest {
+        request_id: next_credential_request_id(),
+        session_id: ctx.session_id,
+        attempt: ctx.attempt,
+        role: ctx.role,
+        host_label: if host.name.trim().is_empty() { host.target() } else { host.name.clone() },
+        kind,
+        username_hint,
+        reply: tx,
+    };
+    if ctx.events.send(ev).is_err() {
+        return Err(SshFailure::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(SshFailure::Cancelled),
+        res = rx => match res {
+            Ok(answer) => Ok(answer),
+            Err(_) => Err(SshFailure::Cancelled),
+        }
+    }
+}
+
+/// 在任意已建立的流上完成 SSH 握手、认证并打开 PTY + shell。
+///
+/// 直连 TCP、代理流与跳板 `ChannelStream` 都复用本函数。
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_over_stream<S>(
+    stream: S,
+    host: &HostConfig,
+    handler: ClientHandler,
+    config: Arc<client::Config>,
+    ctx: StreamConnectCtx,
+) -> Result<SshSession, SshFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // 1) SSH 握手（banner + kex），带截止时间与取消；GuardedStream 负责唤醒内部 russh 任务。
+    ctx.cancel.set_deadline(Some(Instant::now() + ctx.connect_timeout));
+    let guarded = GuardedStream::new(stream, ctx.cancel.clone());
+    let handshake = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(SshFailure::Cancelled),
+        res = tokio::time::timeout(
+            ctx.connect_timeout,
+            client::connect_stream(config.clone(), guarded, handler),
+        ) => match res {
+            Ok(Ok(handle)) => Ok(handle),
+            Ok(Err(e)) => {
+                if ctx.cancel.is_cancelled() {
+                    Err(SshFailure::Cancelled)
+                } else if ctx.cancel.deadline().is_some_and(|d| Instant::now() >= d) {
+                    Err(classify_connect_timeout(&ctx.shared, ctx.role, host))
+                } else {
+                    Err(classify_connect_error(&ctx.shared, ctx.role, host, &e))
+                }
+            }
+            Err(_) => Err(classify_connect_timeout(&ctx.shared, ctx.role, host)),
+        },
+    };
+    ctx.cancel.set_deadline(None);
+
+    let mut handle: Handle<ClientHandler> = match handshake {
+        Ok(handle) => handle,
+        Err(failure) => {
+            ctx.cancel.cancel();
+            return Err(failure);
+        }
+    };
+    // 认证/开户阶段的提前返回也取消并关闭底层流，避免泄露 russh 内部任务。
+    struct CancelOnDrop(Option<CancelHandle>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.0.take() {
+                cancel.cancel();
+            }
+        }
+    }
+    let mut cancel_guard = CancelOnDrop(Some(ctx.cancel.clone()));
+
+    // 2) 认证：先尝试公钥，再尝试密码；凭据通过事件队列请求，不设硬超时。
+    let mut password = ctx.password.clone();
+    let mut key_passphrase = ctx.key_passphrase.clone();
     let mut authenticated = false;
+    let mut auth_error: Option<SshFailure> = None;
 
     if host.auth != AuthKind::Password {
         if let Some(key_path) = host.private_key_path.as_ref() {
             let path = expand_tilde(key_path);
-            match load_secret_key(&path, req.key_passphrase.as_deref()) {
+            let mut key_result = load_secret_key(&path, key_passphrase.as_ref().map(|s| s.as_str()));
+            if key_result.is_err() && key_passphrase.is_none() && host.auth != AuthKind::Password {
+                let answer = request_credential(
+                    &ctx,
+                    host,
+                    CredentialKind::KeyPassphrase,
+                    Some(host.username.clone()),
+                )
+                .await?;
+                match answer {
+                    Some(answer) if !answer.secret.is_empty() => {
+                        key_passphrase = Some(answer.secret);
+                        key_result = load_secret_key(&path, key_passphrase.as_ref().map(|s| s.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+            match key_result {
                 Ok(key) => {
                     let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-                    let auth = handle
+                    match handle
                         .authenticate_publickey(
                             host.username.clone(),
                             PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                         )
                         .await
-                        .map_err(|e| SshError::Network(format!("公钥认证失败: {e}")))?;
-                    authenticated = auth.success();
+                    {
+                        Ok(auth) => authenticated = auth.success(),
+                        Err(e) => {
+                            auth_error = Some(SshFailure::Auth(format!("公钥认证失败: {e}")));
+                        }
+                    }
                 }
                 Err(e) => {
                     if host.auth == AuthKind::Key {
-                        return Err(SshError::Other(format!("无法读取私钥 {}: {}", path.display(), e)));
+                        let msg = format!("无法读取私钥 {}: {e}", path.display());
+                        if auth_error.is_none() {
+                            auth_error = Some(SshFailure::Auth(msg));
+                        }
                     }
                     // KeyOrPassword：私钥读不了就退回密码。
                 }
             }
         } else if host.auth == AuthKind::Key {
-            return Err(SshError::Other("该主机配置为私钥认证，但没有设置私钥路径".into()));
+            return Err(SshFailure::Auth("该主机配置为私钥认证，但没有设置私钥路径".into()));
         }
     }
 
     let mut auth_username = host.username.clone();
     if !authenticated {
-        // 只配置了私钥的主机：公钥失败就直接报错，不再索要密码。
         if host.auth == AuthKind::Key && password.is_none() {
-            return Err(SshError::AuthFailed(format!(
-                "私钥认证失败：{}@{} 拒绝了该密钥",
-                host.username, host.host
-            )));
+            return Err(match auth_error {
+                Some(err) => err,
+                None => {
+                    SshFailure::Auth(format!("私钥认证失败：{}@{} 拒绝了该密钥", host.username, host.host))
+                }
+            });
         }
         if password.is_none() {
-            // 协议层需要密码：让用户从已保存凭据中选择。
-            let (tx, rx) = oneshot::channel();
-            if events.send(SshEvent::NeedCredential { host_id: host.id.clone(), reply: tx }).is_err() {
-                return Err(SshError::Cancelled);
-            }
-            // 最多等待 5 分钟，避免任务永久挂起。
-            password = match tokio::time::timeout(Duration::from_secs(300), rx).await {
-                Ok(Ok(Some(reply))) => {
-                    // 命名凭证的用户名（非空时）优先于主机配置的用户名。
-                    if let Some(user) = reply.username.filter(|u| !u.trim().is_empty()) {
-                        auth_username = user;
-                    }
-                    reply.password
-                }
-                Ok(Ok(None)) => None,
-                _ => None,
+            let answer =
+                request_credential(&ctx, host, CredentialKind::Password, Some(auth_username.clone())).await?;
+            let Some(answer) = answer else {
+                return Err(SshFailure::Cancelled);
             };
-            if password.is_none() {
-                return Err(SshError::Cancelled);
+            if let Some(user) = answer.username.filter(|u| !u.trim().is_empty()) {
+                auth_username = user;
             }
+            if answer.secret.is_empty() {
+                return Err(SshFailure::Cancelled);
+            }
+            password = Some(answer.secret);
         }
+        let pw = password.as_ref().map(|s| s.as_str().to_string()).unwrap_or_default();
         let auth = handle
-            .authenticate_password(auth_username.clone(), password.clone().unwrap_or_default())
+            .authenticate_password(auth_username.clone(), pw)
             .await
-            .map_err(|e| SshError::Network(format!("密码认证失败: {e}")))?;
+            .map_err(|e| SshFailure::Auth(format!("密码认证失败: {e}")))?;
         if !auth.success() {
-            return Err(SshError::AuthFailed(format!("用户 {} 的密码被 {} 拒绝", auth_username, host.host)));
+            return Err(SshFailure::Auth(format!("用户 {} 的密码/密钥被 {} 拒绝", auth_username, host.host)));
         }
     }
 
-    // 打开会话通道，申请 PTY 并启动 shell。
+    // 3) 认证成功：发出主机密钥接受事件（带本跳的 host/port 与 presented fingerprint）。
+    let (fingerprint, verdict) = {
+        let state = ctx.shared.lock().unwrap();
+        match state.verdict.as_ref() {
+            Some(HostKeyVerdict::Accepted { fingerprint }) => {
+                (fingerprint.clone(), HostKeyAcceptVerdict::Accepted)
+            }
+            Some(HostKeyVerdict::Matched { fingerprint }) => {
+                (fingerprint.clone(), HostKeyAcceptVerdict::Matched)
+            }
+            _ => {
+                let fp = state.presented_fingerprint().unwrap_or("").to_string();
+                (fp, HostKeyAcceptVerdict::Accepted)
+            }
+        }
+    };
+    let _ = ctx.events.send(SshEvent::HostKeyAccepted {
+        session_id: ctx.session_id,
+        attempt: ctx.attempt,
+        role: ctx.role,
+        host: host.host.clone(),
+        port: host.port,
+        fingerprint,
+        verdict,
+    });
+
+    // 4) 打开会话通道，申请 PTY 并启动 shell。
     let channel: Channel<Msg> = handle
         .channel_open_session()
         .await
-        .map_err(|e| SshError::Network(format!("无法打开会话通道: {e}")))?;
+        .map_err(|e| SshFailure::Connect(format!("无法打开会话通道: {e}")))?;
 
     channel
-        .request_pty(true, "xterm-256color", req.cols as u32, req.rows as u32, 0, 0, &[])
+        .request_pty(true, "xterm-256color", ctx.cols as u32, ctx.rows as u32, 0, 0, &[])
         .await
-        .map_err(|e| SshError::Network(format!("申请 PTY 失败: {e}")))?;
+        .map_err(|e| SshFailure::Connect(format!("申请 PTY 失败: {e}")))?;
 
-    channel.request_shell(true).await.map_err(|e| SshError::Network(format!("启动 shell 失败: {e}")))?;
+    channel.request_shell(true).await.map_err(|e| SshFailure::Connect(format!("启动 shell 失败: {e}")))?;
 
     let (mut read_half, writer) = channel.split();
 
-    // 后台读取远端输出。
-    let reader_events = events.clone();
-    tokio::spawn(async move {
+    // 5) 后台读取远端输出；EOF / 取消与 handler.disconnected 共用 terminator 去重。
+    let reader_events = ctx.events.clone();
+    let reader_terminator = ctx.terminator.clone();
+    let reader_cancel = ctx.cancel.clone();
+    let session_id = ctx.session_id;
+    let attempt = ctx.attempt;
+    let reader_task = tokio::spawn(async move {
         let mut reader = read_half.make_reader();
         let mut buf = vec![0u8; 8192];
         loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = reader_events.send(SshEvent::Error {
-                        session: session_id,
-                        message: format!("读取远端数据失败: {e}"),
-                    });
+            let n = tokio::select! {
+                biased;
+                _ = reader_cancel.cancelled() => {
+                    reader_terminator.fire(SshFailure::Cancelled);
                     break;
                 }
+                res = reader.read(&mut buf) => match res {
+                    Ok(0) => {
+                        reader_terminator.fire(SshFailure::ConnectionClosed);
+                        break;
+                    }
+                    Ok(n) => n,
+                    Err(e) => {
+                        let reason = match e.kind() {
+                            std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe => SshFailure::ConnectionClosed,
+                            _ => SshFailure::Other(format!(
+                                "读取远端数据失败: {}",
+                                sanitize_detail(&e.to_string())
+                            )),
+                        };
+                        reader_terminator.fire(reason);
+                        break;
+                    }
+                }
             };
-            if reader_events.send(SshEvent::Output { session: session_id, data: buf[..n].to_vec() }).is_err()
+            if reader_events.send(SshEvent::Output { session_id, attempt, data: buf[..n].to_vec() }).is_err()
             {
                 break;
             }
         }
-        let _ = reader_events.send(SshEvent::Closed { session: session_id });
     });
-
-    let _ = events.send(SshEvent::Connected { session: session_id });
+    let reader_abort = reader_task.abort_handle();
+    cancel_guard.0 = None;
 
     Ok(SshSession {
-        id: session_id,
-        host,
-        term: TerminalState::new(req.cols, req.rows),
+        id: ctx.session_id,
+        host: host.clone(),
         writer,
         handle: Arc::new(Mutex::new(handle)),
-        alive: true,
+        cancel: ctx.cancel,
+        reader_task: Some(reader_abort),
     })
+}
+
+fn classify_connect_timeout(shared: &StdMutex<HostKeyState>, role: Role, host: &HostConfig) -> SshFailure {
+    let verdict = shared.lock().unwrap().verdict.clone();
+    if let Some(HostKeyVerdict::Mismatch { expected, actual }) = verdict {
+        return SshFailure::HostKeyMismatch {
+            role,
+            host: host.host.clone(),
+            port: host.port,
+            expected,
+            actual,
+        };
+    }
+    SshFailure::Timeout { phase: "SSH 握手".into() }
+}
+
+/// 按显式选项连接远端并返回传输层会话；失败时保证发送一次 `Disconnected`。
+pub async fn connect_with_options(
+    req: ConnectRequest,
+    opts: ConnectOptions,
+) -> Result<SshSession, SshFailure> {
+    let host = req.host.clone();
+    let shared = Arc::new(StdMutex::new(HostKeyState {
+        expected: opts.known_fingerprint.clone(),
+        presented: None,
+        verdict: None,
+    }));
+    let terminator = AttemptTerminator::new(opts.session_id, opts.attempt, opts.events.clone());
+    let cancel = opts.cancel.clone().unwrap_or_default();
+    let armed = Arc::new(AtomicBool::new(false));
+
+    let result = async {
+        // TCP 直连（带连接超时与取消）。
+        let tcp = connect_direct(&host, opts.connect_timeout, &cancel).await?;
+
+        // 握手完成前 handler 不通过 disconnected 发送终态，失败由连接核心分类。
+        let handler = ClientHandler::new(
+            shared.clone(),
+            opts.session_id,
+            opts.attempt,
+            opts.role,
+            host.host.clone(),
+            host.port,
+            terminator.clone(),
+            armed.clone(),
+        );
+        let config = Arc::new(client::Config {
+            inactivity_timeout: Some(Duration::from_secs(600)),
+            ..Default::default()
+        });
+        let ctx = StreamConnectCtx {
+            session_id: opts.session_id,
+            attempt: opts.attempt,
+            role: opts.role,
+            cols: req.cols,
+            rows: req.rows,
+            events: opts.events.clone(),
+            terminator: terminator.clone(),
+            cancel: cancel.clone(),
+            shared: shared.clone(),
+            password: req.password.clone(),
+            key_passphrase: req.key_passphrase.clone(),
+            connect_timeout: opts.connect_timeout,
+        };
+        let session = connect_over_stream(tcp, &host, handler, config, ctx).await?;
+        armed.store(true, Ordering::SeqCst);
+        Ok::<SshSession, SshFailure>(session)
+    }
+    .await;
+
+    if let Err(failure) = &result {
+        cancel.cancel();
+        terminator.fire(failure.clone());
+    }
+    result
+}
+
+/// 连接到远端并打开一个带 PTY 的 shell（兼容测试/调用方的简化入口）。
+///
+/// `attempt` 固定为 1、角色为目标主机、连接超时 15 秒。
+pub async fn connect(
+    req: ConnectRequest,
+    known_fingerprint: Option<String>,
+    events: mpsc::UnboundedSender<SshEvent>,
+    session_id: SessionId,
+) -> Result<SshSession, SshFailure> {
+    let opts = ConnectOptions {
+        session_id,
+        attempt: 1,
+        role: Role::Target,
+        known_fingerprint,
+        connect_timeout: Duration::from_secs(15),
+        events,
+        cancel: None,
+    };
+    connect_with_options(req, opts).await
 }
 
 /// 在已有连接上打开 SFTP 子系统（复用同一条 SSH 连接）。
@@ -395,16 +1268,16 @@ pub async fn open_sftp(
         guard
             .channel_open_session()
             .await
-            .map_err(|e| SshError::Network(format!("无法打开 SFTP 通道: {e}")))?
+            .map_err(|e| SshFailure::Other(format!("无法打开 SFTP 通道: {e}")))?
     };
     channel
         .request_subsystem(true, "sftp")
         .await
-        .map_err(|e| SshError::Network(format!("无法启动 sftp 子系统: {e}")))?;
+        .map_err(|e| SshFailure::Other(format!("无法启动 sftp 子系统: {e}")))?;
     let stream = channel.into_stream();
     russh_sftp::client::SftpSession::new(stream)
         .await
-        .map_err(|e| SshError::Other(format!("SFTP 握手失败: {e}")))
+        .map_err(|e| SshFailure::Other(format!("SFTP 握手失败: {e}")))
 }
 
 /// 把主机密钥校验结论转换成人类可读文本。
@@ -425,6 +1298,8 @@ pub fn describe_verdict(verdict: &HostKeyVerdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn expand_tilde_keeps_absolute_paths() {
@@ -440,5 +1315,230 @@ mod tests {
         let s = describe_verdict(&v);
         assert!(s.contains("主机密钥不一致"));
         assert!(!s.contains("secret"));
+    }
+
+    #[test]
+    fn failure_display_is_chinese_and_sanitized() {
+        let f = SshFailure::HostKeyMismatch {
+            role: Role::Target,
+            host: "10.0.0.1".into(),
+            port: 22,
+            expected: "SHA256:a".into(),
+            actual: "SHA256:b".into(),
+        };
+        let s = f.to_string();
+        assert!(s.contains("主机密钥校验失败"), "{s}");
+        assert!(s.contains("10.0.0.1:22"));
+        assert_eq!(SshFailure::KeepaliveTimeout.to_string(), "保活超时");
+        assert_eq!(SshFailure::InactivityTimeout.to_string(), "空闲超时");
+        assert_eq!(SshFailure::ConnectionClosed.to_string(), "连接已关闭");
+        assert_eq!(SshFailure::Cancelled.to_string(), "已取消");
+        let other = SshFailure::Other("bad\n\x1b[31mthing".into());
+        let shown = other.to_string();
+        assert!(!shown.contains('\n') && !shown.contains('\x1b'), "{shown:?}");
+        assert!(SshFailure::Auth("denied".into()).to_string().contains("认证失败"));
+        assert!(SshFailure::Timeout { phase: "SSH 握手".into() }.to_string().contains("超时"));
+        assert!(SshFailure::Proxy("refused".into()).to_string().contains("代理"));
+    }
+
+    #[test]
+    fn credential_answer_debug_masks_secret() {
+        let a = CredentialAnswer { username: Some("u".into()), secret: Zeroizing::new("topsecret".into()) };
+        let dbg = format!("{a:?}");
+        assert!(!dbg.contains("topsecret"), "{dbg}");
+        assert!(dbg.contains("***"));
+    }
+
+    #[tokio::test]
+    async fn attempt_terminator_fires_only_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t = AttemptTerminator::new(3, 1, tx);
+        assert!(t.fire(SshFailure::ConnectionClosed));
+        assert!(!t.fire(SshFailure::Cancelled));
+        assert!(matches!(
+            rx.recv().await,
+            Some(SshEvent::Disconnected { session_id: 3, attempt: 1, reason: SshFailure::ConnectionClosed })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn test_host(port: u16) -> HostConfig {
+        let mut h = HostConfig::new("h", "test", "127.0.0.1");
+        h.port = port;
+        h.username = "root".into();
+        h.auth = AuthKind::Key;
+        h
+    }
+
+    fn test_req(port: u16) -> ConnectRequest {
+        ConnectRequest { host: test_host(port), password: None, key_passphrase: None, cols: 80, rows: 24 }
+    }
+
+    fn test_opts(
+        tx: mpsc::UnboundedSender<SshEvent>,
+        timeout: Duration,
+        cancel: Option<CancelHandle>,
+    ) -> ConnectOptions {
+        ConnectOptions {
+            session_id: 1,
+            attempt: 1,
+            role: Role::Target,
+            known_fingerprint: None,
+            connect_timeout: timeout,
+            events: tx,
+            cancel,
+        }
+    }
+
+    /// 服务器 accept 后发 banner 并卡住 kex；返回 server 端观察者任务。
+    async fn stalled_kex_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // 读取客户端 banner（可读到），然后发送服务器 banner 并停住不回 kex。
+            let mut buf = [0u8; 128];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"SSH-2.0-wtui-test-server\r\n").await;
+            // 持续读到 EOF / 错误，证明客户端关闭了连接（含内部 russh 任务退出）。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut b = [0u8; 256];
+                match tokio::time::timeout_at(deadline, sock.read(&mut b)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(_)) => continue,
+                    Err(_) => {
+                        // 超时视为失败：用返回的连接仍开放来让测试断言失败。
+                        // 通过写入一个标记到控制台不可靠，这里直接返回；测试另外检查服务器任务完成。
+                        return;
+                    }
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_without_banner_times_out_and_closes_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 512];
+            // 先读掉客户端 banner。
+            let _ = sock.read(&mut buf).await;
+            // 不再发送任何数据，应观察到客户端在超时后关闭连接。
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(_)) => continue,
+                    Err(_) => break, // 也可能是内部任务被测试超时前释放；由下面断言区分
+                }
+            }
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let err = connect_with_options(test_req(port), test_opts(tx, Duration::from_millis(250), None))
+            .await
+            .expect_err("无 banner 应超时");
+        assert!(matches!(err, SshFailure::Timeout { .. }), "实际错误：{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(3), "超时过久：{:?}", start.elapsed());
+        let _ = tokio::time::timeout(Duration::from_secs(3), accepted_rx).await;
+        tokio::time::timeout(Duration::from_secs(3), server).await.expect("服务端应观察到连接关闭").unwrap();
+        // 终态事件恰好一次。
+        let mut disc = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, SshEvent::Disconnected { .. }) {
+                disc += 1;
+            }
+        }
+        assert_eq!(disc, 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_kex_after_banner_times_out_and_closes_socket() {
+        let (port, server) = stalled_kex_server().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = connect_with_options(test_req(port), test_opts(tx, Duration::from_millis(300), None))
+            .await
+            .expect_err("卡住 kex 应超时");
+        assert!(matches!(err, SshFailure::Timeout { .. }), "实际错误：{err:?}");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("russh 内部任务应在超时后退出并关闭 socket")
+            .unwrap();
+        let mut disc = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, SshEvent::Disconnected { .. }) {
+                disc += 1;
+            }
+        }
+        assert_eq!(disc, 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_kex_cancellation_closes_socket_and_exits_internal_task() {
+        let (port, server) = stalled_kex_server().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancelHandle::new();
+        let cancel_task = cancel.clone();
+        let connector = tokio::spawn(async move {
+            let opts = test_opts(tx, Duration::from_secs(10), Some(cancel_task));
+            connect_with_options(test_req(port), opts).await
+        });
+        // 等服务器已收到 banner（稍等片刻），再触发取消。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(3), connector)
+            .await
+            .expect("取消应尽快结束连接 future")
+            .unwrap()
+            .expect_err("取消应失败");
+        assert_eq!(err, SshFailure::Cancelled);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("russh 内部任务应在取消后退出并关闭 socket")
+            .unwrap();
+        let mut disc = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, SshEvent::Disconnected { .. }) {
+                disc += 1;
+            }
+        }
+        assert_eq!(disc, 1);
+    }
+
+    #[tokio::test]
+    async fn credential_request_has_no_hard_timeout_and_cancels_on_drop() {
+        // 直接验证 request_credential 在收到答复前一直等待，取消后返回 Cancelled。
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let terminator = AttemptTerminator::new(1, 1, tx.clone());
+        let ctx = StreamConnectCtx {
+            session_id: 1,
+            attempt: 1,
+            role: Role::Target,
+            cols: 80,
+            rows: 24,
+            events: tx,
+            terminator,
+            cancel: CancelHandle::new(),
+            shared: Arc::new(StdMutex::new(HostKeyState::default())),
+            password: None,
+            key_passphrase: None,
+            connect_timeout: Duration::from_secs(1),
+        };
+        // 收到事件后取消，应立刻返回 Cancelled（不等待 300 秒）。
+        let cancel = ctx.cancel.clone();
+        let host = test_host(22);
+        let requester =
+            tokio::spawn(
+                async move { request_credential(&ctx, &host, CredentialKind::Password, None).await },
+            );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(1), requester).await.expect("应快速取消").unwrap();
+        assert_eq!(res.unwrap_err(), SshFailure::Cancelled);
     }
 }

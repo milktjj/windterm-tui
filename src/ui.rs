@@ -13,7 +13,7 @@
 //! └────────────────────────────────────────────────────────────────┘
 //! ```
 
-use ratatui::layout::{Constraint, Direction, Layout as RLayout, Position, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout as RLayout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
@@ -23,6 +23,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout};
 use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
+use crate::session::{SessionRecord, SessionState};
 use crate::term::CursorShape;
 
 /// 计算布局。
@@ -254,22 +255,63 @@ fn draw_menu_dropdown(frame: &mut Frame, app: &App, layout: &Layout) {
     }
 }
 
+/// 非 Connected 状态的空终端占位文字。
+fn placeholder_lines(rec: &SessionRecord) -> Option<Vec<Line<'static>>> {
+    match rec.state {
+        SessionState::Connected => None,
+        SessionState::Pending => Some(vec![
+            Line::from(Span::styled(
+                format!("正在连接 {}…", rec.host_label),
+                Style::default().fg(Color::Cyan),
+            )),
+            Line::from(Span::styled("请稍候", Style::default().fg(Color::DarkGray))),
+        ]),
+        SessionState::Authenticating => {
+            Some(vec![Line::from(Span::styled("等待认证…", Style::default().fg(Color::Yellow)))])
+        }
+        SessionState::Reconnecting => Some(vec![Line::from(Span::styled(
+            format!("重连中…（第 {} 次）", rec.attempt),
+            Style::default().fg(Color::Yellow),
+        ))]),
+        SessionState::Disconnected => {
+            let reason =
+                rec.last_error.as_ref().map(|e| e.to_string()).unwrap_or_else(|| "用户断开".to_string());
+            Some(vec![
+                Line::from(Span::styled("已断开", Style::default().fg(Color::Gray))),
+                Line::from(Span::styled(reason, Style::default().fg(Color::DarkGray))),
+            ])
+        }
+        SessionState::Failed => {
+            let mut lines = vec![Line::from(Span::styled(
+                "连接失败",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))];
+            if let Some(err) = &rec.last_error {
+                lines.push(Line::from(Span::styled(err.to_string(), Style::default().fg(Color::Red))));
+            }
+            lines.push(Line::from(Span::styled("按 R 重试", Style::default().fg(Color::Yellow))));
+            Some(lines)
+        }
+    }
+}
+
+fn render_placeholder(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    let height = (lines.len() as u16).min(area.height);
+    if height == 0 {
+        return;
+    }
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect { x: area.x, y, width: area.width, height };
+    let p = Paragraph::new(lines).alignment(Alignment::Center).wrap(Wrap { trim: false });
+    frame.render_widget(p, rect);
+}
+
 /// 绘制终端内容。
 fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
     let area = layout.terminal;
     if area.width == 0 || area.height == 0 {
         return;
     }
-
-    // 先算脏行。
-    let rows: Option<Vec<usize>> = if app.force_redraw {
-        None
-    } else {
-        match app.active_session_mut() {
-            Some(s) => s.term.damaged_rows(),
-            None => None,
-        }
-    };
 
     let Some(session_idx) = app.active else {
         // 没有会话：显示欢迎信息。
@@ -287,13 +329,37 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         return;
     };
 
-    let term = &app.sessions[session_idx].term;
-    let info = term.render(frame.buffer_mut(), area, rows.as_deref());
-    let (cursor_row, cursor_col, shape) = term.cursor_info();
+    let state = app.sessions[session_idx].state;
+    let placeholder = if app.sessions[session_idx].term.is_empty() {
+        placeholder_lines(&app.sessions[session_idx])
+    } else {
+        None
+    };
+    if let Some(lines) = placeholder {
+        render_placeholder(frame, area, lines);
+        return;
+    }
+
+    // 先算脏行；非 Connected 状态总是整屏重绘（保留内容只读）。
+    let rows: Option<Vec<usize>> = if app.force_redraw || state != SessionState::Connected {
+        None
+    } else {
+        app.sessions[session_idx].term.damaged_rows()
+    };
+
+    let (cursor_row, cursor_col, shape) = {
+        let term = &app.sessions[session_idx].term;
+        let _info = term.render(frame.buffer_mut(), area, rows.as_deref());
+        term.cursor_info()
+    };
     app.sessions[session_idx].term.reset_damage();
 
-    // 绘制光标（自己画，以便支持不同形状）。
-    if shape != CursorShape::Hidden && cursor_row < area.height as usize && cursor_col < area.width as usize {
+    // 仅在 Connected 状态绘制光标；断开/失败保留内容为只读。
+    if state == SessionState::Connected
+        && shape != CursorShape::Hidden
+        && cursor_row < area.height as usize
+        && cursor_col < area.width as usize
+    {
         let x = area.x + cursor_col as u16;
         let y = area.y + cursor_row as u16;
         if let Some(cell) = frame.buffer_mut().cell_mut(Position::new(x, y)) {
@@ -309,7 +375,6 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
             cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
         }
     }
-    let _ = info;
 }
 
 /// 绘制主机列表侧栏。
@@ -476,8 +541,18 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         },
     };
     let conn_text = match app.active_session() {
-        Some(s) if s.alive => "已连接".to_string(),
-        Some(_) => "已断开".to_string(),
+        Some(s) => match s.state {
+            SessionState::Pending => "连接中…".to_string(),
+            SessionState::Authenticating => "等待认证…".to_string(),
+            SessionState::Connected => "已连接".to_string(),
+            SessionState::Reconnecting => "重连中…".to_string(),
+            SessionState::Disconnected => {
+                let reason =
+                    s.last_error.as_ref().map(|e| e.to_string()).unwrap_or_else(|| "用户断开".to_string());
+                format!("已断开（{reason}）")
+            }
+            SessionState::Failed => "连接失败".to_string(),
+        },
         None => "离线".to_string(),
     };
     let cwd = app.sftp.as_ref().map(|p| p.cwd.clone()).unwrap_or_else(|| "-".to_string());

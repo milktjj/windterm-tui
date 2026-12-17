@@ -18,6 +18,7 @@ use windterm_tui::clipboard::{ClipboardBackend, ClipboardError};
 use windterm_tui::config::{AppConfig, HostConfig};
 use windterm_tui::menu::{menu_item_index, menu_items, MenuCommand, MenuKind};
 use windterm_tui::sftp::SftpEntry;
+use windterm_tui::ssh::{CredentialKind, CredentialRequest, Role};
 use windterm_tui::ui;
 
 fn render(app: &mut App, w: u16, h: u16) -> Buffer {
@@ -179,7 +180,19 @@ impl ClipboardBackend for TestClipboard {
 }
 
 fn protocol_target() -> CredentialTarget {
-    CredentialTarget::ProtocolAuth { host_id: "h1".into(), reply: None }
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    CredentialTarget::ProtocolAuth {
+        request: CredentialRequest {
+            request_id: 1,
+            session_id: 1,
+            attempt: 1,
+            role: Role::Target,
+            host_label: "alpha".into(),
+            kind: CredentialKind::Password,
+            username_hint: None,
+            reply: tx,
+        },
+    }
 }
 
 // ---- 1. 顶部菜单条 + 下拉菜单 ---------------------------------------------
@@ -1247,7 +1260,7 @@ fn filtered_sftp_mouse_rows_map_to_original_entries() {
 #[test]
 fn quit_confirmation_buttons_are_clickable() {
     let mut app = app_with_hosts();
-    app.connecting = 1;
+    app.create_session_record(HostConfig::new("p1", "pending", "127.0.0.1"));
     app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
     assert!(matches!(app.modal, Some(Modal::Confirm(_))));
     let _ = render(&mut app, 100, 24);

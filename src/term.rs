@@ -70,6 +70,8 @@ pub struct TerminalState {
     rows: u16,
     /// 鼠标拖选的起点（网格坐标）。
     selection_anchor: Option<Point>,
+    /// 是否已经收到过远端输出（用于空终端时显示状态占位文字）。
+    received_output: bool,
 }
 
 impl TerminalState {
@@ -83,7 +85,14 @@ impl TerminalState {
             &TermSize { columns: cols as usize, screen_lines: rows as usize },
             VoidListener,
         );
-        Self { term, processor: vte::ansi::Processor::new(), cols, rows, selection_anchor: None }
+        Self {
+            term,
+            processor: vte::ansi::Processor::new(),
+            cols,
+            rows,
+            selection_anchor: None,
+            received_output: false,
+        }
     }
 
     /// 当前终端模式。
@@ -96,11 +105,17 @@ impl TerminalState {
         (self.cols, self.rows)
     }
 
+    /// 是否还没有收到任何远端输出（用于连接中 / 失败时的占位显示）。
+    pub fn is_empty(&self) -> bool {
+        !self.received_output
+    }
+
     /// 把远端字节喂进终端。
     pub fn feed(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
+        self.received_output = true;
         self.processor.advance(&mut self.term, bytes);
     }
 

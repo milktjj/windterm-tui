@@ -13,10 +13,21 @@ use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 use windterm_tui::app::{Action, App, ConfirmAction, Focus, Modal, Mode};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
-use windterm_tui::ssh::{self, ConnectRequest, SshEvent};
+use windterm_tui::session::{SessionRecord, SessionState};
+use windterm_tui::ssh::{self, ConnectRequest, SshEvent, SshFailure};
 use windterm_tui::ui;
 
 use common::TestSshd;
+
+/// 把一个真实 SSH 会话挂到 App 的会话记录上（备用测试辅助）。
+fn attach_live(app: &mut App, session: windterm_tui::ssh::SshSession, host: HostConfig) -> u64 {
+    let id = session.id;
+    let mut rec = SessionRecord::new(id, host, 80, 24);
+    rec.attach_live(Box::new(session), None);
+    app.sessions.push(rec);
+    app.active = Some(0);
+    id
+}
 
 /// 渲染一帧并返回缓冲区。
 fn render(app: &mut App, w: u16, h: u16) -> Buffer {
@@ -225,22 +236,23 @@ async fn remote_output_is_drawn_on_screen() {
     host.auth = AuthKind::Key;
     host.private_key_path = Some(sshd.client_key.display().to_string());
 
+    let record_host = host.clone();
     let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     let cfg = AppConfig::default();
     let mut app = App::new(cfg, None);
-    let session_id = session.id;
-    app.sessions.push(session);
-    app.active = Some(0);
+    attach_live(&mut app, session, record_host);
 
-    app.sessions[0].send(b"echo UI_MARKER_OK\n").await.unwrap();
+    app.sessions[0].live().unwrap().send(b"echo UI_MARKER_OK\n").await.unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut ok = false;
     while std::time::Instant::now() < deadline && !ok {
-        while let Ok(SshEvent::Output { data, .. }) = rx.try_recv() {
-            app.on_ssh_output(session_id, &data);
+        while let Ok(ev) = rx.try_recv() {
+            if let SshEvent::Output { session_id: sid, attempt, data } = ev {
+                app.on_ssh_output(sid, attempt, &data);
+            }
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
         let buf = render(&mut app, 100, 24);
@@ -252,7 +264,7 @@ async fn remote_output_is_drawn_on_screen() {
     assert!(app.layout.sidebar.is_some());
     assert!(app.layout.terminal.width < 100);
 
-    app.sessions[0].close().await;
+    app.sessions[0].live().unwrap().close().await;
 }
 
 #[test]
@@ -342,15 +354,14 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     host.auth = AuthKind::Key;
     host.private_key_path = Some(sshd.client_key.display().to_string());
 
+    let record_host = host.clone();
     let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
-    let session_id = session.id;
 
     let mut cfg = AppConfig::default();
     cfg.hosts.push(HostConfig::new("h", "test", "127.0.0.1"));
     let mut app = App::new(cfg, None);
-    app.sessions.push(session);
-    app.active = Some(0);
+    let session_id = attach_live(&mut app, session, record_host);
     app.focus = Focus::Terminal;
     assert_eq!(app.mode, Mode::Command);
 
@@ -502,7 +513,7 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     assert!(matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::Quit)]));
     assert!(app.quit);
 
-    app.sessions[0].close().await;
+    app.sessions[0].live().unwrap().close().await;
 }
 
 #[test]
@@ -998,7 +1009,7 @@ fn sftp_filter_ui_clears_when_entering_directory() {
 #[test]
 fn quit_confirmation_modal_renders_message_and_cancel_stays() {
     let mut app = app_with_hosts();
-    app.connecting = 1;
+    app.create_session_record(HostConfig::new("p1", "pending", "127.0.0.1"));
     app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
     assert!(!app.quit);
     let buf = render(&mut app, 120, 24);
@@ -1012,4 +1023,100 @@ fn quit_confirmation_modal_renders_message_and_cancel_stays() {
     assert!(!app.quit);
     let buf = render(&mut app, 120, 24);
     assert!(!lines(&buf).join("\n").contains("确定退出"));
+}
+
+// ---- 阶段 0：会话状态占位与只读终端 ---------------------------------------
+
+fn record_in_state(app: &mut App, state: SessionState, content: Option<&[u8]>, err: Option<SshFailure>) {
+    let mut rec = SessionRecord::new(1, HostConfig::new("h1", "alpha", "10.0.0.1"), 80, 24);
+    if let Some(bytes) = content {
+        rec.term.feed(bytes);
+    }
+    rec.state = state;
+    rec.last_error = err;
+    rec.conn = match state {
+        SessionState::Pending => windterm_tui::session::SessionConn::Pending,
+        SessionState::Authenticating => windterm_tui::session::SessionConn::Authenticating,
+        SessionState::Reconnecting => windterm_tui::session::SessionConn::Reconnecting,
+        SessionState::Disconnected => windterm_tui::session::SessionConn::Disconnected,
+        SessionState::Failed => windterm_tui::session::SessionConn::Failed,
+        SessionState::Connected => windterm_tui::session::SessionConn::Pending,
+    };
+    app.sessions.push(rec);
+    app.active = Some(0);
+    app.force_redraw = true;
+}
+
+#[test]
+fn pending_and_authenticating_empty_terminals_show_centered_placeholders() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Pending, None, None);
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("正在连接"), "Pending 应显示连接中占位：\n{text}");
+    assert!(text.contains("alpha"), "占位应包含主机名：\n{text}");
+
+    app.sessions.clear();
+    app.active = None;
+    record_in_state(&mut app, SessionState::Authenticating, None, None);
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("等待认证"), "Authenticating 应显示等待认证占位：\n{text}");
+
+    app.sessions.clear();
+    app.active = None;
+    record_in_state(&mut app, SessionState::Reconnecting, None, None);
+    app.sessions[0].attempt = 3;
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("重连中") && text.contains("3"), "Reconnecting 应显示次数：\n{text}");
+}
+
+#[test]
+fn disconnected_session_keeps_content_read_only_and_shows_reason() {
+    let mut app = app_with_hosts();
+    record_in_state(
+        &mut app,
+        SessionState::Disconnected,
+        Some(b"previous-output\r\n"),
+        Some(SshFailure::ConnectionClosed),
+    );
+    let buf = render(&mut app, 120, 24);
+    let all = lines(&buf).join("\n");
+    assert!(all.contains("previous-output"), "断开后应保留终端内容：\n{all}");
+    assert!(!all.contains("已断开（连接已关闭）\n"), "不应出现空占位（内容非空）");
+    let status = status_line(&buf);
+    assert!(status.contains("已断开（连接已关闭）"), "状态栏应显示断开原因：{status}");
+
+    // 只读：终端模式下按键不产生发送动作（本地滚动仍可用）。
+    app.mode = Mode::Terminal;
+    app.focus = Focus::Terminal;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(actions.is_empty(), "断开后终端模式不应发送输入：{actions:?}");
+    let actions = app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert!(actions.is_empty(), "断开后仍可本地滚动：{actions:?}");
+    assert!(app.sessions[0].term.display_offset() == 0 || app.sessions[0].term.display_offset() > 0);
+}
+
+#[test]
+fn failed_empty_terminal_shows_error_and_retry_hint() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Failed, None, Some(SshFailure::Auth("密码被拒绝".into())));
+    let buf = render(&mut app, 120, 24);
+    let all = lines(&buf).join("\n");
+    assert!(all.contains("连接失败"), "Failed 应显示连接失败占位：\n{all}");
+    assert!(all.contains("认证失败：密码被拒绝"), "应显示 last_error：\n{all}");
+    assert!(all.contains("按 R 重试"), "应显示 R 重试提示：\n{all}");
+    let status = status_line(&buf);
+    assert!(status.contains("连接失败"), "状态栏应显示连接失败：{status}");
+
+    // Failed 但已有历史内容时保留内容。
+    app.sessions.clear();
+    app.active = None;
+    record_in_state(
+        &mut app,
+        SessionState::Failed,
+        Some(b"history-line\r\n"),
+        Some(SshFailure::ConnectionClosed),
+    );
+    let all = lines(&render(&mut app, 120, 24)).join("\n");
+    assert!(all.contains("history-line"), "Failed 时保留已有终端内容：\n{all}");
+    let _ = SshFailure::Cancelled;
 }

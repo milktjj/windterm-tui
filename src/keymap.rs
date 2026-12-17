@@ -16,11 +16,13 @@
 //! 字母按键**区分大小写**：`p` 与 `P`、`a` 与 `A` 是不同绑定；命令模式忽略
 //! `Ctrl` / `Alt` / `Cmd` 修饰组合（与既有行为一致）。
 
+use std::collections::{BTreeMap, HashSet};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Focus, Modal, Mode};
-use crate::keybind::KeySpec;
+use crate::keybind::{KeyChord, KeySpec};
 
 /// 按键上下文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub enum Intent {
     ToggleSftp,
     Reconnect,
     Disconnect,
+    CloseSession,
     ImportSshConfig,
     ManageCredentials,
     PrevSession,
@@ -155,32 +158,388 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// 判断按键事件是否命中该绑定。
+    /// 判断按键事件是否命中该绑定（使用 `keybind::KeySpec` 的唯一匹配器）。
     pub fn matches(&self, event: &KeyEvent) -> bool {
-        self.keys.iter().any(|spec| spec_matches(spec, event))
+        self.keys.iter().any(|spec| spec.matches(event))
+    }
+
+    /// 该绑定对应的稳定英文 intent 名（仅命令模式 intents）。
+    pub fn intent_id(&self) -> Option<IntentId> {
+        self.intent.intent_id()
     }
 }
 
-/// 精确匹配：命令模式字母区分大小写，并忽略 Shift（与既有按键处理一致）；
-/// 带 Ctrl/Alt/Super 的组合要求修饰键一致。
-fn spec_matches(spec: &KeySpec, event: &KeyEvent) -> bool {
-    if spec.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
-        // 组合键精确匹配（主键字符不区分大小写）。
-        let code_ok = match (spec.code, event.code) {
-            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
-            (a, b) => a == b,
-        };
-        if !code_ok {
-            return false;
+/// 稳定英文 intent 名（供自定义按键绑定使用；覆盖所有命令模式 intent）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntentId {
+    Help,
+    Quit,
+    ToggleSidebar,
+    ToggleSftp,
+    Reconnect,
+    Disconnect,
+    CloseSession,
+    ImportSshConfig,
+    ManageCredentials,
+    PrevSession,
+    NextSession,
+    SendRawEsc,
+    CycleFocusNext,
+    CycleFocusPrev,
+    EnterTerminalMode,
+    StartFilter,
+    ScrollLineDown,
+    ScrollLineUp,
+    ScrollTop,
+    ScrollBottom,
+    SendPageUp,
+    SendPageDown,
+    ListPrev,
+    ListNext,
+    ListFirst,
+    ListLast,
+    SidebarActivate,
+    NewHost,
+    EditHost,
+    DeleteHost,
+    SetHostPassword,
+    SetHostKeyPassphrase,
+    SftpActivate,
+    SftpUpload,
+    SftpDownload,
+    SftpMkdir,
+    SftpRename,
+    SftpRemove,
+    SftpToggleHidden,
+    SftpRefresh,
+    SftpParent,
+}
+
+impl IntentId {
+    /// 全部稳定英文名（顺序固定）。
+    pub const ALL: &'static [IntentId] = &[
+        IntentId::Help,
+        IntentId::Quit,
+        IntentId::ToggleSidebar,
+        IntentId::ToggleSftp,
+        IntentId::Reconnect,
+        IntentId::Disconnect,
+        IntentId::CloseSession,
+        IntentId::ImportSshConfig,
+        IntentId::ManageCredentials,
+        IntentId::PrevSession,
+        IntentId::NextSession,
+        IntentId::SendRawEsc,
+        IntentId::CycleFocusNext,
+        IntentId::CycleFocusPrev,
+        IntentId::EnterTerminalMode,
+        IntentId::StartFilter,
+        IntentId::ScrollLineDown,
+        IntentId::ScrollLineUp,
+        IntentId::ScrollTop,
+        IntentId::ScrollBottom,
+        IntentId::SendPageUp,
+        IntentId::SendPageDown,
+        IntentId::ListPrev,
+        IntentId::ListNext,
+        IntentId::ListFirst,
+        IntentId::ListLast,
+        IntentId::SidebarActivate,
+        IntentId::NewHost,
+        IntentId::EditHost,
+        IntentId::DeleteHost,
+        IntentId::SetHostPassword,
+        IntentId::SetHostKeyPassphrase,
+        IntentId::SftpActivate,
+        IntentId::SftpUpload,
+        IntentId::SftpDownload,
+        IntentId::SftpMkdir,
+        IntentId::SftpRename,
+        IntentId::SftpRemove,
+        IntentId::SftpToggleHidden,
+        IntentId::SftpRefresh,
+        IntentId::SftpParent,
+    ];
+
+    /// 稳定的英文名（snake_case）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IntentId::Help => "help",
+            IntentId::Quit => "quit",
+            IntentId::ToggleSidebar => "toggle_sidebar",
+            IntentId::ToggleSftp => "toggle_sftp",
+            IntentId::Reconnect => "reconnect",
+            IntentId::Disconnect => "disconnect",
+            IntentId::CloseSession => "close_session",
+            IntentId::ImportSshConfig => "import_ssh_config",
+            IntentId::ManageCredentials => "manage_credentials",
+            IntentId::PrevSession => "prev_session",
+            IntentId::NextSession => "next_session",
+            IntentId::SendRawEsc => "send_raw_esc",
+            IntentId::CycleFocusNext => "cycle_focus_next",
+            IntentId::CycleFocusPrev => "cycle_focus_prev",
+            IntentId::EnterTerminalMode => "enter_terminal_mode",
+            IntentId::StartFilter => "start_filter",
+            IntentId::ScrollLineDown => "scroll_line_down",
+            IntentId::ScrollLineUp => "scroll_line_up",
+            IntentId::ScrollTop => "scroll_top",
+            IntentId::ScrollBottom => "scroll_bottom",
+            IntentId::SendPageUp => "send_page_up",
+            IntentId::SendPageDown => "send_page_down",
+            IntentId::ListPrev => "list_prev",
+            IntentId::ListNext => "list_next",
+            IntentId::ListFirst => "list_first",
+            IntentId::ListLast => "list_last",
+            IntentId::SidebarActivate => "sidebar_activate",
+            IntentId::NewHost => "new_host",
+            IntentId::EditHost => "edit_host",
+            IntentId::DeleteHost => "delete_host",
+            IntentId::SetHostPassword => "set_host_password",
+            IntentId::SetHostKeyPassphrase => "set_host_key_passphrase",
+            IntentId::SftpActivate => "sftp_activate",
+            IntentId::SftpUpload => "sftp_upload",
+            IntentId::SftpDownload => "sftp_download",
+            IntentId::SftpMkdir => "sftp_mkdir",
+            IntentId::SftpRename => "sftp_rename",
+            IntentId::SftpRemove => "sftp_remove",
+            IntentId::SftpToggleHidden => "sftp_toggle_hidden",
+            IntentId::SftpRefresh => "sftp_refresh",
+            IntentId::SftpParent => "sftp_parent",
         }
-        let mask = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER;
-        (event.modifiers & mask) == (spec.modifiers & mask)
-    } else {
-        if event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
-            return false;
-        }
-        spec.code == event.code
     }
+
+    /// 解析稳定英文名（仅命令模式 intent；模态/菜单/终端模式 intent 不可覆盖）。
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|id| id.as_str() == name.trim())
+    }
+}
+
+impl Intent {
+    /// 命令模式 intent 对应的稳定 id；模态/菜单/终端模式 intent 返回 `None`。
+    pub fn intent_id(self) -> Option<IntentId> {
+        Some(match self {
+            Intent::Help => IntentId::Help,
+            Intent::Quit => IntentId::Quit,
+            Intent::ToggleSidebar => IntentId::ToggleSidebar,
+            Intent::ToggleSftp => IntentId::ToggleSftp,
+            Intent::Reconnect => IntentId::Reconnect,
+            Intent::Disconnect => IntentId::Disconnect,
+            Intent::CloseSession => IntentId::CloseSession,
+            Intent::ImportSshConfig => IntentId::ImportSshConfig,
+            Intent::ManageCredentials => IntentId::ManageCredentials,
+            Intent::PrevSession => IntentId::PrevSession,
+            Intent::NextSession => IntentId::NextSession,
+            Intent::SendRawEsc => IntentId::SendRawEsc,
+            Intent::CycleFocusNext => IntentId::CycleFocusNext,
+            Intent::CycleFocusPrev => IntentId::CycleFocusPrev,
+            Intent::EnterTerminalMode => IntentId::EnterTerminalMode,
+            Intent::StartFilter => IntentId::StartFilter,
+            Intent::ScrollLineDown => IntentId::ScrollLineDown,
+            Intent::ScrollLineUp => IntentId::ScrollLineUp,
+            Intent::ScrollTop => IntentId::ScrollTop,
+            Intent::ScrollBottom => IntentId::ScrollBottom,
+            Intent::SendPageUp => IntentId::SendPageUp,
+            Intent::SendPageDown => IntentId::SendPageDown,
+            Intent::ListPrev => IntentId::ListPrev,
+            Intent::ListNext => IntentId::ListNext,
+            Intent::ListFirst => IntentId::ListFirst,
+            Intent::ListLast => IntentId::ListLast,
+            Intent::SidebarActivate => IntentId::SidebarActivate,
+            Intent::NewHost => IntentId::NewHost,
+            Intent::EditHost => IntentId::EditHost,
+            Intent::DeleteHost => IntentId::DeleteHost,
+            Intent::SetHostPassword => IntentId::SetHostPassword,
+            Intent::SetHostKeyPassphrase => IntentId::SetHostKeyPassphrase,
+            Intent::SftpActivate => IntentId::SftpActivate,
+            Intent::SftpUpload => IntentId::SftpUpload,
+            Intent::SftpDownload => IntentId::SftpDownload,
+            Intent::SftpMkdir => IntentId::SftpMkdir,
+            Intent::SftpRename => IntentId::SftpRename,
+            Intent::SftpRemove => IntentId::SftpRemove,
+            Intent::SftpToggleHidden => IntentId::SftpToggleHidden,
+            Intent::SftpRefresh => IntentId::SftpRefresh,
+            Intent::SftpParent => IntentId::SftpParent,
+            _ => return None,
+        })
+    }
+}
+
+/// 自定义按键覆盖表：intent → 规范按键组合。
+pub type KeyOverrides = BTreeMap<IntentId, KeyChord>;
+
+/// 解析后的绑定（拥有 `String` 的 display/label，供提示栏与帮助共用）。
+#[derive(Debug, Clone)]
+pub struct ResolvedBinding {
+    pub intent: Intent,
+    pub intent_id: Option<IntentId>,
+    pub keys: Vec<KeySpec>,
+    pub display: String,
+    pub label: String,
+    pub shown: fn(&App) -> bool,
+    pub enabled: fn(&App) -> bool,
+    pub priority: u8,
+    pub hidden: bool,
+}
+
+impl ResolvedBinding {
+    /// 判断按键事件是否命中该绑定（统一匹配器）。
+    pub fn matches(&self, event: &KeyEvent) -> bool {
+        self.keys.iter().any(|spec| spec.matches(event))
+    }
+}
+
+/// 把静态绑定与覆盖表解析为 [`ResolvedBinding`]。
+///
+/// 默认 overrides 为空时输出与静态表完全一致；被覆盖的绑定用单个 override 键替换
+/// 其全部默认别名，display 更新为 override 键名。
+pub fn resolve_binding(b: &Binding, overrides: &KeyOverrides) -> ResolvedBinding {
+    let override_chord = b.intent.intent_id().and_then(|id| overrides.get(&id).copied());
+    let (keys, display) = match override_chord {
+        Some(chord) => (vec![chord.to_spec()], chord.display()),
+        None => (b.keys.to_vec(), b.display.to_string()),
+    };
+    ResolvedBinding {
+        intent: b.intent,
+        intent_id: b.intent.intent_id(),
+        keys,
+        display,
+        label: b.label.to_string(),
+        shown: b.shown,
+        enabled: b.enabled,
+        priority: b.priority,
+        hidden: b.hidden,
+    }
+}
+
+/// 解析某上下文下的全部绑定（已应用覆盖）。
+pub fn resolve_bindings(context: Context, overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
+    bindings_for(context).into_iter().map(|b| resolve_binding(b, overrides)).collect()
+}
+
+/// 解析任意静态绑定表（帮助里按小节展示全局/其它上下文时使用）。
+pub fn resolve_table(bindings: &[Binding], overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
+    bindings.iter().map(|b| resolve_binding(b, overrides)).collect()
+}
+
+/// 同上下文内按键冲突描述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConflict {
+    pub context: Context,
+    /// 覆盖的 intent。
+    pub intent: IntentId,
+    /// 冲突对象：另一覆盖 intent，或 `None` 表示未覆盖的默认绑定。
+    pub other_intent: Option<IntentId>,
+    pub message: String,
+}
+
+fn letter_char(code: KeyCode) -> Option<char> {
+    match code {
+        KeyCode::Char(c) if c.is_ascii_alphabetic() => Some(c),
+        _ => None,
+    }
+}
+
+fn spec_is_upper(spec: &KeySpec) -> bool {
+    match spec.code {
+        KeyCode::Char(c) => c.is_ascii_uppercase() || spec.modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
+    }
+}
+
+/// 判断两个按键配置是否会匹配到同一个按键事件（按统一匹配语义，忽略 Shift 位差异）。
+fn specs_conflict(a: &KeySpec, b: &KeySpec) -> bool {
+    let non_shift = |m: KeyModifiers| (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) & m;
+    if non_shift(a.modifiers) != non_shift(b.modifiers) {
+        return false;
+    }
+    match (letter_char(a.code), letter_char(b.code)) {
+        (Some(ac), Some(bc)) => {
+            if !ac.eq_ignore_ascii_case(&bc) {
+                return false;
+            }
+            spec_is_upper(a) == spec_is_upper(b)
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => a.code == b.code,
+    }
+}
+
+/// 检测某一上下文中覆盖与默认绑定 / 其它覆盖的撞键。
+pub fn find_binding_conflicts(context: Context, overrides: &KeyOverrides) -> Vec<KeyConflict> {
+    let bindings = bindings_for(context);
+    struct Entry<'a> {
+        binding: &'a Binding,
+        intent_id: Option<IntentId>,
+        specs: Vec<KeySpec>,
+        is_override: bool,
+    }
+    let entries: Vec<Entry> = bindings
+        .iter()
+        .map(|b| {
+            let id = b.intent.intent_id();
+            let chord = id.and_then(|id| overrides.get(&id).copied());
+            match chord {
+                Some(chord) => {
+                    Entry { binding: b, intent_id: id, specs: vec![chord.to_spec()], is_override: true }
+                }
+                None => Entry { binding: b, intent_id: id, specs: b.keys.to_vec(), is_override: false },
+            }
+        })
+        .collect();
+
+    let mut conflicts = Vec::new();
+    for i in 0..entries.len() {
+        for j in (i + 1)..entries.len() {
+            let a = &entries[i];
+            let b = &entries[j];
+            if !a.is_override && !b.is_override {
+                continue;
+            }
+            if a.binding.intent == b.binding.intent {
+                continue;
+            }
+            let hit = a.specs.iter().any(|sa| b.specs.iter().any(|sb| specs_conflict(sa, sb)));
+            if hit {
+                let (ov, other) = if a.is_override { (a, b) } else { (b, a) };
+                let Some(intent) = ov.intent_id else { continue };
+                let other_intent = if other.is_override { other.intent_id } else { None };
+                let key_display = ov.specs.first().map(|s| s.label()).unwrap_or_default();
+                let message = if let Some(other_id) = other_intent {
+                    format!(
+                        "按键冲突（{context:?}）：{} 覆盖为 {} 与 {} 冲突",
+                        intent.as_str(),
+                        key_display,
+                        other_id.as_str()
+                    )
+                } else {
+                    format!(
+                        "按键冲突（{context:?}）：{} 覆盖为 {} 与默认绑定 {}（{}）冲突",
+                        intent.as_str(),
+                        key_display,
+                        other.binding.display,
+                        other.binding.label
+                    )
+                };
+                conflicts.push(KeyConflict { context, intent, other_intent, message });
+            }
+        }
+    }
+    conflicts
+}
+
+/// 检测所有命令模式上下文中的覆盖冲突（去重）。
+pub fn validate_overrides(overrides: &KeyOverrides) -> Vec<KeyConflict> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for ctx in [Context::CommandTerminal, Context::CommandSidebar, Context::CommandSftp] {
+        for conflict in find_binding_conflicts(ctx, overrides) {
+            let key = format!("{:?}|{:?}|{:?}", conflict.context, conflict.intent, conflict.other_intent);
+            if seen.insert(key) {
+                out.push(conflict);
+            }
+        }
+    }
+    out
 }
 
 const fn plain(code: KeyCode) -> KeySpec {
@@ -188,7 +547,11 @@ const fn plain(code: KeyCode) -> KeySpec {
 }
 
 const fn ch(c: char) -> KeySpec {
-    KeySpec { code: KeyCode::Char(c), modifiers: KeyModifiers::NONE }
+    let upper = (c as u32) >= 65 && (c as u32) <= 90;
+    KeySpec {
+        code: KeyCode::Char(c),
+        modifiers: if upper { KeyModifiers::SHIFT } else { KeyModifiers::NONE },
+    }
 }
 
 const fn combo(code: KeyCode, modifiers: KeyModifiers) -> KeySpec {
@@ -218,7 +581,22 @@ fn always(_: &App) -> bool {
 }
 
 fn has_active_session(app: &App) -> bool {
-    app.active_session().is_some_and(|s| s.alive)
+    app.active_session().is_some_and(|s| s.is_connected())
+}
+
+fn has_disconnectable_session(app: &App) -> bool {
+    app.active_session().is_some_and(|s| s.state.is_active_for_quit())
+}
+
+fn has_reconnectable_session(app: &App) -> bool {
+    app.active_session().is_some_and(|s| {
+        matches!(
+            s.state,
+            crate::session::SessionState::Connected
+                | crate::session::SessionState::Failed
+                | crate::session::SessionState::Disconnected
+        )
+    })
 }
 
 fn has_any_session(app: &App) -> bool {
@@ -273,8 +651,9 @@ pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('q')], "q", Intent::Quit, "退出", always, always, 1, false),
     bind(&[ch('b')], "b", Intent::ToggleSidebar, "开关侧栏", always, always, 1, false),
     bind(&[ch('s')], "s", Intent::ToggleSftp, "开关 SFTP", always, always, 1, false),
-    bind(&[ch('R')], "R", Intent::Reconnect, "重连", always, has_active_session, 2, false),
-    bind(&[ch('X')], "X", Intent::Disconnect, "断开", always, has_active_session, 2, false),
+    bind(&[ch('R')], "R", Intent::Reconnect, "重连", always, has_reconnectable_session, 2, false),
+    bind(&[ch('X')], "X", Intent::Disconnect, "断开", always, has_disconnectable_session, 2, false),
+    bind(&[ch('w')], "w", Intent::CloseSession, "关闭会话", always, has_any_session, 2, false),
     bind(&[ch('I')], "I", Intent::ImportSshConfig, "导入 ~/.ssh/config", always, always, 2, false),
     bind(&[ch('C')], "C", Intent::ManageCredentials, "凭证管理", always, always, 2, false),
     bind(&[ch('[')], "[", Intent::PrevSession, "上一个会话", always, has_any_session, 2, false),
@@ -565,7 +944,11 @@ pub static TERMINAL_MODE: &[Binding] = &[
         false,
     ),
     bind(
-        &[combo(KeyCode::Char('c'), CTRL_SHIFT), combo(KeyCode::Char('c'), KeyModifiers::SUPER)],
+        &[
+            combo(KeyCode::Char('C'), CTRL_SHIFT),
+            combo(KeyCode::Char('c'), KeyModifiers::SUPER),
+            combo(KeyCode::Char('C'), KeyModifiers::SUPER),
+        ],
         "Ctrl+Shift+C",
         Intent::Copy,
         "复制",
@@ -575,7 +958,11 @@ pub static TERMINAL_MODE: &[Binding] = &[
         false,
     ),
     bind(
-        &[combo(KeyCode::Char('v'), CTRL_SHIFT), combo(KeyCode::Char('v'), KeyModifiers::SUPER)],
+        &[
+            combo(KeyCode::Char('V'), CTRL_SHIFT),
+            combo(KeyCode::Char('v'), KeyModifiers::SUPER),
+            combo(KeyCode::Char('V'), KeyModifiers::SUPER),
+        ],
         "Ctrl+Shift+V",
         Intent::Paste,
         "粘贴",
@@ -840,15 +1227,15 @@ pub fn help_context(app: &App) -> Context {
 /// 提示栏里的一条可见绑定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyBarItem {
-    pub display: &'static str,
-    pub label: &'static str,
+    pub display: String,
+    pub label: String,
     pub enabled: bool,
     pub priority: u8,
 }
 
 /// 提示栏当前可见绑定（按绑定表顺序，`hidden` 和 `shown == false` 不显示）。
 pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
-    bindings_for(context_for(app))
+    resolve_bindings(context_for(app), &app.key_overrides)
         .into_iter()
         .filter(|b| !b.hidden && (b.shown)(app))
         .map(|b| KeyBarItem {
@@ -989,12 +1376,12 @@ pub struct HelpLine {
     pub style: HelpStyle,
 }
 
-fn format_binding(b: &Binding) -> String {
+fn format_binding(b: &ResolvedBinding) -> String {
     format!("{} {}", b.display, b.label)
 }
 
 /// 把若干绑定按显示宽度打包成若干行。
-fn pack_bindings(out: &mut Vec<HelpLine>, title: &str, bindings: &[&Binding], width: usize) {
+fn pack_bindings(out: &mut Vec<HelpLine>, title: &str, bindings: &[ResolvedBinding], width: usize) {
     let width = width.max(16);
     out.push(HelpLine { text: title.to_string(), style: HelpStyle::Header });
     let mut line = String::new();
@@ -1077,7 +1464,7 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
     pack_bindings(
         &mut out,
         "全局快捷键（命令模式单键，任意焦点，无需前缀键）",
-        &GLOBAL_COMMAND.iter().collect::<Vec<_>>(),
+        &resolve_table(GLOBAL_COMMAND, &app.key_overrides),
         width,
     );
 
@@ -1090,12 +1477,12 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         Context::FilterInput => "当前上下文：过滤输入",
         _ => "当前上下文",
     };
-    let current_bindings: Vec<&Binding> = match ctx {
-        Context::CommandTerminal => COMMAND_TERMINAL_EXTRA.iter().collect(),
-        Context::CommandSidebar => COMMAND_SIDEBAR.iter().collect(),
-        Context::CommandSftp => COMMAND_SFTP.iter().collect(),
-        Context::TerminalMode => TERMINAL_MODE.iter().collect(),
-        Context::FilterInput => FILTER_INPUT.iter().collect(),
+    let current_bindings: Vec<ResolvedBinding> = match ctx {
+        Context::CommandTerminal => resolve_table(COMMAND_TERMINAL_EXTRA, &app.key_overrides),
+        Context::CommandSidebar => resolve_table(COMMAND_SIDEBAR, &app.key_overrides),
+        Context::CommandSftp => resolve_table(COMMAND_SFTP, &app.key_overrides),
+        Context::TerminalMode => resolve_table(TERMINAL_MODE, &app.key_overrides),
+        Context::FilterInput => resolve_table(FILTER_INPUT, &app.key_overrides),
         _ => Vec::new(),
     };
     pack_bindings(&mut out, ctx_title, &current_bindings, width);
@@ -1111,7 +1498,7 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         if section_ctx == ctx {
             continue;
         }
-        let refs: Vec<&Binding> = table.iter().collect();
+        let refs = resolve_table(table, &app.key_overrides);
         pack_bindings(&mut out, title, &refs, width);
     }
 
@@ -1130,7 +1517,6 @@ mod tests {
     use crate::app::{App, Focus, Mode};
     use crate::config::{AppConfig, HostConfig};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::collections::HashSet;
 
     fn app() -> App {
         let mut cfg = AppConfig::default();
@@ -1140,6 +1526,10 @@ mod tests {
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn ev(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
     }
 
@@ -1158,31 +1548,19 @@ mod tests {
             Context::ModalList,
             Context::ModalCredManager,
         ] {
-            let mut seen = HashSet::new();
-            for b in bindings_for(ctx) {
-                for spec in b.keys {
-                    let is_combo = spec
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-                    let code = if is_combo {
-                        match spec.code {
-                            KeyCode::Char(c) => format!("{}", c.to_ascii_lowercase()),
-                            other => format!("{other:?}"),
-                        }
-                    } else {
-                        match spec.code {
-                            KeyCode::Char(c) => format!("{c}"),
-                            other => format!("{other:?}"),
-                        }
-                    };
-                    let ident = format!("{:?}:{code}", spec.modifiers);
+            let bindings = bindings_for(ctx);
+            for i in 0..bindings.len() {
+                for j in (i + 1)..bindings.len() {
+                    let a = bindings[i];
+                    let b = bindings[j];
+                    if a.intent == b.intent {
+                        continue;
+                    }
+                    let hit = a.keys.iter().any(|sa| b.keys.iter().any(|sb| specs_conflict(sa, sb)));
                     assert!(
-                        seen.insert(ident.clone()),
-                        "{ctx:?} 上下文存在重复按键 {ident}（绑定 {} {} / {} {}）",
-                        b.display,
-                        b.label,
-                        b.intent as u8,
-                        b.intent as u8
+                        !hit,
+                        "{ctx:?} 上下文存在语义重复按键（绑定 {} {} / {} {}）",
+                        a.display, a.label, b.display, b.label
                     );
                 }
             }
@@ -1257,7 +1635,8 @@ mod tests {
                 if b.hidden {
                     continue;
                 }
-                let item = format_binding(b);
+                let resolved = resolve_binding(b, &a.key_overrides);
+                let item = format_binding(&resolved);
                 assert!(help.contains(&item), "{ctx:?} 帮助缺少绑定 `{item}`：\n{help}");
             }
         }
@@ -1306,5 +1685,122 @@ mod tests {
         assert!(!lower.matches(&key(KeyCode::Char('P'), KeyModifiers::NONE)));
         assert!(upper.matches(&key(KeyCode::Char('P'), KeyModifiers::NONE)));
         assert!(!upper.matches(&key(KeyCode::Char('p'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn intent_ids_are_unique_stable_and_cover_command_bindings() {
+        let mut names = HashSet::new();
+        for id in IntentId::ALL {
+            assert!(names.insert(id.as_str()), "重复 intent 名：{}", id.as_str());
+            assert_eq!(IntentId::parse(id.as_str()), Some(*id));
+            assert!(
+                id.as_str().chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "intent 名应为 snake_case：{}",
+                id.as_str()
+            );
+        }
+        for table in [GLOBAL_COMMAND, COMMAND_TERMINAL_EXTRA, COMMAND_SIDEBAR, COMMAND_SFTP] {
+            for b in table {
+                assert!(b.intent_id().is_some(), "命令模式绑定缺少 IntentId：{:?}", b.intent);
+            }
+        }
+        assert_eq!(IntentId::parse("modal_close"), None, "模态/菜单/终端 intent 不允许覆盖");
+        assert_eq!(IntentId::parse("no_such_intent"), None);
+    }
+
+    #[test]
+    fn resolve_bindings_default_matches_static_tables() {
+        let empty = KeyOverrides::new();
+        for ctx in [Context::CommandTerminal, Context::CommandSidebar, Context::CommandSftp] {
+            let resolved = resolve_bindings(ctx, &empty);
+            let statics = bindings_for(ctx);
+            assert_eq!(resolved.len(), statics.len());
+            for (r, b) in resolved.iter().zip(statics.iter()) {
+                assert_eq!(r.intent, b.intent);
+                assert_eq!(r.keys, b.keys.to_vec());
+                assert_eq!(r.display, b.display);
+                assert_eq!(r.label, b.label);
+                assert_eq!(r.priority, b.priority);
+                assert_eq!(r.hidden, b.hidden);
+            }
+        }
+    }
+
+    #[test]
+    fn overrides_replace_all_aliases_in_keybar_help_and_matching() {
+        let mut a = app();
+        a.focus = Focus::Terminal;
+        let chord = KeyChord::parse("n").unwrap();
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::ScrollLineDown, chord);
+        a.key_overrides = ov.clone();
+
+        let resolved = resolve_bindings(Context::CommandTerminal, &ov);
+        let b = resolved.iter().find(|b| b.intent == Intent::ScrollLineDown).unwrap();
+        assert_eq!(b.keys, vec![chord.to_spec()], "多别名绑定应被单键替换全部默认别名");
+        assert_eq!(b.display, "n");
+        assert_eq!(b.label, "向下回滚");
+        assert!(b.matches(&ev(KeyCode::Char('n'), KeyModifiers::NONE)));
+        assert!(!b.matches(&ev(KeyCode::Char('j'), KeyModifiers::NONE)));
+        assert!(!b.matches(&ev(KeyCode::Down, KeyModifiers::NONE)));
+
+        let items = key_bar_items(&a);
+        assert!(items.iter().any(|i| i.display == "n" && i.label == "向下回滚"), "{items:?}");
+        assert!(!items.iter().any(|i| i.display == "j/↓" && i.label == "向下回滚"));
+        let help = help_lines(&a, 100).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(help.contains("n 向下回滚"), "帮助应使用解析后的覆盖绑定：\n{help}");
+        assert!(validate_overrides(&ov).is_empty(), "n 未与默认绑定冲突");
+    }
+
+    #[test]
+    fn override_conflicts_detected_against_defaults_and_other_overrides() {
+        // Help 覆盖为 r：在 SFTP 上下文与默认 SftpRename(r) 撞键。
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::Help, KeyChord::parse("r").unwrap());
+        let conflicts = find_binding_conflicts(Context::CommandSftp, &ov);
+        assert!(
+            conflicts.iter().any(|c| c.intent == IntentId::Help
+                && c.other_intent.is_none()
+                && c.message.contains("重命名")),
+            "{conflicts:?}"
+        );
+        assert!(find_binding_conflicts(Context::CommandTerminal, &ov).is_empty(), "终端上下文 r 未占用");
+        assert!(validate_overrides(&ov).iter().any(|c| c.context == Context::CommandSftp));
+
+        // 两个 override 撞键。
+        let mut ov2 = KeyOverrides::new();
+        ov2.insert(IntentId::Help, KeyChord::parse("x").unwrap());
+        ov2.insert(IntentId::Quit, KeyChord::parse("x").unwrap());
+        let c = find_binding_conflicts(Context::CommandTerminal, &ov2);
+        assert!(c.iter().any(|c| c.other_intent.is_some()), "{c:?}");
+
+        // 覆盖回自己的默认键不算冲突。
+        let mut ov3 = KeyOverrides::new();
+        ov3.insert(IntentId::Help, KeyChord::parse("?").unwrap());
+        assert!(validate_overrides(&ov3).is_empty());
+
+        // 大小写敏感：Quit 改成大写 R 与默认 Reconnect(R) 冲突；小写 r 在终端上下文不冲突。
+        let mut ov4 = KeyOverrides::new();
+        ov4.insert(IntentId::Quit, KeyChord::parse("R").unwrap());
+        assert!(!validate_overrides(&ov4).is_empty());
+        let mut ov5 = KeyOverrides::new();
+        ov5.insert(IntentId::Quit, KeyChord::parse("r").unwrap());
+        assert!(!validate_overrides(&ov5).iter().any(|c| c.context == Context::CommandTerminal));
+    }
+
+    #[test]
+    fn static_uppercase_bindings_use_canonical_chords_and_clipboard_matches_both_forms() {
+        let reconnect = GLOBAL_COMMAND.iter().find(|b| b.intent == Intent::Reconnect).unwrap();
+        assert_eq!(reconnect.keys, &[crate::keybind::KeySpec::parse("R").unwrap()]);
+        assert_eq!(reconnect.keys, &[crate::keybind::KeySpec::upper('R')]);
+        assert!(reconnect.matches(&ev(KeyCode::Char('R'), KeyModifiers::NONE)));
+        assert!(reconnect.matches(&ev(KeyCode::Char('r'), KeyModifiers::SHIFT)));
+        assert!(!reconnect.matches(&ev(KeyCode::Char('r'), KeyModifiers::NONE)));
+
+        let copy = TERMINAL_MODE.iter().find(|b| b.intent == Intent::Copy).unwrap();
+        assert!(copy.matches(&ev(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert!(copy.matches(&ev(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert!(!copy.matches(&ev(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(copy.matches(&ev(KeyCode::Char('c'), KeyModifiers::SUPER)));
     }
 }
