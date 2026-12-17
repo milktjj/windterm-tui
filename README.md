@@ -32,6 +32,17 @@
 
 ## 1. 安装与构建
 
+### 通过 Homebrew 安装（macOS）
+
+macOS 可通过 Homebrew tap 安装（把 `OWNER` 替换为实际 GitHub 用户名/组织）：
+
+```bash
+brew tap OWNER/tap
+brew install wtui
+```
+
+安装后运行 `wtui` 即可（源码构建方式同样可行，见下文）。
+
 ### 依赖
 
 | 依赖 | 版本 | 说明 |
