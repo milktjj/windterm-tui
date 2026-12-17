@@ -22,6 +22,7 @@ pub mod transfer;
 pub mod ui;
 pub mod url;
 pub mod vault;
+pub mod windterm;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
