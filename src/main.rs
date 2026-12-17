@@ -19,6 +19,7 @@ use windterm_tui::app::{
     Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostEditorModal, Modal,
     SftpEvent, StatusKind, TextInputModal, TextTarget,
 };
+use windterm_tui::cli::{self, Cli};
 use windterm_tui::config::AppConfig;
 use windterm_tui::forward::ForwardsFile;
 use windterm_tui::prompt;
@@ -31,33 +32,41 @@ use windterm_tui::ui;
 use windterm_tui::vault::Vault;
 use zeroize::Zeroizing;
 
-/// 类 WindTerm 的 TUI SSH 客户端。
-#[derive(Parser, Debug)]
-#[command(name = "wtui", version, about, long_about = None)]
-struct Cli {
-    /// 使用指定的配置文件（默认 ~/.config/windterm-tui/config.toml）。
-    #[arg(long, value_name = "PATH")]
-    config: Option<PathBuf>,
-
-    /// 使用指定的凭据库文件（默认 ~/.config/windterm-tui/vault.bin）。
-    #[arg(long, value_name = "PATH")]
-    vault: Option<PathBuf>,
-
-    /// 不使用凭据库，也不提示主密码。
-    #[arg(long)]
-    no_vault: bool,
-
-    /// 打开调试日志（写到 stderr）。
-    #[arg(long)]
-    verbose: bool,
-}
-
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> std::process::ExitCode {
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            return match e.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    let _ = e.print();
+                    std::process::ExitCode::SUCCESS
+                }
+                _ => {
+                    eprintln!("wtui: 命令行参数错误：{}", e.to_string().trim());
+                    std::process::ExitCode::from(cli::EXIT_LOCAL_ERROR)
+                }
+            };
+        }
+    };
     if cli.verbose {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     }
+    if let Some(command) = cli.command.take() {
+        let code = cli::execute(&cli, command);
+        return std::process::ExitCode::from(code);
+    }
+    match run_tui(&cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
 
+/// 无子命令：运行现有 TUI。
+fn run_tui(cli: &Cli) -> Result<()> {
     let paths = windterm_tui::resolve_paths(cli.config.as_deref(), cli.vault.as_deref())?;
     let cfg_path = paths.config.clone();
     let vault_file = paths.vault.clone();

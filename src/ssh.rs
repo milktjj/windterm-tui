@@ -1462,6 +1462,48 @@ where
     open_shell_session(handle, host, &ctx).await
 }
 
+/// CLI 无头连接结果：完成 SSH 握手与认证，返回传输句柄（不打开 shell / PTY）。
+///
+/// 调用方可在 `handle` 上打开 exec 通道、SFTP 子系统或本地/远程端口转发。
+/// Drop 时取消底层传输流并关闭跳板机连接。
+pub struct HeadlessConnection {
+    pub handle: Arc<Mutex<Handle<ClientHandler>>>,
+    pub host: HostConfig,
+    pub cancel: CancelHandle,
+    /// 跳板机句柄（随连接存活；Drop 时取消整条链路）。
+    jump: Option<JumpHandle>,
+}
+
+impl std::fmt::Debug for HeadlessConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessConnection")
+            .field("host", &self.host.name)
+            .field("has_jump", &self.jump.is_some())
+            .finish()
+    }
+}
+
+impl HeadlessConnection {
+    /// 是否经由跳板机连接。
+    pub fn has_jump(&self) -> bool {
+        self.jump.is_some()
+    }
+}
+
+impl Drop for HeadlessConnection {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.jump.take();
+    }
+}
+
+/// 内部连接结果：打开 shell 的 TUI 会话，或无头传输句柄（CLI）。
+#[allow(clippy::large_enum_variant)]
+enum Connected {
+    Session(SshSession),
+    Headless { handle: Arc<Mutex<Handle<ClientHandler>>>, jump: Option<JumpHandle> },
+}
+
 async fn open_jump_channel(
     jump_handle: &Arc<Mutex<Handle<ClientHandler>>>,
     target: &HostConfig,
@@ -1519,6 +1561,36 @@ pub async fn connect_with_options_in_registry(
     opts: ConnectOptions,
     target_registry: Option<Arc<StdMutex<ForwardRegistry>>>,
 ) -> Result<SshSession, SshFailure> {
+    match connect_internal(req, opts, target_registry, true).await? {
+        Connected::Session(session) => Ok(session),
+        Connected::Headless { .. } => Err(SshFailure::Other("内部错误：shell 连接未返回会话".to_string())),
+    }
+}
+
+/// 无头连接（CLI 使用）：完成 SSH 握手与认证，但不打开 shell / PTY。
+///
+/// 返回的 [`HeadlessConnection`] 持有目标主机与跳板机的传输句柄，
+/// 可在其上打开 exec 通道、SFTP 子系统或端口转发；Drop 时取消传输。
+pub async fn establish_headless(
+    req: ConnectRequest,
+    mut opts: ConnectOptions,
+    target_registry: Option<Arc<StdMutex<ForwardRegistry>>>,
+) -> Result<HeadlessConnection, SshFailure> {
+    let host = req.host.clone();
+    let cancel = opts.cancel.clone().unwrap_or_default();
+    opts.cancel = Some(cancel.clone());
+    match connect_internal(req, opts, target_registry, false).await? {
+        Connected::Headless { handle, jump } => Ok(HeadlessConnection { handle, host, cancel, jump }),
+        Connected::Session(_) => Err(SshFailure::Other("内部错误：无头连接不应打开 shell".to_string())),
+    }
+}
+
+async fn connect_internal(
+    req: ConnectRequest,
+    opts: ConnectOptions,
+    target_registry: Option<Arc<StdMutex<ForwardRegistry>>>,
+    open_shell: bool,
+) -> Result<Connected, SshFailure> {
     let target_registry = target_registry.unwrap_or_else(|| Arc::new(StdMutex::new(ForwardRegistry::new())));
     let jump_registry = Arc::new(StdMutex::new(ForwardRegistry::new()));
     let host = req.host.clone();
@@ -1550,7 +1622,8 @@ pub async fn connect_with_options_in_registry(
             connect_timeout: opts.connect_timeout,
         };
 
-        if let Some(jump) = req.jump.as_ref() {
+        // 建立目标这一跳的传输握手（跳板机存在时先连跳板机并打开 direct-tcpip 通道）。
+        let (target_handle, jump_handle) = if let Some(jump) = req.jump.as_ref() {
             if jump.host.id == host.id {
                 return Err(SshFailure::Other("跳板机不能引用自身（循环）".into()));
             }
@@ -1607,11 +1680,14 @@ pub async fn connect_with_options_in_registry(
                 armed.clone(),
             );
             let ctx = make_target_ctx(shared.clone());
-            let mut session = connect_over_stream(target_stream, &host, handler, config, ctx).await?;
-            session.jump = Some(JumpHandle { handle: jump_handle, cancel: cancel.clone() });
-            armed_jump.store(true, Ordering::SeqCst);
-            armed.store(true, Ordering::SeqCst);
-            Ok::<SshSession, SshFailure>(session)
+            let target = establish_handle(target_stream, &host, handler, config, &ctx).await?;
+            if open_shell {
+                let mut session = open_shell_session(target, &host, &ctx).await?;
+                session.jump = Some(JumpHandle { handle: jump_handle.clone(), cancel: cancel.clone() });
+                (EitherHandle::Session(session), None)
+            } else {
+                (EitherHandle::Raw(Arc::new(Mutex::new(target))), Some(jump_handle))
+            }
         } else {
             // TCP 直连或经代理（带连接超时与取消；有跳板机时忽略目标代理设置）。
             let ctx = make_target_ctx(shared.clone());
@@ -1627,9 +1703,23 @@ pub async fn connect_with_options_in_registry(
                 terminator.clone(),
                 armed.clone(),
             );
-            let session = connect_over_stream(tcp, &host, handler, config, ctx).await?;
-            armed.store(true, Ordering::SeqCst);
-            Ok::<SshSession, SshFailure>(session)
+            let target = establish_handle(tcp, &host, handler, config, &ctx).await?;
+            if open_shell {
+                let session = open_shell_session(target, &host, &ctx).await?;
+                (EitherHandle::Session(session), None)
+            } else {
+                (EitherHandle::Raw(Arc::new(Mutex::new(target))), None)
+            }
+        };
+
+        armed_jump.store(true, Ordering::SeqCst);
+        armed.store(true, Ordering::SeqCst);
+        match target_handle {
+            EitherHandle::Session(session) => Ok(Connected::Session(session)),
+            EitherHandle::Raw(handle) => {
+                let jump = jump_handle.map(|h| JumpHandle { handle: h, cancel: cancel.clone() });
+                Ok(Connected::Headless { handle, jump })
+            }
         }
     }
     .await;
@@ -1639,6 +1729,12 @@ pub async fn connect_with_options_in_registry(
         terminator.fire(failure.clone());
     }
     result
+}
+
+#[allow(clippy::large_enum_variant)]
+enum EitherHandle {
+    Session(SshSession),
+    Raw(Arc<Mutex<Handle<ClientHandler>>>),
 }
 
 /// 连接到远端并打开一个带 PTY 的 shell（兼容测试/调用方的简化入口）。
