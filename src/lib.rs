@@ -8,11 +8,13 @@ pub mod keys;
 pub mod menu;
 pub mod prompt;
 pub mod proxy;
+pub mod scrolling;
 pub mod session;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;
 pub mod term;
+pub mod transfer;
 pub mod ui;
 pub mod vault;
 

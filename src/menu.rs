@@ -123,7 +123,7 @@ const HOST_CONTEXT_ITEMS: &[MenuItemDef] = &[
 
 const SFTP_CONTEXT_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "下载", command: MenuCommand::SftpDownload },
-    MenuItemDef { label: "上传（输入路径）", command: MenuCommand::SftpUpload },
+    MenuItemDef { label: "上传（本地文件…）", command: MenuCommand::SftpUpload },
     MenuItemDef { label: "重命名", command: MenuCommand::SftpRename },
     MenuItemDef { label: "删除（确认）", command: MenuCommand::SftpRemove },
     MenuItemDef { label: "新建目录", command: MenuCommand::SftpMkdir },

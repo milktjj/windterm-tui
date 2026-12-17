@@ -16,15 +16,19 @@
 use ratatui::layout::{Alignment, Constraint, Direction, Layout as RLayout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout, SessionChipHit};
+use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout, SessionChipHit, SftpRuntime};
 use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
+use crate::scrolling::ScrollWindow;
 use crate::session::{SessionRecord, SessionState};
 use crate::term::CursorShape;
+
+/// 模态框列表一次最多显示的行数（超出使用 ScrollWindow 滚动窗口）。
+const MODAL_LIST_CAP: usize = 8;
 
 /// 计算布局。
 pub fn compute_layout(area: Rect, app: &App) -> Layout {
@@ -95,7 +99,11 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout.sidebar = sidebar;
 
     // SFTP 面板占据终端区下方。
-    let (terminal_area, sftp_area) = if app.sftp_visible && app.active_sftp_allowed() && main.height > 10 {
+    let (terminal_area, sftp_area) = if app.sftp_visible
+        && app.active_sftp_allowed()
+        && app.active_sftp().is_some()
+        && main.height > 10
+    {
         let sftp_height = (main.height / 3).clamp(6, 16);
         let term = Rect { x: main.x, y: main.y, width: main.width, height: main.height - sftp_height };
         let sp =
@@ -107,32 +115,43 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout.terminal = terminal_area;
     layout.sftp = sftp_area;
 
-    // 主机列表每一项的位置（Block 边框内，每项 1 行；过滤后只记录可见项，仍映射原始下标）。
+    // 主机列表每一项的位置（Block 边框内，每项 1 行；滚动窗口内可见行 → 过滤后原始下标）。
     if let Some(sb) = sidebar {
-        let list_y = sb.y + 1;
-        let item_x = sb.x + 1;
-        let item_w = sb.width.saturating_sub(2);
-        for (row_i, orig_idx) in app.filtered_host_indices().into_iter().enumerate() {
-            let y = list_y + row_i as u16;
-            if y + 1 >= sb.y + sb.height {
-                break;
+        let inner_h = sb.height.saturating_sub(2) as usize;
+        let visible = app.filtered_host_indices();
+        if inner_h > 0 && !visible.is_empty() {
+            let selected_pos = visible.iter().position(|&i| i == app.selected_host).unwrap_or(0);
+            let win = ScrollWindow::new(visible.len(), inner_h, selected_pos);
+            let list_y = sb.y + 1;
+            let item_x = sb.x + 1;
+            let item_w = sb.width.saturating_sub(2);
+            for (row_i, pos) in win.visible_range().enumerate() {
+                let orig_idx = visible[pos];
+                layout.host_rows.push((Rect::new(item_x, list_y + row_i as u16, item_w, 1), orig_idx));
             }
-            layout.host_rows.push((Rect::new(item_x, y, item_w, 1), orig_idx));
         }
     }
 
-    // SFTP 列表每一项的位置（同样映射过滤后的原始条目下标）。
+    // SFTP 列表每一项的位置（滚动窗口内的可见行 → 过滤后的原始条目下标）。
     if let Some(sp) = sftp_area {
-        let list_y = sp.y + 1;
-        let item_x = sp.x + 1;
-        let item_w = sp.width.saturating_sub(2);
-        if app.sftp.is_some() {
-            for (row_i, orig_idx) in app.filtered_sftp_indices().into_iter().enumerate() {
-                let y = list_y + row_i as u16;
-                if y + 1 >= sp.y + sp.height {
-                    break;
+        if let Some(rt) = app.active_sftp() {
+            let inner = Rect {
+                x: sp.x + 1,
+                y: sp.y + 1,
+                width: sp.width.saturating_sub(2),
+                height: sp.height.saturating_sub(2),
+            };
+            let list_area = sftp_list_area(inner, rt);
+            let visible = app.filtered_sftp_indices();
+            if list_area.width > 0 && list_area.height > 0 && !visible.is_empty() {
+                let selected_pos = visible.iter().position(|&i| i == rt.selected).unwrap_or(0);
+                let win = ScrollWindow::new(visible.len(), list_area.height as usize, selected_pos);
+                for (row_i, pos) in win.visible_range().enumerate() {
+                    let idx = visible[pos];
+                    layout
+                        .sftp_rows
+                        .push((Rect::new(list_area.x, list_area.y + row_i as u16, list_area.width, 1), idx));
                 }
-                layout.sftp_rows.push((Rect::new(item_x, y, item_w, 1), orig_idx));
             }
         }
     }
@@ -546,13 +565,20 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Sidebar;
     let visible = app.filtered_host_indices();
+    let selected_pos = visible.iter().position(|&i| i == app.selected_host).unwrap_or(0);
+    let win = ScrollWindow::new(visible.len(), area.height.saturating_sub(2) as usize, selected_pos);
     let filter_info = if app.sidebar_filter.is_filtering() || app.sidebar_filter.active {
         let q = if app.sidebar_filter.query.is_empty() { "_" } else { app.sidebar_filter.query.as_str() };
         format!(" 过滤: {q} ({}/{})", visible.len(), app.hosts.len())
     } else {
         String::new()
     };
-    let title = if focused { format!(" ▶ 主机{filter_info} ") } else { format!(" 主机{filter_info} ") };
+    let pos_info = format!(" [{}]", win.position_label(selected_pos));
+    let title = if focused {
+        format!(" ▶ 主机{filter_info}{pos_info} ")
+    } else {
+        format!(" 主机{filter_info}{pos_info} ")
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }))
@@ -573,9 +599,10 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let items: Vec<ListItem> = visible
-        .iter()
-        .map(|&i| {
+    let items: Vec<ListItem> = win
+        .visible_range()
+        .map(|pos| {
+            let i = visible[pos];
             let h = &app.hosts[i];
             let connected = app.session_of_host(&h.id).is_some();
             let marker = if connected { "● " } else { "○ " };
@@ -596,32 +623,59 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let list = List::new(items).highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
-    let mut state = ListState::default();
-    if let Some(pos) = visible.iter().position(|&i| i == app.selected_host) {
-        state.select(Some(pos));
+    let list = List::new(items);
+    frame.render_widget(list, inner);
+}
+
+/// SFTP 面板底部进度/队列行文本。
+fn sftp_footer_text(rt: &SftpRuntime) -> Option<String> {
+    if let Some(progress) = rt.progress_text() {
+        if rt.queue.is_empty() {
+            return Some(progress);
+        }
+        return Some(format!("{progress}  （队列 {}）", rt.queue.len()));
     }
-    frame.render_stateful_widget(list, inner, &mut state);
+    if !rt.queue.is_empty() {
+        return Some(format!("队列中 {} 个传输任务", rt.queue.len()));
+    }
+    if rt.pending_plan.is_some() && !rt.active.is_some() {
+        return Some("等待覆盖确认…".to_string());
+    }
+    None
+}
+
+/// SFTP 面板列表区域（扣除顶部消息行与底部进度行）。
+fn sftp_list_area(inner: Rect, rt: &SftpRuntime) -> Rect {
+    let top = u16::from(rt.message.is_some());
+    let bottom = u16::from(sftp_footer_text(rt).is_some());
+    if inner.height <= top + bottom {
+        return Rect { x: inner.x, y: inner.y + top.min(inner.height), width: inner.width, height: 0 };
+    }
+    Rect { x: inner.x, y: inner.y + top, width: inner.width, height: inner.height - top - bottom }
 }
 
 /// 绘制 SFTP 面板。
 fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
-    let panel = match &app.sftp {
-        Some(p) => p,
-        None => return,
+    let Some(rt) = app.active_sftp() else {
+        return;
     };
     let focused = app.focus == Focus::Sftp;
     let visible = app.filtered_sftp_indices();
-    let filter_info = if app.sftp_filter.is_filtering() || app.sftp_filter.active {
-        let q = if app.sftp_filter.query.is_empty() { "_" } else { app.sftp_filter.query.as_str() };
-        format!(" 过滤: {q} ({}/{})", visible.len(), panel.entries.len())
+    let filter_info = if rt.filter.is_filtering() || rt.filter.active {
+        let q = if rt.filter.query.is_empty() { "_" } else { rt.filter.query.as_str() };
+        format!(" 过滤: {q} ({}/{})", visible.len(), rt.entries.len())
     } else {
         String::new()
     };
+    let selected_pos = visible.iter().position(|&i| i == rt.selected);
+    let pos_label = match selected_pos {
+        Some(p) if !visible.is_empty() => format!(" [{}/{}]", p + 1, visible.len()),
+        _ => " [0/0]".to_string(),
+    };
     let title = if focused {
-        format!(" ▶ SFTP {}{filter_info} ", panel.cwd)
+        format!(" ▶ SFTP {}{filter_info}{pos_label} ", rt.cwd)
     } else {
-        format!(" SFTP {}{filter_info} ", panel.cwd)
+        format!(" SFTP {}{filter_info}{pos_label} ", rt.cwd)
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -630,38 +684,59 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if let Some(msg) = &panel.message {
-        frame.render_widget(Paragraph::new(msg.clone()).style(Style::default().fg(Color::Yellow)), inner);
-        return;
+    if let Some(msg) = &rt.message {
+        if inner.height > 0 {
+            let msg_area = Rect::new(inner.x, inner.y, inner.width, 1);
+            frame.render_widget(
+                Paragraph::new(msg.clone()).style(Style::default().fg(Color::Yellow)),
+                msg_area,
+            );
+        }
+    }
+    let list_area = sftp_list_area(inner, rt);
+    let footer = sftp_footer_text(rt);
+    if let Some(footer) = footer {
+        if inner.height > 0 {
+            let y = inner.y + inner.height - 1;
+            let footer_area = Rect::new(inner.x, y, inner.width, 1);
+            frame
+                .render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Yellow)), footer_area);
+        }
     }
 
-    if panel.entries.is_empty() {
-        frame.render_widget(Paragraph::new("（空目录）").style(Style::default().fg(Color::DarkGray)), inner);
+    if list_area.height == 0 || list_area.width == 0 {
+        return;
+    }
+    if rt.entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new("（空目录）").style(Style::default().fg(Color::DarkGray)),
+            list_area,
+        );
         return;
     }
     if visible.is_empty() {
-        frame.render_widget(Paragraph::new("无匹配项").style(Style::default().fg(Color::DarkGray)), inner);
+        frame
+            .render_widget(Paragraph::new("无匹配项").style(Style::default().fg(Color::DarkGray)), list_area);
         return;
     }
-
-    let items: Vec<ListItem> = visible
-        .iter()
-        .map(|&i| {
-            let e = &panel.entries[i];
-            let icon = if e.is_dir { "📁" } else { "📄" };
-            let size = if e.is_dir { String::new() } else { format!("  {}", e.size) };
-            ListItem::new(Line::from(vec![
-                Span::raw(format!("{icon} {}", e.name)),
-                Span::styled(size, Style::default().fg(Color::DarkGray)),
-            ]))
-        })
-        .collect();
-    let list = List::new(items).highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
-    let mut state = ListState::default();
-    if let Some(pos) = visible.iter().position(|&i| i == panel.selected) {
-        state.select(Some(pos));
+    let win = ScrollWindow::new(visible.len(), list_area.height as usize, selected_pos.unwrap_or(0));
+    for (row_i, pos) in win.visible_range().enumerate() {
+        let idx = visible[pos];
+        let e = &rt.entries[idx];
+        let icon = if e.is_dir { "📁" } else { "📄" };
+        let size = if e.is_dir { String::new() } else { format!("  {}", e.size) };
+        let line = Line::from(vec![
+            Span::raw(format!("{icon} {}", e.name)),
+            Span::styled(size, Style::default().fg(Color::DarkGray)),
+        ]);
+        let style = if idx == rt.selected {
+            Style::default().bg(Color::Blue).fg(Color::White)
+        } else {
+            Style::default()
+        };
+        let row_rect = Rect::new(list_area.x, list_area.y + row_i as u16, list_area.width, 1);
+        frame.render_widget(Paragraph::new(line).style(style), row_rect);
     }
-    frame.render_stateful_widget(list, inner, &mut state);
 }
 
 /// 快捷键提示栏统一背景色（略亮于状态栏的同色系）。
@@ -722,10 +797,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     };
     let active_id = app.active_session().map(|s| s.id);
     let cwd = app
-        .sftp
-        .as_ref()
-        .filter(|p| active_id.is_none_or(|id| p.session == id) && app.active_sftp_allowed())
-        .map(|p| p.cwd.clone())
+        .active_sftp()
+        .filter(|rt| active_id.is_none_or(|id| rt.session_id == id) && app.active_sftp_allowed())
+        .map(|rt| if rt.cwd.is_empty() { "-".to_string() } else { rt.cwd.clone() })
         .unwrap_or_else(|| "-".to_string());
     let focus = match app.focus {
         Focus::Terminal => "终端",
@@ -875,11 +949,13 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         ),
         Modal::Credentials(c) => {
             let mut lines = Vec::new();
-            for (i, item) in c.items.iter().enumerate() {
+            let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let item = &c.items[i];
                 let marker = if i == c.selected { "▶ " } else { "  " };
                 lines.push(Line::from(format!("{marker}{}", item.label)));
             }
-            if lines.is_empty() {
+            if c.items.is_empty() {
                 lines.push(Line::from("（凭据库为空）"));
             }
             lines.push(Line::from(""));
@@ -888,7 +964,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 Style::default().fg(Color::DarkGray),
             )));
             buttons.push(("取消", ModalButton::Cancel));
-            (format!(" {} ", c.title), lines)
+            (format!(" {} [{}] ", c.title, win.position_label(c.selected)), lines)
         }
         Modal::HostEditor(h) => {
             let mut lines = Vec::new();
@@ -926,7 +1002,9 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         }
         Modal::CredentialManager(m) => {
             let mut lines = Vec::new();
-            for (i, row) in m.entries.iter().enumerate() {
+            let win = ScrollWindow::new(m.entries.len(), MODAL_LIST_CAP, m.selected);
+            for i in win.visible_range() {
+                let row = &m.entries[i];
                 let marker = if i == m.selected { "▶ " } else { "  " };
                 let username =
                     if row.username.trim().is_empty() { "（无）" } else { row.username.as_str() };
@@ -976,7 +1054,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 buttons.push(("删除", ModalButton::Delete));
                 buttons.push(("关闭", ModalButton::Close));
             }
-            (" 凭证管理 ".to_string(), lines)
+            (format!(" 凭证管理 [{}] ", win.position_label(m.selected)), lines)
         }
         Modal::CredentialEditor(e) => {
             let mut lines = Vec::new();
@@ -1020,9 +1098,14 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         }
         Modal::CredentialChooser(c) => {
             let mut lines = Vec::new();
-            for (i, item) in c.items.iter().enumerate() {
+            let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let item = &c.items[i];
                 let marker = if i == c.selected { "▶ " } else { "  " };
                 lines.push(Line::from(format!("{marker}{}", item.label)));
+            }
+            if c.items.is_empty() {
+                lines.push(Line::from("（暂无凭证）"));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1030,13 +1113,18 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 Style::default().fg(Color::DarkGray),
             )));
             buttons.push(("取消", ModalButton::Cancel));
-            (" 选择凭证 ".to_string(), lines)
+            (format!(" 选择凭证 [{}] ", win.position_label(c.selected)), lines)
         }
         Modal::JumpChooser(c) => {
             let mut lines = Vec::new();
-            for (i, item) in c.items.iter().enumerate() {
+            let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let item = &c.items[i];
                 let marker = if i == c.selected { "▶ " } else { "  " };
                 lines.push(Line::from(format!("{marker}{}", item.label)));
+            }
+            if c.items.is_empty() {
+                lines.push(Line::from("（无主机可选）"));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1044,7 +1132,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 Style::default().fg(Color::DarkGray),
             )));
             buttons.push(("取消", ModalButton::Cancel));
-            (" 选择跳板机 ".to_string(), lines)
+            (format!(" 选择跳板机 [{}] ", win.position_label(c.selected)), lines)
         }
         Modal::ProxyAuth(p) => {
             let mut lines = vec![
@@ -1094,7 +1182,9 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         }
         Modal::PortForward(m) => {
             let mut lines = Vec::new();
-            for (i, rule) in app.forwards.rules.iter().enumerate() {
+            let win = ScrollWindow::new(app.forwards.rules.len(), MODAL_LIST_CAP, m.selected);
+            for i in win.visible_range() {
+                let rule = &app.forwards.rules[i];
                 let marker = if i == m.selected { "▶ " } else { "  " };
                 let style = if i == m.selected {
                     Style::default().fg(Color::Cyan)
@@ -1140,7 +1230,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("删除", ModalButton::Delete));
             buttons.push(("启停", ModalButton::Toggle));
             buttons.push(("关闭", ModalButton::Close));
-            (" 端口转发管理 ".to_string(), lines)
+            (format!(" 端口转发管理 [{}] ", win.position_label(m.selected)), lines)
         }
         Modal::PortForwardEditor(e) => {
             let mut lines = Vec::new();
@@ -1190,7 +1280,9 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         }
         Modal::ForwardHostChooser(c) => {
             let mut lines = Vec::new();
-            for (i, host) in app.hosts.iter().enumerate() {
+            let win = ScrollWindow::new(app.hosts.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let host = &app.hosts[i];
                 let marker = if i == c.selected { "▶ " } else { "  " };
                 let style = if i == c.selected {
                     Style::default().fg(Color::Cyan)
@@ -1208,7 +1300,112 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 Style::default().fg(Color::DarkGray),
             )));
             buttons.push(("取消", ModalButton::Cancel));
-            (" 选择主机 ".to_string(), lines)
+            (format!(" 选择主机 [{}] ", win.position_label(c.selected)), lines)
+        }
+        Modal::OverwriteConfirm(m) => {
+            let mut lines = Vec::new();
+            lines.push(Line::from(Span::styled(
+                m.message.clone(),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )));
+            let max_files = MODAL_LIST_CAP;
+            for (i, name) in m.files.iter().take(max_files).enumerate() {
+                lines.push(Line::from(format!("  {}. {}", i + 1, name)));
+            }
+            if m.files.len() > max_files {
+                lines.push(Line::from(Span::styled(
+                    format!("  … 另有 {} 个文件", m.files.len() - max_files),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Enter/y 覆盖当前  a 全部覆盖  p 跳过当前  s 全部跳过  Esc/n 取消",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("覆盖", ModalButton::Confirm));
+            buttons.push(("全部覆盖", ModalButton::OverwriteAll));
+            buttons.push(("跳过", ModalButton::Skip));
+            buttons.push(("全部跳过", ModalButton::SkipAll));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 覆盖确认 ".to_string(), lines)
+        }
+        Modal::LocalBrowser(lb) => {
+            let mut lines = Vec::new();
+            let visible = lb.filtered_indices();
+            let selected_pos = visible.iter().position(|&i| i == lb.selected).unwrap_or(0);
+            let win = ScrollWindow::new(visible.len(), MODAL_LIST_CAP, selected_pos);
+            // 第 0 行：路径栏（可点击进入路径编辑，布局映射为 usize::MAX）。
+            let path_line = if lb.path_editing {
+                format!("路径: {}█", lb.path_input)
+            } else {
+                format!("路径: {}（p 或点击可编辑）", lb.cwd.display())
+            };
+            lines.push(Line::from(Span::styled(path_line, Style::default().fg(Color::Yellow))));
+            // 第 1 行：过滤 / 隐藏文件状态。
+            let filter_text = if lb.filter.active || !lb.filter.query.is_empty() {
+                let q = if lb.filter.query.is_empty() { "_" } else { lb.filter.query.as_str() };
+                format!("过滤: {q} ({}/{})", visible.len(), lb.entries.len())
+            } else {
+                format!(
+                    "隐藏文件: {}  条目: {}",
+                    if lb.show_hidden { "显示" } else { "隐藏" },
+                    lb.entries.len()
+                )
+            };
+            lines.push(Line::from(Span::styled(filter_text, Style::default().fg(Color::DarkGray))));
+            // 第 2 行：空行；从第 3 行开始为可见条目行。
+            lines.push(Line::from(""));
+            for (row_i, pos) in win.visible_range().enumerate() {
+                let idx = visible[pos];
+                let e = &lb.entries[idx];
+                let marker = if idx == lb.selected { "▶ " } else { "  " };
+                let style = if idx == lb.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let kind = if e.is_symlink {
+                    "链接"
+                } else if e.is_dir {
+                    "目录"
+                } else {
+                    ""
+                };
+                let size = if e.is_dir { String::new() } else { format!("  {}B", e.size) };
+                let kind_suffix = if kind.is_empty() { String::new() } else { format!("  [{kind}]") };
+                lines.push(Line::from(Span::styled(format!("{marker}{}{kind_suffix}{size}", e.name), style)));
+                let _ = row_i;
+            }
+            if visible.is_empty() {
+                lines.push(Line::from("（无匹配条目）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &lb.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            if let Some(notice) = &lb.notice {
+                lines.push(Line::from(Span::styled(
+                    format!("提示：{notice}"),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            let hint = if lb.path_editing {
+                "路径编辑中：Enter 确认  Esc 取消输入"
+            } else if lb.filter.active {
+                "过滤中：输入过滤词  Enter 确认  Esc 清除过滤"
+            } else {
+                "j/k 选择  Enter 进入目录/上传文件  Space 上传选中  Bksp/. 上级  h 隐藏  / 过滤  p 路径  Esc 关闭"
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))));
+            buttons.push((if lb.path_editing { "确定" } else { "上传" }, ModalButton::Confirm));
+            buttons.push((if lb.path_editing { "取消编辑" } else { "上级" }, ModalButton::Parent));
+            buttons.push(("隐藏文件", ModalButton::ToggleHidden));
+            buttons.push(("关闭", ModalButton::Cancel));
+            (format!(" 选择本地文件 [{}] → {} ", win.position_label(selected_pos), lb.remote_dir), lines)
         }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
@@ -1314,11 +1511,12 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         }
         match modal {
             Modal::Credentials(c) => {
-                for i in 0..c.items.len() {
-                    if i as u16 >= content_height {
+                let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
                         break;
                     }
-                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             Modal::HostEditor(_) => {
@@ -1330,11 +1528,12 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 }
             }
             Modal::CredentialManager(m) => {
-                for i in 0..m.entries.len() {
-                    if i as u16 >= content_height {
+                let win = ScrollWindow::new(m.entries.len(), MODAL_LIST_CAP, m.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
                         break;
                     }
-                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             Modal::CredentialEditor(e) => {
@@ -1346,19 +1545,21 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 }
             }
             Modal::CredentialChooser(c) => {
-                for i in 0..c.items.len() {
-                    if i as u16 >= content_height {
+                let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
                         break;
                     }
-                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             Modal::JumpChooser(c) => {
-                for i in 0..c.items.len() {
-                    if i as u16 >= content_height {
+                let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
                         break;
                     }
-                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             Modal::ProxyAuth(_) => {
@@ -1369,12 +1570,13 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                     }
                 }
             }
-            Modal::PortForward(_) => {
-                for i in 0..app.forwards.rules.len() {
-                    if i as u16 >= content_height {
+            Modal::PortForward(m) => {
+                let win = ScrollWindow::new(app.forwards.rules.len(), MODAL_LIST_CAP, m.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
                         break;
                     }
-                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             Modal::PortForwardEditor(_) => {
@@ -1385,12 +1587,28 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                     rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
                 }
             }
-            Modal::ForwardHostChooser(_) => {
-                for i in 0..app.hosts.len() {
-                    if i as u16 >= content_height {
+            Modal::ForwardHostChooser(c) => {
+                let win = ScrollWindow::new(app.hosts.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
                         break;
                     }
-                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::LocalBrowser(lb) => {
+                if content_height >= 1 {
+                    rows.push((Rect::new(inner.x, inner.y, inner.width, 1), usize::MAX));
+                }
+                let visible = lb.filtered_indices();
+                let selected_pos = visible.iter().position(|&i| i == lb.selected).unwrap_or(0);
+                let win = ScrollWindow::new(visible.len(), MODAL_LIST_CAP, selected_pos);
+                for (row_i, pos) in win.visible_range().enumerate() {
+                    let line = 3u16 + row_i as u16;
+                    if line >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + line, inner.width, 1), visible[pos]));
                 }
             }
             _ => {}

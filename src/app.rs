@@ -6,7 +6,8 @@
 //! * 命中测试（鼠标双击主机列表）。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
@@ -14,6 +15,7 @@ use crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use regex::Regex;
+use tokio::sync::mpsc;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{validate_proxy_jump, AppConfig, AuthKind, HostConfig};
@@ -26,9 +28,13 @@ use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
 use crate::proxy::ProxyAuth;
 use crate::session::{SessionId, SessionRecord, SessionState};
-use crate::sftp::{SftpClient, SftpEntry, SftpResult};
+use crate::sftp::{SftpEntry, SftpResult, SftpSession};
 use crate::ssh::{
     CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, ProxyConnect, Role, SshFailure,
+};
+use crate::transfer::{
+    BatchOverwrite, FilePlan, ProgressCallback, TempLocation, TempTracker, TransferDirection, TransferJob,
+    TransferJobKind, TransferOptions, TransferOutcome, TransferProgressInfo,
 };
 use crate::vault::{Credential, Vault};
 
@@ -827,6 +833,8 @@ pub enum Modal {
     PortForward(PortForwardModal),
     PortForwardEditor(PortForwardEditorModal),
     ForwardHostChooser(ForwardHostChooserModal),
+    OverwriteConfirm(OverwriteConfirmModal),
+    LocalBrowser(LocalBrowserModal),
     Help,
     Message { title: String, body: String },
 }
@@ -873,18 +881,35 @@ pub struct AutoReconnectPlan {
 }
 
 /// SFTP 后台事件。
+/// SFTP 后台事件（全部携带 session_id + generation，旧 generation 事件由 App 丢弃）。
 #[derive(Debug)]
 pub enum SftpEvent {
-    /// 远端家目录。
-    Home { session: SessionId, path: String },
-    /// 目录列表。
-    Listed { session: SessionId, entries: Vec<SftpEntry> },
-    /// 进度。
-    Progress { session: SessionId, done: u64, total: u64 },
-    /// 完成。
-    Done { session: SessionId, message: String },
-    /// 失败。
-    Failed { session: SessionId, message: String },
+    /// 目录列表结果（cwd 为实际列出的目录；重连回退 home 时 notice 给出提示）。
+    Listed {
+        session: SessionId,
+        generation: u32,
+        cwd: String,
+        entries: Vec<SftpEntry>,
+        notice: Option<String>,
+    },
+    /// 列目录失败。
+    ListFailed { session: SessionId, generation: u32, message: String },
+    /// 目录操作（mkdir / rename / remove）成功。
+    OperationDone { session: SessionId, generation: u32, message: String, refresh: bool },
+    /// 目录操作失败。
+    OperationFailed { session: SessionId, generation: u32, message: String },
+    /// 传输前预扫描完成。
+    ScanDone { session: SessionId, generation: u32, job_id: u64, plan: FilePlan, conflicts: Vec<String> },
+    /// 传输前预扫描失败。
+    ScanFailed { session: SessionId, generation: u32, job_id: u64, message: String },
+    /// 传输进度。
+    TransferProgress { session: SessionId, generation: u32, task_id: u64, info: TransferProgressInfo },
+    /// 传输完成。
+    TransferDone { session: SessionId, generation: u32, task_id: u64, message: String, skipped: usize },
+    /// 传输失败。
+    TransferFailed { session: SessionId, generation: u32, task_id: u64, message: String },
+    /// 传输取消（正常取消由协调者直接处理；此处用于非协调者取消路径）。
+    TransferCancelled { session: SessionId, generation: u32, task_id: u64, message: String },
 }
 
 /// 主事件循环使用的事件。
@@ -997,16 +1022,234 @@ impl FilterState {
     }
 }
 
-/// SFTP 面板状态。
-#[derive(Debug, Clone)]
-pub struct SftpPanel {
-    pub session: SessionId,
+/// 单个会话的 SFTP 运行时（切换活动会话不销毁）。
+#[derive(Debug)]
+pub struct SftpRuntime {
+    pub session_id: SessionId,
+    /// 会话代际：重建 SFTP 时递增，旧事件丢弃。
+    pub generation: u32,
+    pub session: Option<Arc<SftpSession>>,
     pub cwd: String,
     pub entries: Vec<SftpEntry>,
     pub selected: usize,
+    pub filter: FilterState,
     pub show_hidden: bool,
     pub busy: bool,
+    /// 进行中的目录操作/列表数量。
+    pub pending_ops: usize,
     pub message: Option<String>,
+    /// 等待执行的传输队列（每会话串行）。
+    pub queue: VecDeque<TransferJob>,
+    /// 正在异步预扫描当前队首任务。
+    pub scanning: bool,
+    pub scan_job: Option<TransferJob>,
+    pub scan_abort: Option<tokio::task::AbortHandle>,
+    /// 预扫描完成但等待覆盖确认/启动的传输。
+    pub pending_plan: Option<PreparedTransfer>,
+    /// 正在运行的传输任务。
+    pub active: Option<ActiveTransfer>,
+    /// 本批传输记住的覆盖策略。
+    pub batch_policy: Option<BatchOverwrite>,
+    /// 正在重建 SFTP 会话（取消后）。
+    pub rebuilding: bool,
+}
+
+impl SftpRuntime {
+    pub fn new(session_id: SessionId, show_hidden: bool) -> Self {
+        Self {
+            session_id,
+            generation: 0,
+            session: None,
+            cwd: String::new(),
+            entries: Vec::new(),
+            selected: 0,
+            filter: FilterState::default(),
+            show_hidden,
+            busy: false,
+            pending_ops: 0,
+            message: None,
+            queue: VecDeque::new(),
+            scanning: false,
+            scan_job: None,
+            scan_abort: None,
+            pending_plan: None,
+            active: None,
+            batch_policy: None,
+            rebuilding: false,
+        }
+    }
+
+    /// 供测试构造已就绪的运行时（不依赖真实会话）。
+    pub fn for_test(session_id: SessionId, cwd: &str, entries: Vec<SftpEntry>) -> Self {
+        Self {
+            session_id,
+            generation: 1,
+            session: None,
+            cwd: cwd.to_string(),
+            entries,
+            selected: 0,
+            filter: FilterState::default(),
+            show_hidden: false,
+            busy: false,
+            pending_ops: 0,
+            message: None,
+            queue: VecDeque::new(),
+            scanning: false,
+            scan_job: None,
+            scan_abort: None,
+            pending_plan: None,
+            active: None,
+            batch_policy: None,
+            rebuilding: false,
+        }
+    }
+
+    /// 重新派生 busy。
+    pub fn sync_busy(&mut self) {
+        self.busy = self.pending_ops > 0
+            || self.scanning
+            || self.pending_plan.is_some()
+            || self.active.is_some()
+            || self.rebuilding;
+    }
+
+    /// 活跃传输进度文本（面板底部显示）。
+    pub fn progress_text(&self) -> Option<String> {
+        if let Some(active) = &self.active {
+            let pct = active.done.checked_mul(100).and_then(|d| d.checked_div(active.total)).unwrap_or(0);
+            let file_note = if active.file_count > 1 {
+                format!(" [{}/{}]", active.file_index + 1, active.file_count)
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "{} {} {}{} {}/{} 字节（{pct}%）  Esc 取消",
+                active.direction.arrow(),
+                active.direction.label(),
+                active.file_name,
+                file_note,
+                active.done,
+                active.total
+            ));
+        }
+        if self.scanning {
+            return Some("正在扫描传输目标…".to_string());
+        }
+        None
+    }
+}
+
+/// 预扫描完成、等待启动/覆盖确认的传输。
+#[derive(Debug, Clone)]
+pub struct PreparedTransfer {
+    pub job: TransferJob,
+    pub plan: FilePlan,
+    pub conflicts: Vec<String>,
+}
+
+/// 正在运行的传输任务句柄（App 侧）。
+pub struct ActiveTransfer {
+    pub task_id: u64,
+    pub direction: TransferDirection,
+    pub file_name: String,
+    pub done: u64,
+    pub total: u64,
+    pub file_index: usize,
+    pub file_count: usize,
+    pub cancel_tx: tokio::sync::watch::Sender<bool>,
+    pub join: tokio::task::JoinHandle<()>,
+    pub temp: Arc<TempTracker>,
+    pub done_rx: Option<tokio::sync::oneshot::Receiver<TransferOutcome>>,
+}
+
+impl std::fmt::Debug for ActiveTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveTransfer")
+            .field("task_id", &self.task_id)
+            .field("direction", &self.direction)
+            .field("file_name", &self.file_name)
+            .field("done", &self.done)
+            .field("total", &self.total)
+            .finish()
+    }
+}
+
+/// 覆盖确认里的待执行操作。
+#[derive(Debug)]
+pub enum OverwritePending {
+    Transfer { session: SessionId, generation: u32, job: TransferJob, plan: FilePlan, conflicts: Vec<String> },
+    Rename { session: SessionId, old: String, new: String },
+}
+
+impl OverwritePending {
+    pub fn session_id(&self) -> SessionId {
+        match self {
+            OverwritePending::Transfer { session, .. } | OverwritePending::Rename { session, .. } => *session,
+        }
+    }
+}
+
+/// 覆盖确认框状态。
+#[derive(Debug, Clone)]
+pub struct OverwriteConfirmModal {
+    pub session: SessionId,
+    pub count: usize,
+    pub files: Vec<String>,
+    pub message: String,
+}
+
+/// 覆盖确认选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwriteChoice {
+    Overwrite,
+    OverwriteAll,
+    Skip,
+    SkipAll,
+    Cancel,
+}
+
+/// 本地浏览器条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+}
+
+/// 本地浏览器模态框（上传选择本地文件或目录）。
+#[derive(Debug, Clone)]
+pub struct LocalBrowserModal {
+    pub session: SessionId,
+    pub remote_dir: String,
+    pub cwd: PathBuf,
+    pub entries: Vec<LocalEntry>,
+    pub selected: usize,
+    pub show_hidden: bool,
+    pub filter: FilterState,
+    pub path_editing: bool,
+    pub path_input: String,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub last_click: Option<(usize, Instant)>,
+}
+
+impl LocalBrowserModal {
+    /// 按当前过滤词过滤后的可见条目下标。
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.filter.query.is_empty() || self.filter.matches(&e.name))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_selected_index(&self) -> Option<usize> {
+        let visible = self.filtered_indices();
+        visible.contains(&self.selected).then_some(self.selected)
+    }
 }
 
 /// 应用状态。
@@ -1045,8 +1288,6 @@ pub struct App {
     pub layout: Layout,
     /// 侧栏主机列表过滤状态（切换焦点保留，Esc 清空）。
     pub sidebar_filter: FilterState,
-    /// SFTP 文件列表过滤状态（进入目录 / 刷新时清空）。
-    pub sftp_filter: FilterState,
     /// 帮助弹窗滚动偏移（行）。
     pub help_scroll: usize,
     /// 帮助弹窗当前最大可滚动偏移（每帧绘制时更新）。
@@ -1057,9 +1298,14 @@ pub struct App {
     pub credential_queue: VecDeque<CredentialRequest>,
     /// 自定义按键覆盖（R8 完整解析；阶段 0 默认空）。
     pub key_overrides: KeyOverrides,
-    pub sftp: Option<SftpPanel>,
-    /// SFTP 后台客户端。
-    pub sftp_client: Option<SftpClient>,
+    /// 每会话 SFTP 运行时（切换活动会话不销毁）。
+    pub sftp_runtimes: HashMap<SessionId, SftpRuntime>,
+    /// 重连前保存的 SFTP 原目录（用于断开/重连后回原 cwd 重列）。
+    pub sftp_resume_cwd: HashMap<SessionId, String>,
+    /// 覆盖确认中等待执行的操作。
+    pub overwrite_pending: Option<OverwritePending>,
+    /// 下一个传输任务 id（单调递增）。
+    pub next_transfer_id: u64,
     /// 需要强制整屏重绘。
     pub force_redraw: bool,
     /// 终端区域尺寸（用于 resize 通知）。
@@ -1127,14 +1373,15 @@ impl App {
             quit: false,
             layout: Layout::default(),
             sidebar_filter: FilterState::default(),
-            sftp_filter: FilterState::default(),
             help_scroll: 0,
             help_max_scroll: 0,
             config_path: None,
             credential_queue: VecDeque::new(),
             key_overrides: KeyOverrides::new(),
-            sftp: None,
-            sftp_client: None,
+            sftp_runtimes: HashMap::new(),
+            sftp_resume_cwd: HashMap::new(),
+            overwrite_pending: None,
+            next_transfer_id: 1,
             force_redraw: true,
             term_size: (80, 24),
             scrollback_keys,
@@ -1397,7 +1644,12 @@ impl App {
         if idx >= self.sessions.len() || self.active == Some(idx) {
             return false;
         }
-        let old_panel_session = self.sftp.as_ref().map(|p| p.session);
+        // 覆盖确认期间切换会话：取消该确认对应的任务（按方案）。
+        if let Some(prev_id) = self.active_session().map(|r| r.id) {
+            if self.overwrite_pending.as_ref().is_some_and(|p| p.session_id() == prev_id) {
+                self.cancel_overwrite_for_session(prev_id);
+            }
+        }
         self.active = Some(idx);
         self.mouse_anchor = None;
         self.last_prompt = None;
@@ -1405,13 +1657,6 @@ impl App {
         self.deactivate_filter_input();
         let new_id = self.sessions[idx].id;
         let live = self.sessions[idx].is_connected();
-        if let Some(panel_session) = old_panel_session {
-            if panel_session != new_id || !live {
-                self.sftp = None;
-                self.sftp_client = None;
-                self.sftp_filter = FilterState::default();
-            }
-        }
         if !live {
             if self.focus == Focus::Sftp {
                 self.focus = Focus::Terminal;
@@ -1422,7 +1667,8 @@ impl App {
         }
         self.ensure_focus_visible();
         self.force_redraw = true;
-        self.sftp_visible && self.sftp.is_none()
+        // 需要为新活动会话打开 SFTP：sftp_visible 且该会话尚无 runtime（已有则复用）。
+        self.sftp_visible && !self.sftp_runtimes.contains_key(&new_id)
     }
 
     /// 按会话 id 切换活动会话。
@@ -1491,12 +1737,9 @@ impl App {
             }
         }
         self.drop_credential_requests_for(id);
+        self.cancel_overwrite_for_session(id);
         self.clear_sftp_for_session(id);
         if was_active {
-            // 关闭活动会话后，SFTP 单例必须清理；若新活动会话非 Live 则隐藏/禁用。
-            self.sftp = None;
-            self.sftp_client = None;
-            self.sftp_filter = FilterState::default();
             self.sftp_visible = false;
             self.mouse_anchor = None;
             self.last_prompt = None;
@@ -1538,16 +1781,41 @@ impl App {
         }
     }
 
-    /// 若某个会话不再可用，关闭其 SFTP 单例面板与客户端。
+    /// 同步移除某会话的 SFTP 运行时（关闭 active 任务、中止预扫描；不触碰 sftp_visible）。
+    ///
+    /// 主循环的异步关闭/断开路径应优先调用 [`Self::stop_sftp_runtime`] 以等待任务清理临时文件。
     pub fn clear_sftp_for_session(&mut self, session_id: SessionId) {
-        if self.sftp.as_ref().is_some_and(|p| p.session == session_id) {
-            self.sftp = None;
-            self.sftp_client = None;
-            self.sftp_filter = FilterState::default();
-            if self.sftp_visible {
-                self.sftp_visible = false;
-                self.ensure_focus_visible();
+        if let Some(mut rt) = self.sftp_runtimes.remove(&session_id) {
+            if let Some(active) = rt.active.take() {
+                let _ = active.cancel_tx.send(true);
+                active.join.abort();
+                if let Some(TempLocation::Local(path)) = active.temp.take() {
+                    let _ = std::fs::remove_file(path);
+                }
             }
+            if let Some(abort) = rt.scan_abort.take() {
+                abort.abort();
+            }
+            if !rt.cwd.is_empty() {
+                self.sftp_resume_cwd.entry(session_id).or_insert(rt.cwd);
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 取消某会话的覆盖确认（切换会话/关闭会话触发）。
+    pub fn cancel_overwrite_for_session(&mut self, session_id: SessionId) {
+        if self.overwrite_pending.as_ref().is_some_and(|p| p.session_id() == session_id) {
+            self.overwrite_pending = None;
+            if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+                if rt.pending_plan.take().is_some() {
+                    rt.sync_busy();
+                }
+            }
+            if matches!(&self.modal, Some(Modal::OverwriteConfirm(m)) if m.session == session_id) {
+                self.modal = None;
+            }
+            self.set_status("已取消传输", StatusKind::Info);
             self.force_redraw = true;
         }
     }
@@ -1687,6 +1955,40 @@ impl App {
         self.force_redraw = true;
     }
 
+    /// 某会话的 SFTP 运行时。
+    pub fn sftp_runtime(&self, session_id: SessionId) -> Option<&SftpRuntime> {
+        self.sftp_runtimes.get(&session_id)
+    }
+
+    /// 某会话的 SFTP 运行时（可变）。
+    pub fn sftp_runtime_mut(&mut self, session_id: SessionId) -> Option<&mut SftpRuntime> {
+        self.sftp_runtimes.get_mut(&session_id)
+    }
+
+    /// 当前活动会话的 SFTP 运行时。
+    ///
+    /// 无活动会话记录时（部分单元/界面测试直接注入单个 runtime）返回唯一存在的 runtime。
+    pub fn active_sftp(&self) -> Option<&SftpRuntime> {
+        if let Some(id) = self.active_session().map(|r| r.id) {
+            return self.sftp_runtimes.get(&id);
+        }
+        if self.sftp_runtimes.len() == 1 {
+            return self.sftp_runtimes.values().next();
+        }
+        None
+    }
+
+    /// 当前活动会话的 SFTP 运行时（可变）。
+    pub fn active_sftp_mut(&mut self) -> Option<&mut SftpRuntime> {
+        if let Some(id) = self.active_session().map(|r| r.id) {
+            return self.sftp_runtimes.get_mut(&id);
+        }
+        if self.sftp_runtimes.len() == 1 {
+            return self.sftp_runtimes.values_mut().next();
+        }
+        None
+    }
+
     /// 当前活动会话是否允许使用 SFTP（无活动记录时保持既有测试/空状态行为）。
     pub fn active_sftp_allowed(&self) -> bool {
         self.active_session().is_none_or(|r| r.is_connected())
@@ -1700,7 +2002,7 @@ impl App {
         if self.sidebar_visible {
             panels.push(Focus::Sidebar);
         }
-        if self.sftp_visible && self.active_sftp_allowed() {
+        if self.sftp_visible && self.active_sftp_allowed() && self.active_sftp().is_some() {
             panels.push(Focus::Sftp);
         }
         panels
@@ -1749,7 +2051,7 @@ impl App {
         let hidden = match self.focus {
             Focus::Terminal => false,
             Focus::Sidebar => !self.sidebar_visible,
-            Focus::Sftp => !self.sftp_visible || !self.active_sftp_allowed(),
+            Focus::Sftp => !self.sftp_visible || !self.active_sftp_allowed() || self.active_sftp().is_none(),
         };
         if hidden {
             self.focus = Focus::Terminal;
@@ -1784,16 +2086,19 @@ impl App {
     pub fn active_filter_panel(&self) -> Option<Focus> {
         match self.focus {
             Focus::Sidebar if self.sidebar_filter.active => Some(Focus::Sidebar),
-            Focus::Sftp if self.sftp_filter.active => Some(Focus::Sftp),
+            Focus::Sftp if self.active_sftp().is_some_and(|rt| rt.filter.active) => Some(Focus::Sftp),
             _ => None,
         }
     }
 
     /// 结束过滤输入状态（保留过滤词与过滤结果）。
     pub fn deactivate_filter_input(&mut self) {
-        if self.sidebar_filter.active || self.sftp_filter.active {
+        let sftp_active = self.active_sftp().is_some_and(|rt| rt.filter.active);
+        if self.sidebar_filter.active || sftp_active {
             self.sidebar_filter.active = false;
-            self.sftp_filter.active = false;
+            if let Some(rt) = self.active_sftp_mut() {
+                rt.filter.active = false;
+            }
             self.force_redraw = true;
         }
     }
@@ -1831,12 +2136,11 @@ impl App {
 
     /// SFTP 过滤后的可见条目下标（原始 `entries` 下标）。
     pub fn filtered_sftp_indices(&self) -> Vec<usize> {
-        let Some(panel) = &self.sftp else {
+        let Some(rt) = self.active_sftp() else {
             return Vec::new();
         };
-        let q = &self.sftp_filter;
-        panel
-            .entries
+        let q = &rt.filter;
+        rt.entries
             .iter()
             .enumerate()
             .filter(|(_, e)| q.query.is_empty() || q.matches(&e.name))
@@ -1846,10 +2150,10 @@ impl App {
 
     /// 当前选中且在过滤结果中可见的 SFTP 条目下标。
     pub fn visible_selected_sftp(&self) -> Option<usize> {
-        let panel = self.sftp.as_ref()?;
+        let rt = self.active_sftp()?;
         let visible = self.filtered_sftp_indices();
-        if visible.contains(&panel.selected) {
-            Some(panel.selected)
+        if visible.contains(&rt.selected) {
+            Some(rt.selected)
         } else {
             None
         }
@@ -1866,8 +2170,8 @@ impl App {
     /// SFTP 过滤条件变化后，把选中项指向过滤后的第一个条目。
     pub fn sync_sftp_filter_selection(&mut self) {
         if let Some(first) = self.filtered_sftp_indices().first().copied() {
-            if let Some(panel) = self.sftp.as_mut() {
-                panel.selected = first;
+            if let Some(rt) = self.active_sftp_mut() {
+                rt.selected = first;
             }
         }
         self.force_redraw = true;
@@ -1879,11 +2183,13 @@ impl App {
         self.force_redraw = true;
     }
 
-    /// 清空 SFTP 过滤（进入目录 / 刷新 / 重开面板时调用）。
+    /// 清空当前活动会话的 SFTP 过滤（进入目录 / 刷新 / 重开面板时调用）。
     pub fn clear_sftp_filter(&mut self) {
-        if self.sftp_filter != FilterState::default() {
-            self.sftp_filter = FilterState::default();
-            self.force_redraw = true;
+        if let Some(rt) = self.active_sftp_mut() {
+            if rt.filter != FilterState::default() {
+                rt.filter = FilterState::default();
+                self.force_redraw = true;
+            }
         }
     }
 
@@ -1891,15 +2197,19 @@ impl App {
     pub fn start_filter(&mut self) {
         match self.focus {
             Focus::Sidebar if self.sidebar_visible => {
-                self.sftp_filter.active = false;
+                if let Some(rt) = self.active_sftp_mut() {
+                    rt.filter.active = false;
+                }
                 self.sidebar_filter.active = true;
                 self.sidebar_filter.cursor = self.sidebar_filter.char_len();
                 self.force_redraw = true;
             }
-            Focus::Sftp if self.sftp_visible && self.sftp.is_some() => {
+            Focus::Sftp if self.sftp_visible && self.active_sftp().is_some() => {
                 self.sidebar_filter.active = false;
-                self.sftp_filter.active = true;
-                self.sftp_filter.cursor = self.sftp_filter.char_len();
+                if let Some(rt) = self.active_sftp_mut() {
+                    rt.filter.active = true;
+                    rt.filter.cursor = rt.filter.char_len();
+                }
                 self.force_redraw = true;
             }
             _ => {
@@ -2787,41 +3097,41 @@ impl App {
             MenuCommand::StartAllForwards => actions.push(Action::ForwardStartAll),
             MenuCommand::StopAllForwards => actions.push(Action::ForwardStopAll),
             MenuCommand::SftpDownload => {
-                if let Some(panel) = self.sftp.as_ref() {
-                    if let Some(e) = panel.entries.get(panel.selected) {
-                        actions.push(Action::SftpDownload { session: panel.session, remote: e.path.clone() });
+                if let Some(rt) = self.active_sftp() {
+                    if let Some(e) = rt.entries.get(rt.selected) {
+                        actions.push(Action::SftpDownload { session: rt.session_id, remote: e.path.clone() });
                     }
                 }
             }
             MenuCommand::SftpUpload => {
-                if let Some(panel) = self.sftp.as_ref() {
-                    actions.push(Action::SftpUpload { session: panel.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpUpload { session: rt.session_id });
                 }
             }
             MenuCommand::SftpRename => {
-                if let Some(panel) = self.sftp.as_ref() {
-                    actions.push(Action::SftpRename { session: panel.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpRename { session: rt.session_id });
                 }
             }
             MenuCommand::SftpRemove => {
-                if let Some(panel) = self.sftp.as_ref() {
-                    actions.push(Action::SftpRemove { session: panel.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpRemove { session: rt.session_id });
                 }
             }
             MenuCommand::SftpMkdir => {
-                if let Some(panel) = self.sftp.as_ref() {
-                    actions.push(Action::SftpMkdir { session: panel.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpMkdir { session: rt.session_id });
                 }
             }
             MenuCommand::SftpRefresh => {
-                if let Some(panel) = self.sftp.as_ref() {
-                    actions.push(Action::SftpRefresh { session: panel.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpRefresh { session: rt.session_id });
                 }
             }
             MenuCommand::SftpToggleHidden => {
-                let session = if let Some(panel) = self.sftp.as_mut() {
-                    panel.show_hidden = !panel.show_hidden;
-                    panel.session
+                let session = if let Some(rt) = self.active_sftp_mut() {
+                    rt.show_hidden = !rt.show_hidden;
+                    rt.session_id
                 } else {
                     return actions;
                 };
@@ -2856,8 +3166,8 @@ impl App {
 
     /// 右键或 Ctrl+单击 SFTP 行：选中该行并打开上下文菜单。
     fn open_sftp_context_menu(&mut self, idx: usize, col: u16, row: u16) {
-        if let Some(panel) = self.sftp.as_mut() {
-            panel.selected = idx;
+        if let Some(rt) = self.active_sftp_mut() {
+            rt.selected = idx;
         }
         self.focus = Focus::Sftp;
         self.mouse_anchor = None;
@@ -2966,8 +3276,8 @@ impl App {
                         actions.push(Action::Connect { host_id: self.hosts[idx].id.clone(), password: None });
                     }
                 } else if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
-                    if let Some(panel) = self.sftp.as_mut() {
-                        panel.selected = idx;
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.selected = idx;
                     }
                     self.focus = Focus::Sftp;
                     self.deactivate_filter_input();
@@ -3444,6 +3754,108 @@ impl App {
                     self.modal = Some(Modal::ForwardHostChooser(c));
                 }
             }
+            Modal::OverwriteConfirm(m) => {
+                let choice = match button {
+                    Some(ModalButton::Confirm) => Some(OverwriteChoice::Overwrite),
+                    Some(ModalButton::OverwriteAll) => Some(OverwriteChoice::OverwriteAll),
+                    Some(ModalButton::Skip) => Some(OverwriteChoice::Skip),
+                    Some(ModalButton::SkipAll) => Some(OverwriteChoice::SkipAll),
+                    Some(ModalButton::Cancel | ModalButton::Close) => Some(OverwriteChoice::Cancel),
+                    _ => None,
+                };
+                match choice {
+                    Some(choice) => {
+                        actions.push(Action::ResolveOverwrite { session: m.session, choice });
+                    }
+                    None => self.modal = Some(Modal::OverwriteConfirm(m)),
+                }
+            }
+            Modal::LocalBrowser(mut lb) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            if lb.path_editing {
+                                Self::local_browser_apply_path(&mut lb);
+                                self.modal = Some(Modal::LocalBrowser(lb));
+                            } else {
+                                match Self::local_browser_upload_action(&lb) {
+                                    Ok(action) => actions.push(action),
+                                    Err(msg) => {
+                                        lb.error = Some(msg);
+                                        self.modal = Some(Modal::LocalBrowser(lb));
+                                    }
+                                }
+                            }
+                        }
+                        ModalButton::Parent => {
+                            if lb.path_editing {
+                                lb.path_editing = false;
+                                self.modal = Some(Modal::LocalBrowser(lb));
+                            } else {
+                                Self::local_browser_parent(&mut lb);
+                                self.modal = Some(Modal::LocalBrowser(lb));
+                            }
+                        }
+                        ModalButton::ToggleHidden => {
+                            Self::local_browser_toggle_hidden(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {
+                            if lb.path_editing {
+                                lb.path_editing = false;
+                                lb.error = None;
+                                self.modal = Some(Modal::LocalBrowser(lb));
+                            }
+                        }
+                        _ => self.modal = Some(Modal::LocalBrowser(lb)),
+                    }
+                } else if let Some(idx) = row {
+                    if idx == usize::MAX {
+                        // 点击路径栏：进入路径编辑
+                        lb.path_editing = true;
+                        lb.path_input = lb.cwd.display().to_string();
+                        lb.error = None;
+                        self.modal = Some(Modal::LocalBrowser(lb));
+                    } else if idx < lb.entries.len() {
+                        let now = Instant::now();
+                        let double = matches!(
+                            lb.last_click,
+                            Some((prev, at))
+                                if prev == idx && now.duration_since(at) <= self.double_click_window
+                        );
+                        lb.selected = idx;
+                        lb.last_click = Some((idx, now));
+                        if double {
+                            lb.last_click = None;
+                            let entry = lb.entries.get(idx).cloned();
+                            match entry {
+                                Some(e) if e.is_dir => {
+                                    Self::local_browser_goto(&mut lb, e.path);
+                                    self.modal = Some(Modal::LocalBrowser(lb));
+                                }
+                                Some(e) => {
+                                    if e.is_symlink {
+                                        lb.error = Some(format!("不跟随符号链接：{}", e.name));
+                                        self.modal = Some(Modal::LocalBrowser(lb));
+                                    } else {
+                                        actions.push(Action::UploadLocalPath {
+                                            session: lb.session,
+                                            local: e.path,
+                                        });
+                                    }
+                                }
+                                None => self.modal = Some(Modal::LocalBrowser(lb)),
+                            }
+                        } else {
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                    } else {
+                        self.modal = Some(Modal::LocalBrowser(lb));
+                    }
+                } else {
+                    self.modal = Some(Modal::LocalBrowser(lb));
+                }
+            }
             Modal::TextInput(t) => match button {
                 Some(ModalButton::Confirm) => {
                     actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
@@ -3506,6 +3918,19 @@ impl App {
         // 过滤输入状态优先于命令模式单键。
         if self.active_filter_panel().is_some() {
             return self.handle_filter_key(key);
+        }
+
+        // R5：SFTP 焦点且存在活动传输时，Esc 取消当前传输（不发送 raw ESC）。
+        if self.mode == Mode::Command
+            && self.focus == Focus::Sftp
+            && key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+        {
+            if let Some(rt) = self.active_sftp() {
+                if rt.active.is_some() {
+                    return vec![Action::SftpCancelTransfer { session: rt.session_id }];
+                }
+            }
         }
 
         match self.mode {
@@ -3681,11 +4106,11 @@ impl App {
                 }
             }
             Intent::SftpActivate => {
-                let Some(panel) = self.sftp.as_ref() else {
+                let Some(rt) = self.active_sftp() else {
                     return actions;
                 };
-                let session = panel.session;
-                let entry = self.visible_selected_sftp().and_then(|i| panel.entries.get(i)).cloned();
+                let session = rt.session_id;
+                let entry = self.visible_selected_sftp().and_then(|i| rt.entries.get(i)).cloned();
                 match entry {
                     Some(e) if e.is_dir => {
                         self.clear_sftp_filter();
@@ -3695,7 +4120,7 @@ impl App {
                         actions.push(Action::SftpDownload { session, remote: e.path });
                     }
                     None => {
-                        if !self.filtered_sftp_indices().is_empty() || panel.entries.is_empty() {
+                        if !self.filtered_sftp_indices().is_empty() || rt.entries.is_empty() {
                             // 空列表或没有可见选中项：无操作。
                         } else {
                             self.set_status("没有匹配的文件", StatusKind::Info);
@@ -3704,61 +4129,61 @@ impl App {
                 }
             }
             Intent::SftpUpload => {
-                if let Some(p) = self.sftp.as_ref() {
-                    actions.push(Action::SftpUpload { session: p.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpUpload { session: rt.session_id });
                 }
             }
             Intent::SftpDownload => {
-                if let Some(panel) = self.sftp.as_ref() {
+                if let Some(rt) = self.active_sftp() {
                     if self.visible_selected_sftp().is_some() {
-                        actions.push(Action::SftpDownload { session: panel.session, remote: String::new() });
+                        actions.push(Action::SftpDownload { session: rt.session_id, remote: String::new() });
                     } else {
                         self.set_status("没有匹配的文件", StatusKind::Info);
                     }
                 }
             }
             Intent::SftpMkdir => {
-                if let Some(p) = self.sftp.as_ref() {
-                    actions.push(Action::SftpMkdir { session: p.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpMkdir { session: rt.session_id });
                 }
             }
             Intent::SftpRename => {
-                if let Some(panel) = self.sftp.as_ref() {
+                if let Some(rt) = self.active_sftp() {
                     if self.visible_selected_sftp().is_some() {
-                        actions.push(Action::SftpRename { session: panel.session });
+                        actions.push(Action::SftpRename { session: rt.session_id });
                     } else {
                         self.set_status("没有匹配的文件", StatusKind::Info);
                     }
                 }
             }
             Intent::SftpRemove => {
-                if let Some(panel) = self.sftp.as_ref() {
+                if let Some(rt) = self.active_sftp() {
                     if self.visible_selected_sftp().is_some() {
-                        actions.push(Action::SftpRemove { session: panel.session });
+                        actions.push(Action::SftpRemove { session: rt.session_id });
                     } else {
                         self.set_status("没有匹配的文件", StatusKind::Info);
                     }
                 }
             }
             Intent::SftpToggleHidden => {
-                if let Some(p) = self.sftp.as_mut() {
-                    p.show_hidden = !p.show_hidden;
+                if let Some(rt) = self.active_sftp_mut() {
+                    rt.show_hidden = !rt.show_hidden;
                 }
                 self.clear_sftp_filter();
-                if let Some(p) = self.sftp.as_ref() {
-                    actions.push(Action::SftpRefresh { session: p.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpRefresh { session: rt.session_id });
                 }
             }
             Intent::SftpRefresh => {
                 self.clear_sftp_filter();
-                if let Some(p) = self.sftp.as_ref() {
-                    actions.push(Action::SftpRefresh { session: p.session });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpRefresh { session: rt.session_id });
                 }
             }
             Intent::SftpParent => {
                 self.clear_sftp_filter();
-                if let Some(p) = self.sftp.as_ref() {
-                    actions.push(Action::SftpEnterDir { session: p.session, path: "..".into() });
+                if let Some(rt) = self.active_sftp() {
+                    actions.push(Action::SftpEnterDir { session: rt.session_id, path: "..".into() });
                 }
             }
             // 其它上下文（终端模式 / 过滤输入 / 菜单 / 弹窗）的动作不通过命令模式派发。
@@ -3812,10 +4237,10 @@ impl App {
         if visible.is_empty() {
             return;
         }
-        let Some(panel) = self.sftp.as_ref() else {
+        let Some(rt) = self.active_sftp() else {
             return;
         };
-        let pos = visible.iter().position(|&i| i == panel.selected);
+        let pos = visible.iter().position(|&i| i == rt.selected);
         let next_pos = match pos {
             Some(p) => {
                 let n = p as isize + delta;
@@ -3836,8 +4261,8 @@ impl App {
             }
         };
         let next = visible[next_pos];
-        if let Some(panel) = self.sftp.as_mut() {
-            panel.selected = next;
+        if let Some(rt) = self.active_sftp_mut() {
+            rt.selected = next;
         }
         self.force_redraw = true;
     }
@@ -3845,11 +4270,11 @@ impl App {
     /// SFTP 选中过滤后的第一个 / 最后一个条目。
     fn sftp_move_to_edge(&mut self, first: bool) {
         let visible = self.filtered_sftp_indices();
-        let Some(panel) = self.sftp.as_mut() else {
+        let Some(rt) = self.active_sftp_mut() else {
             return;
         };
         if let Some(idx) = if first { visible.first() } else { visible.last() } {
-            panel.selected = *idx;
+            rt.selected = *idx;
             self.force_redraw = true;
         }
     }
@@ -3867,11 +4292,9 @@ impl App {
                     self.clear_sidebar_filter();
                 } else {
                     self.clear_sftp_filter();
-                    if let Some(p) = self.sftp.as_ref() {
-                        if p.selected >= p.entries.len() {
-                            if let Some(p) = self.sftp.as_mut() {
-                                p.selected = p.entries.len().saturating_sub(1);
-                            }
+                    if let Some(rt) = self.active_sftp_mut() {
+                        if rt.selected >= rt.entries.len() {
+                            rt.selected = rt.entries.len().saturating_sub(1);
                         }
                     }
                 }
@@ -3879,8 +4302,8 @@ impl App {
             KeyCode::Enter => {
                 if panel_focus == Focus::Sidebar {
                     self.sidebar_filter.active = false;
-                } else {
-                    self.sftp_filter.active = false;
+                } else if let Some(rt) = self.active_sftp_mut() {
+                    rt.filter.active = false;
                 }
                 self.force_redraw = true;
             }
@@ -3890,7 +4313,9 @@ impl App {
                     self.sync_sidebar_filter_selection();
                 }
                 Focus::Sftp => {
-                    self.sftp_filter.backspace();
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.backspace();
+                    }
                     self.sync_sftp_filter_selection();
                 }
                 _ => {}
@@ -3901,29 +4326,47 @@ impl App {
                     self.sync_sidebar_filter_selection();
                 }
                 Focus::Sftp => {
-                    self.sftp_filter.delete();
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.delete();
+                    }
                     self.sync_sftp_filter_selection();
                 }
                 _ => {}
             },
             KeyCode::Left => match panel_focus {
                 Focus::Sidebar => self.sidebar_filter.move_left(),
-                Focus::Sftp => self.sftp_filter.move_left(),
+                Focus::Sftp => {
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.move_left();
+                    }
+                }
                 _ => {}
             },
             KeyCode::Right => match panel_focus {
                 Focus::Sidebar => self.sidebar_filter.move_right(),
-                Focus::Sftp => self.sftp_filter.move_right(),
+                Focus::Sftp => {
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.move_right();
+                    }
+                }
                 _ => {}
             },
             KeyCode::Home => match panel_focus {
                 Focus::Sidebar => self.sidebar_filter.move_home(),
-                Focus::Sftp => self.sftp_filter.move_home(),
+                Focus::Sftp => {
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.move_home();
+                    }
+                }
                 _ => {}
             },
             KeyCode::End => match panel_focus {
                 Focus::Sidebar => self.sidebar_filter.move_end(),
-                Focus::Sftp => self.sftp_filter.move_end(),
+                Focus::Sftp => {
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.move_end();
+                    }
+                }
                 _ => {}
             },
             KeyCode::Up => match panel_focus {
@@ -3942,7 +4385,9 @@ impl App {
                     self.sync_sidebar_filter_selection();
                 }
                 Focus::Sftp => {
-                    self.sftp_filter.clear();
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.clear();
+                    }
                     self.sync_sftp_filter_selection();
                 }
                 _ => {}
@@ -3953,7 +4398,9 @@ impl App {
                     self.sync_sidebar_filter_selection();
                 }
                 Focus::Sftp => {
-                    self.sftp_filter.insert_char(c);
+                    if let Some(rt) = self.active_sftp_mut() {
+                        rt.filter.insert_char(c);
+                    }
                     self.sync_sftp_filter_selection();
                 }
                 _ => {}
@@ -4693,6 +5140,181 @@ impl App {
                     }
                 }
             }
+            Modal::OverwriteConfirm(m) => {
+                let choice = match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') => Some(OverwriteChoice::Cancel),
+                    KeyCode::Enter | KeyCode::Char('y') => Some(OverwriteChoice::Overwrite),
+                    KeyCode::Char('a') => Some(OverwriteChoice::OverwriteAll),
+                    KeyCode::Char('s') => Some(OverwriteChoice::SkipAll),
+                    KeyCode::Char('p') => Some(OverwriteChoice::Skip),
+                    _ => None,
+                };
+                match choice {
+                    Some(choice) => {
+                        actions.push(Action::ResolveOverwrite { session: m.session, choice });
+                    }
+                    None => self.modal = Some(Modal::OverwriteConfirm(m)),
+                }
+            }
+            Modal::LocalBrowser(mut lb) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                if lb.path_editing {
+                    match key.code {
+                        KeyCode::Esc => {
+                            lb.path_editing = false;
+                            lb.error = None;
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Enter => {
+                            Self::local_browser_apply_path(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Backspace => {
+                            lb.path_input.pop();
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char(c) if !ctrl && !blocked => {
+                            lb.path_input.push(c);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        _ => self.modal = Some(Modal::LocalBrowser(lb)),
+                    }
+                } else if lb.filter.active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            lb.filter.reset();
+                            if !lb.entries.is_empty() {
+                                lb.selected = 0;
+                            }
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Enter => {
+                            lb.filter.active = false;
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Backspace => {
+                            lb.filter.backspace();
+                            Self::local_browser_clamp_selection(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Delete => {
+                            lb.filter.delete();
+                            Self::local_browser_clamp_selection(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Left => {
+                            lb.filter.move_left();
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Right => {
+                            lb.filter.move_right();
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Home => {
+                            lb.filter.move_home();
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::End => {
+                            lb.filter.move_end();
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Up => {
+                            Self::local_browser_move(&mut lb, -1);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Down => {
+                            Self::local_browser_move(&mut lb, 1);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'u') => {
+                            lb.filter.clear();
+                            Self::local_browser_clamp_selection(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char(c) if !ctrl && !blocked => {
+                            lb.filter.insert_char(c);
+                            Self::local_browser_clamp_selection(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        _ => self.modal = Some(Modal::LocalBrowser(lb)),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            // 关闭本地浏览器
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            Self::local_browser_move(&mut lb, 1);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            Self::local_browser_move(&mut lb, -1);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char('g') | KeyCode::Home => {
+                            if let Some(first) = lb.filtered_indices().first().copied() {
+                                lb.selected = first;
+                            }
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char('G') | KeyCode::End => {
+                            if let Some(last) = lb.filtered_indices().last().copied() {
+                                lb.selected = last;
+                            }
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Enter => {
+                            let entry = lb.entries.get(lb.selected).cloned();
+                            match entry {
+                                Some(e) if e.is_dir => {
+                                    Self::local_browser_goto(&mut lb, e.path);
+                                    self.modal = Some(Modal::LocalBrowser(lb));
+                                }
+                                Some(e) if e.is_symlink => {
+                                    lb.error = Some(format!("不跟随符号链接：{}", e.name));
+                                    self.modal = Some(Modal::LocalBrowser(lb));
+                                }
+                                Some(e) => {
+                                    actions
+                                        .push(Action::UploadLocalPath { session: lb.session, local: e.path });
+                                }
+                                None => {
+                                    lb.error = Some("没有选中的条目".to_string());
+                                    self.modal = Some(Modal::LocalBrowser(lb));
+                                }
+                            }
+                        }
+                        KeyCode::Char(' ') => match Self::local_browser_upload_action(&lb) {
+                            Ok(action) => actions.push(action),
+                            Err(msg) => {
+                                lb.error = Some(msg);
+                                self.modal = Some(Modal::LocalBrowser(lb));
+                            }
+                        },
+                        KeyCode::Backspace | KeyCode::Char('.') => {
+                            Self::local_browser_parent(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char('h') => {
+                            Self::local_browser_toggle_hidden(&mut lb);
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char('/') => {
+                            lb.filter.active = true;
+                            lb.filter.cursor = lb.filter.char_len();
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        KeyCode::Char('p') => {
+                            lb.path_editing = true;
+                            lb.path_input = lb.cwd.display().to_string();
+                            lb.error = None;
+                            self.modal = Some(Modal::LocalBrowser(lb));
+                        }
+                        _ => self.modal = Some(Modal::LocalBrowser(lb)),
+                    }
+                }
+            }
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
@@ -5150,7 +5772,7 @@ impl App {
         }
         let user_closed = self.sessions[idx].user_closed;
         let already_disconnected = self.sessions[idx].state == SessionState::Disconnected;
-        let had_sftp = self.sftp.as_ref().is_some_and(|p| p.session == session_id) && self.sftp_visible;
+        let had_sftp = self.sftp_visible && self.sftp_runtimes.contains_key(&session_id);
         let mut plan = None;
         if user_closed {
             if !already_disconnected {
@@ -5209,7 +5831,6 @@ impl App {
             }
         }
         self.drop_credential_requests_for(session_id);
-        self.clear_sftp_for_session(session_id);
         self.force_redraw = true;
         plan
     }
@@ -5406,6 +6027,1229 @@ impl App {
 
     pub async fn stop_all_forwards(&mut self) {
         self.stop_all_running_forwards(false).await;
+    }
+
+    // ---- R5 SFTP 运行时、传输队列、取消重建、本地浏览器 -----------------------
+
+    /// 解析默认下载目录：`download_dir` 不存在时回退 `$HOME` 并给出提示。
+    pub fn resolve_download_dir(&self) -> (PathBuf, Option<String>) {
+        let raw = crate::ssh::expand_tilde(&self.config.general.download_dir);
+        if raw.is_dir() {
+            return (raw, None);
+        }
+        if let Some(home) = dirs::home_dir() {
+            if home.is_dir() {
+                return (home, Some(format!("下载目录 {} 不存在，已回退到主目录", raw.display())));
+            }
+        }
+        (raw, Some("下载目录不存在且无法找到主目录".to_string()))
+    }
+
+    fn read_local_entries(cwd: &Path, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
+        let rd = std::fs::read_dir(cwd).map_err(|e| format!("读取本地目录 {} 失败：{e}", cwd.display()))?;
+        let mut entries = Vec::new();
+        for item in rd {
+            let item = item.map_err(|e| format!("读取本地目录失败：{e}"))?;
+            let name = item.file_name().to_string_lossy().to_string();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let is_symlink = meta.file_type().is_symlink();
+            let is_dir = if is_symlink {
+                // 不跟随符号链接：符号链接按文件展示，不当作可进入目录。
+                false
+            } else {
+                meta.is_dir()
+            };
+            entries.push(LocalEntry {
+                name,
+                path,
+                is_dir,
+                is_symlink,
+                size: if is_dir { 0 } else { meta.len() },
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    /// 打开本地浏览器（上传选择本地文件/目录）。
+    pub fn open_local_browser(&mut self, session_id: SessionId) {
+        let Some(rt) = self.sftp_runtimes.get(&session_id) else {
+            self.set_status("会话未打开 SFTP", StatusKind::Info);
+            return;
+        };
+        let remote_dir = if rt.cwd.is_empty() { ".".to_string() } else { rt.cwd.clone() };
+        let (cwd, notice) = self.resolve_download_dir();
+        let show_hidden = self.config.general.show_hidden_files;
+        let mut error = None;
+        let entries = match Self::read_local_entries(&cwd, show_hidden) {
+            Ok(e) => e,
+            Err(e) => {
+                error = Some(e);
+                Vec::new()
+            }
+        };
+        self.modal = Some(Modal::LocalBrowser(LocalBrowserModal {
+            session: session_id,
+            remote_dir,
+            cwd,
+            entries,
+            selected: 0,
+            show_hidden,
+            filter: FilterState::default(),
+            path_editing: false,
+            path_input: String::new(),
+            error,
+            notice,
+            last_click: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 本地浏览器：进入目录/切换到指定目录。
+    pub fn local_browser_goto(lb: &mut LocalBrowserModal, dir: PathBuf) {
+        match Self::read_local_entries(&dir, lb.show_hidden) {
+            Ok(entries) => {
+                lb.cwd = dir;
+                lb.entries = entries;
+                lb.selected = 0;
+                lb.filter = FilterState::default();
+                lb.path_editing = false;
+                lb.path_input.clear();
+                lb.error = None;
+                lb.notice = None;
+                lb.last_click = None;
+            }
+            Err(e) => {
+                lb.error = Some(e);
+                lb.path_editing = false;
+            }
+        }
+    }
+
+    /// 本地浏览器：上级目录。
+    pub fn local_browser_parent(lb: &mut LocalBrowserModal) {
+        if let Some(parent) = lb.cwd.parent() {
+            let parent = parent.to_path_buf();
+            Self::local_browser_goto(lb, parent);
+        }
+    }
+
+    /// 本地浏览器：应用路径输入栏（绝对路径或 `~` 开头）。
+    pub fn local_browser_apply_path(lb: &mut LocalBrowserModal) {
+        let raw = lb.path_input.trim().to_string();
+        if raw.is_empty() {
+            lb.error = Some("路径不能为空".to_string());
+            lb.path_editing = false;
+            return;
+        }
+        let expanded = crate::ssh::expand_tilde(&raw);
+        let target = if expanded.is_absolute() { expanded } else { lb.cwd.join(expanded) };
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => {
+                Self::local_browser_goto(lb, target);
+            }
+            Ok(meta) if meta.is_file() => {
+                let name = target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                if let Some(parent) = target.parent() {
+                    Self::local_browser_goto(lb, parent.to_path_buf());
+                    if let Some(pos) = lb.entries.iter().position(|e| e.name == name) {
+                        lb.selected = pos;
+                    }
+                    lb.path_editing = false;
+                }
+            }
+            Ok(_) => {
+                lb.error = Some(format!("不是文件或目录：{}", target.display()));
+                lb.path_editing = false;
+            }
+            Err(_) => {
+                lb.error = Some(format!("路径不存在：{}", target.display()));
+                lb.path_editing = false;
+            }
+        }
+    }
+
+    /// 本地浏览器：过滤后把选中项收敛到第一个可见条目。
+    pub fn local_browser_clamp_selection(lb: &mut LocalBrowserModal) {
+        let visible = lb.filtered_indices();
+        if visible.is_empty() {
+            lb.selected = 0;
+        } else if !visible.contains(&lb.selected) {
+            lb.selected = visible[0];
+        }
+    }
+
+    /// 本地浏览器：生成“上传当前选中条目”的动作（符号链接/空列表返回中文错误）。
+    fn local_browser_upload_action(lb: &LocalBrowserModal) -> Result<Action, String> {
+        let Some(entry) = lb.entries.get(lb.selected) else {
+            return Err("没有选中的条目".to_string());
+        };
+        if entry.is_symlink {
+            return Err(format!("不跟随符号链接：{}", entry.name));
+        }
+        Ok(Action::UploadLocalPath { session: lb.session, local: entry.path.clone() })
+    }
+
+    /// 本地浏览器：移动选中项（只在过滤后的可见条目中移动）。
+    pub fn local_browser_move(lb: &mut LocalBrowserModal, delta: isize) {
+        let visible = lb.filtered_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let pos = visible.iter().position(|&i| i == lb.selected);
+        let next_pos = match pos {
+            Some(p) => {
+                let n = p as isize + delta;
+                if n < 0 {
+                    0
+                } else if n as usize >= visible.len() {
+                    visible.len() - 1
+                } else {
+                    n as usize
+                }
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        lb.selected = visible[next_pos];
+    }
+
+    /// 本地浏览器：切换隐藏文件并重载当前目录。
+    pub fn local_browser_toggle_hidden(lb: &mut LocalBrowserModal) {
+        lb.show_hidden = !lb.show_hidden;
+        let selected_name = lb.entries.get(lb.selected).map(|e| e.name.clone());
+        let cwd = lb.cwd.clone();
+        Self::local_browser_goto(lb, cwd);
+        if let Some(name) = selected_name {
+            if let Some(pos) = lb.entries.iter().position(|e| e.name == name) {
+                lb.selected = pos;
+            }
+        }
+    }
+
+    /// 打开某会话的 SFTP 运行时（真实打开 sftp 子系统并异步列目录；重连时优先原 cwd，失败回退 home）。
+    pub async fn open_sftp_session(
+        &mut self,
+        session_id: SessionId,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let live_handle = self.record_by_id(session_id).and_then(|r| {
+            if r.is_connected() {
+                r.live().map(|l| l.handle.clone())
+            } else {
+                None
+            }
+        });
+        let Some(handle) = live_handle else {
+            self.set_status("会话未连接，无法打开 SFTP", StatusKind::Info);
+            return;
+        };
+        let show_hidden = self.config.general.show_hidden_files;
+        let raw = match crate::ssh::open_sftp(&handle).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_status(format!("打开 SFTP 失败: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        let session = Arc::new(SftpSession::from_inner(raw));
+        let resume = self.sftp_resume_cwd.remove(&session_id);
+        let gen = {
+            let rt = self
+                .sftp_runtimes
+                .entry(session_id)
+                .or_insert_with(|| SftpRuntime::new(session_id, show_hidden));
+            rt.generation = rt.generation.wrapping_add(1).max(1);
+            rt.session = Some(session.clone());
+            rt.show_hidden = show_hidden;
+            rt.pending_ops = rt.pending_ops.saturating_add(1);
+            rt.message = Some("正在连接 SFTP…".into());
+            rt.sync_busy();
+            rt.generation
+        };
+        self.sftp_visible = true;
+        self.force_redraw = true;
+        Self::spawn_initial_list(session, session_id, gen, resume, show_hidden, app_tx.clone());
+    }
+
+    fn spawn_initial_list(
+        session: Arc<SftpSession>,
+        session_id: SessionId,
+        generation: u32,
+        resume: Option<String>,
+        show_hidden: bool,
+        app_tx: mpsc::UnboundedSender<AppEvent>,
+    ) {
+        tokio::spawn(async move {
+            let mut notice: Option<String> = None;
+            let cwd = match resume {
+                Some(dir) => match session.list(&dir, show_hidden).await {
+                    Ok(entries) => {
+                        let _ = app_tx.send(AppEvent::Sftp(SftpEvent::Listed {
+                            session: session_id,
+                            generation,
+                            cwd: dir,
+                            entries,
+                            notice: None,
+                        }));
+                        return;
+                    }
+                    Err(e) => match session.home().await {
+                        Ok(home) => {
+                            notice = Some(format!("原目录 {dir} 不可用（{e}），已回到主目录"));
+                            home
+                        }
+                        Err(e2) => {
+                            let _ = app_tx.send(AppEvent::Sftp(SftpEvent::ListFailed {
+                                session: session_id,
+                                generation,
+                                message: format!("列目录失败：{e}；无法获取家目录：{e2}"),
+                            }));
+                            return;
+                        }
+                    },
+                },
+                None => match session.home().await {
+                    Ok(home) => home,
+                    Err(e) => {
+                        let _ = app_tx.send(AppEvent::Sftp(SftpEvent::ListFailed {
+                            session: session_id,
+                            generation,
+                            message: e,
+                        }));
+                        return;
+                    }
+                },
+            };
+            match session.list(&cwd, show_hidden).await {
+                Ok(entries) => {
+                    let _ = app_tx.send(AppEvent::Sftp(SftpEvent::Listed {
+                        session: session_id,
+                        generation,
+                        cwd,
+                        entries,
+                        notice,
+                    }));
+                }
+                Err(e) => {
+                    let _ = app_tx.send(AppEvent::Sftp(SftpEvent::ListFailed {
+                        session: session_id,
+                        generation,
+                        message: e,
+                    }));
+                }
+            }
+        });
+    }
+
+    /// 为指定会话启动一次目录列举（并发安全，事件携带 generation）。
+    pub fn spawn_sftp_list(
+        &mut self,
+        session_id: SessionId,
+        path: Option<String>,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) -> bool {
+        let Some(rt) = self.sftp_runtimes.get_mut(&session_id) else {
+            return false;
+        };
+        let Some(session) = rt.session.clone() else {
+            return false;
+        };
+        let generation = rt.generation;
+        let target = match path {
+            Some(p) if !p.is_empty() => p,
+            _ => {
+                if rt.cwd.is_empty() {
+                    ".".to_string()
+                } else {
+                    rt.cwd.clone()
+                }
+            }
+        };
+        let show_hidden = rt.show_hidden;
+        rt.pending_ops = rt.pending_ops.saturating_add(1);
+        rt.sync_busy();
+        self.force_redraw = true;
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            match session.list(&target, show_hidden).await {
+                Ok(entries) => {
+                    let _ = tx.send(AppEvent::Sftp(SftpEvent::Listed {
+                        session: session_id,
+                        generation,
+                        cwd: target,
+                        entries,
+                        notice: None,
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Sftp(SftpEvent::ListFailed {
+                        session: session_id,
+                        generation,
+                        message: e,
+                    }));
+                }
+            }
+        });
+        true
+    }
+
+    /// SFTP：进入目录（`..` 表示上一级）。
+    pub fn sftp_enter_dir(
+        &mut self,
+        session_id: SessionId,
+        path: String,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let target = if path == ".." {
+            let cwd = self.sftp_runtimes.get(&session_id).map(|rt| rt.cwd.clone()).unwrap_or_default();
+            crate::sftp::remote_parent(if cwd.is_empty() { "/" } else { &cwd })
+        } else {
+            path
+        };
+        if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+            rt.filter = FilterState::default();
+        }
+        self.spawn_sftp_list(session_id, Some(target), app_tx);
+    }
+
+    /// SFTP：刷新当前目录（清空过滤）。
+    pub fn sftp_refresh(&mut self, session_id: SessionId, app_tx: &mpsc::UnboundedSender<AppEvent>) {
+        if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+            rt.filter = FilterState::default();
+        }
+        let path = self.sftp_runtimes.get(&session_id).map(|rt| rt.cwd.clone());
+        self.spawn_sftp_list(session_id, path, app_tx);
+    }
+
+    /// SFTP：新建目录（后台执行，结果带 generation 校验）。
+    pub fn submit_sftp_mkdir(
+        &mut self,
+        session_id: SessionId,
+        path: String,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(rt) = self.sftp_runtimes.get_mut(&session_id) else {
+            return;
+        };
+        let Some(session) = rt.session.clone() else {
+            self.set_status("会话未打开 SFTP", StatusKind::Info);
+            return;
+        };
+        let generation = rt.generation;
+        rt.pending_ops = rt.pending_ops.saturating_add(1);
+        rt.sync_busy();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let ev = match session.mkdir(&path).await {
+                Ok(message) => {
+                    SftpEvent::OperationDone { session: session_id, generation, message, refresh: true }
+                }
+                Err(message) => SftpEvent::OperationFailed { session: session_id, generation, message },
+            };
+            let _ = tx.send(AppEvent::Sftp(ev));
+        });
+    }
+
+    /// SFTP：删除文件或目录（后台执行）。
+    pub fn submit_sftp_remove(
+        &mut self,
+        session_id: SessionId,
+        path: String,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(rt) = self.sftp_runtimes.get_mut(&session_id) else {
+            return;
+        };
+        let Some(session) = rt.session.clone() else {
+            return;
+        };
+        let generation = rt.generation;
+        rt.pending_ops = rt.pending_ops.saturating_add(1);
+        rt.sync_busy();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let ev = match session.remove(&path).await {
+                Ok(message) => {
+                    SftpEvent::OperationDone { session: session_id, generation, message, refresh: true }
+                }
+                Err(message) => SftpEvent::OperationFailed { session: session_id, generation, message },
+            };
+            let _ = tx.send(AppEvent::Sftp(ev));
+        });
+    }
+
+    /// SFTP：提交重命名（目标已存在时先弹覆盖确认）。
+    pub async fn submit_sftp_rename(
+        &mut self,
+        session_id: SessionId,
+        old: String,
+        new: String,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        if old == new {
+            return;
+        }
+        let Some((session, generation)) =
+            self.sftp_runtimes.get(&session_id).and_then(|rt| rt.session.clone().map(|s| (s, rt.generation)))
+        else {
+            self.set_status("会话未打开 SFTP", StatusKind::Info);
+            return;
+        };
+        match session.exists(&new).await {
+            Ok(true) => {
+                self.overwrite_pending =
+                    Some(OverwritePending::Rename { session: session_id, old, new: new.clone() });
+                self.modal = Some(Modal::OverwriteConfirm(OverwriteConfirmModal {
+                    session: session_id,
+                    count: 1,
+                    files: vec![new.clone()],
+                    message: format!("目标 {new} 已存在，是否覆盖？"),
+                }));
+                let _ = generation;
+                self.force_redraw = true;
+            }
+            Ok(false) => self.submit_rename_now(session_id, old, new, app_tx),
+            Err(e) => self.set_status(e, StatusKind::Error),
+        }
+    }
+
+    /// SFTP：执行重命名替换（后台执行；`posix_rename` 优先并带回退）。
+    pub fn submit_rename_now(
+        &mut self,
+        session_id: SessionId,
+        old: String,
+        new: String,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(rt) = self.sftp_runtimes.get_mut(&session_id) else {
+            return;
+        };
+        let Some(session) = rt.session.clone() else {
+            return;
+        };
+        let generation = rt.generation;
+        rt.pending_ops = rt.pending_ops.saturating_add(1);
+        rt.sync_busy();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let ev = match session.rename_replace(&old, &new).await {
+                Ok(()) => SftpEvent::OperationDone {
+                    session: session_id,
+                    generation,
+                    message: format!("已重命名为 {new}"),
+                    refresh: true,
+                },
+                Err(message) => SftpEvent::OperationFailed { session: session_id, generation, message },
+            };
+            let _ = tx.send(AppEvent::Sftp(ev));
+        });
+    }
+
+    /// 停止并移除某会话的 SFTP runtime（断开/关闭/重连前调用；等待取消任务、清理临时文件）。
+    pub async fn stop_sftp_runtime(&mut self, session_id: SessionId) {
+        self.cancel_overwrite_for_session(session_id);
+        let Some(mut rt) = self.sftp_runtimes.remove(&session_id) else {
+            return;
+        };
+        if !rt.cwd.is_empty() {
+            self.sftp_resume_cwd.insert(session_id, rt.cwd.clone());
+        }
+        if let Some(abort) = rt.scan_abort.take() {
+            abort.abort();
+        }
+        if let Some(active) = rt.active.take() {
+            let _ = active.cancel_tx.send(true);
+            let mut join = active.join;
+            let temp = active.temp.clone();
+            let mut done_rx = active.done_rx;
+            let mut cleanup_remote = Vec::new();
+            if let Some(rx) = done_rx.as_mut() {
+                match tokio::time::timeout(Duration::from_millis(2600), rx).await {
+                    Ok(Ok(outcome)) => {
+                        cleanup_remote = outcome.cleanup_remote();
+                        let _ = tokio::time::timeout(Duration::from_millis(200), &mut join).await;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        join.abort();
+                        let _ = join.await;
+                    }
+                }
+            } else {
+                join.abort();
+                let _ = join.await;
+            }
+            if let Some(TempLocation::Local(path)) = temp.take() {
+                let _ = tokio::fs::remove_file(path).await;
+            } else if let Some(TempLocation::Remote(path)) = temp.current() {
+                if !cleanup_remote.contains(&path) {
+                    cleanup_remote.push(path);
+                }
+            }
+            if let Some(session) = rt.session.clone() {
+                for path in cleanup_remote {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(800), session.inner().remove_file(&path))
+                            .await;
+                }
+            }
+        }
+        if let Some(rt2) = self.sftp_runtimes.get_mut(&session_id) {
+            rt2.sync_busy();
+        }
+        // 当前焦点在 SFTP 且活动会话已无 runtime：收回焦点。
+        self.ensure_focus_visible();
+        self.force_redraw = true;
+    }
+
+    /// 取消当前活动传输：取消信号 → 等待任务内 2s close → 超时 abort → 递增 generation
+    /// → 丢弃旧 Arc → 重建 SFTP 会话（旧事件按 generation 丢弃）→ 重列当前目录并推进队列。
+    pub async fn cancel_active_transfer(
+        &mut self,
+        session_id: SessionId,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) -> bool {
+        let Some(rt) = self.sftp_runtimes.get_mut(&session_id) else {
+            return false;
+        };
+        let Some(active) = rt.active.take() else {
+            return false;
+        };
+        let new_gen = rt.generation.wrapping_add(1).max(1);
+        rt.generation = new_gen;
+        rt.session = None;
+        rt.rebuilding = true;
+        rt.pending_ops = 0;
+        rt.message = Some("正在取消传输并重建 SFTP 会话…".into());
+        rt.sync_busy();
+        self.force_redraw = true;
+
+        let _ = active.cancel_tx.send(true);
+        let ActiveTransfer { join, temp, done_rx, .. } = active;
+        let mut join = join;
+        let mut done_rx = done_rx;
+        let mut cleanup_remote = Vec::new();
+        if let Some(rx) = done_rx.as_mut() {
+            match tokio::time::timeout(Duration::from_millis(2600), rx).await {
+                Ok(Ok(outcome)) => {
+                    cleanup_remote = outcome.cleanup_remote();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), &mut join).await;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    join.abort();
+                    let _ = join.await;
+                }
+            }
+        } else {
+            join.abort();
+            let _ = join.await;
+        }
+        if let Some(TempLocation::Local(path)) = temp.take() {
+            let _ = tokio::fs::remove_file(path).await;
+        } else if let Some(TempLocation::Remote(path)) = temp.current() {
+            if !cleanup_remote.contains(&path) {
+                cleanup_remote.push(path);
+            }
+        }
+
+        let Some(handle) = self.record_by_id(session_id).and_then(|r| r.live().map(|l| l.handle.clone()))
+        else {
+            if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+                if rt.generation == new_gen {
+                    rt.rebuilding = false;
+                    rt.message = Some("会话已断开，无法重建 SFTP".into());
+                    rt.sync_busy();
+                }
+            }
+            self.set_status("会话已断开，无法重建 SFTP", StatusKind::Error);
+            return false;
+        };
+        let raw = match crate::ssh::open_sftp(&handle).await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+                    if rt.generation == new_gen {
+                        rt.rebuilding = false;
+                        rt.message = Some(format!("重建 SFTP 失败：{e}"));
+                        rt.sync_busy();
+                    }
+                }
+                self.set_status(format!("重建 SFTP 失败：{e}"), StatusKind::Error);
+                self.force_redraw = true;
+                return false;
+            }
+        };
+        let new_session = Arc::new(SftpSession::from_inner(raw));
+        for path in cleanup_remote {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(1), new_session.inner().remove_file(&path)).await;
+        }
+        let ok = match self.sftp_runtimes.get_mut(&session_id) {
+            Some(rt) if rt.generation == new_gen => {
+                rt.session = Some(new_session);
+                rt.rebuilding = false;
+                rt.message = Some("已取消传输，SFTP 会话已重建".into());
+                rt.sync_busy();
+                true
+            }
+            _ => false,
+        };
+        self.set_status("已取消传输", StatusKind::Info);
+        self.force_redraw = true;
+        if ok {
+            let cwd = self.sftp_runtimes.get(&session_id).map(|rt| rt.cwd.clone()).unwrap_or_default();
+            let path = if cwd.is_empty() { Some(".".to_string()) } else { Some(cwd) };
+            self.spawn_sftp_list(session_id, path, app_tx);
+            self.advance_transfer_queue(session_id, app_tx).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 加入上传任务队列（远程目标为当前目录）。
+    pub async fn start_local_upload(
+        &mut self,
+        session_id: SessionId,
+        local: PathBuf,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(rt) = self.sftp_runtimes.get(&session_id) else {
+            self.set_status("请先打开 SFTP 面板", StatusKind::Info);
+            return;
+        };
+        let remote_dir = if rt.cwd.is_empty() { ".".to_string() } else { rt.cwd.clone() };
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        let job = TransferJob { id, session_id, kind: TransferJobKind::Upload { local, remote_dir } };
+        let name = job.display_name();
+        if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+            rt.queue.push_back(job);
+            rt.sync_busy();
+        }
+        self.set_status(format!("已加入上传队列：{name}"), StatusKind::Info);
+        self.force_redraw = true;
+        self.advance_transfer_queue(session_id, app_tx).await;
+    }
+
+    /// 加入下载任务队列。
+    pub async fn start_download(
+        &mut self,
+        session_id: SessionId,
+        remote: String,
+        local_dir: PathBuf,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        if !self.sftp_runtimes.contains_key(&session_id) {
+            self.set_status("请先打开 SFTP 面板", StatusKind::Info);
+            return;
+        }
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        let job = TransferJob { id, session_id, kind: TransferJobKind::Download { remote, local_dir } };
+        let name = job.display_name();
+        if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+            rt.queue.push_back(job);
+            rt.sync_busy();
+        }
+        self.set_status(format!("已加入下载队列：{name}"), StatusKind::Info);
+        self.force_redraw = true;
+        self.advance_transfer_queue(session_id, app_tx).await;
+    }
+
+    /// 推进每会话传输队列：一次只预扫描/执行一个任务。
+    pub async fn advance_transfer_queue(
+        &mut self,
+        session_id: SessionId,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(rt) = self.sftp_runtimes.get_mut(&session_id) else {
+            return;
+        };
+        if rt.active.is_some() || rt.scanning || rt.pending_plan.is_some() || rt.rebuilding {
+            return;
+        }
+        let Some(session) = rt.session.clone() else {
+            return;
+        };
+        let Some(job) = rt.queue.pop_front() else {
+            if rt.batch_policy.is_some() {
+                rt.batch_policy = None;
+                rt.sync_busy();
+            }
+            return;
+        };
+        let generation = rt.generation;
+        rt.scanning = true;
+        rt.scan_job = Some(job.clone());
+        rt.sync_busy();
+        self.force_redraw = true;
+        let tx = app_tx.clone();
+        let job_for_task = job.clone();
+        let scan_task = tokio::spawn(async move {
+            let result: Result<(FilePlan, Vec<String>), String> = match &job_for_task.kind {
+                TransferJobKind::Upload { local, remote_dir } => {
+                    match crate::transfer::plan_upload(local, remote_dir) {
+                        Ok(plan) => match crate::transfer::scan_conflicts(&session, &plan).await {
+                            Ok(conflicts) => Ok((plan, conflicts)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                TransferJobKind::Download { remote, local_dir } => {
+                    match crate::transfer::plan_download(&session, remote, local_dir).await {
+                        Ok(plan) => match crate::transfer::scan_conflicts(&session, &plan).await {
+                            Ok(conflicts) => Ok((plan, conflicts)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            let ev = match result {
+                Ok((plan, conflicts)) => SftpEvent::ScanDone {
+                    session: session_id,
+                    generation,
+                    job_id: job_for_task.id,
+                    plan,
+                    conflicts,
+                },
+                Err(message) => SftpEvent::ScanFailed {
+                    session: session_id,
+                    generation,
+                    job_id: job_for_task.id,
+                    message,
+                },
+            };
+            let _ = tx.send(AppEvent::Sftp(ev));
+        });
+        if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+            rt.scan_abort = Some(scan_task.abort_handle());
+        }
+    }
+
+    fn start_transfer_task(
+        &mut self,
+        session_id: SessionId,
+        generation: u32,
+        job: TransferJob,
+        plan: FilePlan,
+        skip_existing: bool,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(session) = self.sftp_runtimes.get(&session_id).and_then(|rt| rt.session.clone()) else {
+            self.set_status("会话未打开 SFTP", StatusKind::Info);
+            return;
+        };
+        let task_id = job.id;
+        let direction = plan.direction();
+        let file_name = job.display_name();
+        let total = plan.total_bytes();
+        let file_count = plan.file_count();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let temp = Arc::new(TempTracker::default());
+        let temp_task = temp.clone();
+        let tx_progress = app_tx.clone();
+        let cb: ProgressCallback = Arc::new(move |info: TransferProgressInfo| {
+            let _ = tx_progress.send(AppEvent::Sftp(SftpEvent::TransferProgress {
+                session: session_id,
+                generation,
+                task_id,
+                info,
+            }));
+        });
+        let tx_done = app_tx.clone();
+        let plan_for_task = plan.clone();
+        let session_for_task = session.clone();
+        let join = tokio::spawn(async move {
+            let outcome = crate::transfer::execute_plan(
+                &session_for_task,
+                &plan_for_task,
+                TransferOptions { skip_existing },
+                cancel_rx,
+                Some(cb),
+                temp_task,
+            )
+            .await;
+            let ev = match &outcome {
+                TransferOutcome::Done { message, skipped } => SftpEvent::TransferDone {
+                    session: session_id,
+                    generation,
+                    task_id,
+                    message: message.clone(),
+                    skipped: *skipped,
+                },
+                TransferOutcome::Cancelled { message, .. } => SftpEvent::TransferCancelled {
+                    session: session_id,
+                    generation,
+                    task_id,
+                    message: message.clone(),
+                },
+                TransferOutcome::Failed { message, .. } => SftpEvent::TransferFailed {
+                    session: session_id,
+                    generation,
+                    task_id,
+                    message: message.clone(),
+                },
+            };
+            let _ = done_tx.send(outcome);
+            let _ = tx_done.send(AppEvent::Sftp(ev));
+        });
+        if let Some(rt) = self.sftp_runtimes.get_mut(&session_id) {
+            rt.pending_plan = None;
+            rt.active = Some(ActiveTransfer {
+                task_id,
+                direction,
+                file_name,
+                done: 0,
+                total,
+                file_index: 0,
+                file_count,
+                cancel_tx,
+                join,
+                temp,
+                done_rx: Some(done_rx),
+            });
+            rt.sync_busy();
+        }
+        self.force_redraw = true;
+    }
+
+    /// 处理覆盖确认选择。
+    pub async fn resolve_overwrite(
+        &mut self,
+        session_id: SessionId,
+        choice: OverwriteChoice,
+        app_tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        let Some(pending) = self.overwrite_pending.take() else {
+            if matches!(&self.modal, Some(Modal::OverwriteConfirm(m)) if m.session == session_id) {
+                self.modal = None;
+            }
+            return;
+        };
+        if pending.session_id() != session_id {
+            self.overwrite_pending = Some(pending);
+            return;
+        }
+        if matches!(&self.modal, Some(Modal::OverwriteConfirm(m)) if m.session == session_id) {
+            self.modal = None;
+        }
+        self.force_redraw = true;
+        match pending {
+            OverwritePending::Transfer { session, generation, job, plan, .. } => {
+                let valid = self
+                    .sftp_runtimes
+                    .get(&session)
+                    .is_some_and(|rt| rt.generation == generation && rt.pending_plan.is_some());
+                if !valid {
+                    self.set_status("已取消传输", StatusKind::Info);
+                    return;
+                }
+                match choice {
+                    OverwriteChoice::Cancel => {
+                        if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                            rt.pending_plan = None;
+                            rt.sync_busy();
+                        }
+                        self.set_status("已取消传输", StatusKind::Info);
+                        self.advance_transfer_queue(session, app_tx).await;
+                    }
+                    OverwriteChoice::Overwrite
+                    | OverwriteChoice::OverwriteAll
+                    | OverwriteChoice::Skip
+                    | OverwriteChoice::SkipAll => {
+                        let mut skip_existing =
+                            matches!(choice, OverwriteChoice::Skip | OverwriteChoice::SkipAll);
+                        if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                            rt.pending_plan = None;
+                            match choice {
+                                OverwriteChoice::OverwriteAll => {
+                                    rt.batch_policy = Some(BatchOverwrite::OverwriteAll)
+                                }
+                                OverwriteChoice::SkipAll => rt.batch_policy = Some(BatchOverwrite::SkipAll),
+                                _ => {}
+                            }
+                            if rt.batch_policy == Some(BatchOverwrite::SkipAll) {
+                                skip_existing = true;
+                            }
+                            rt.sync_busy();
+                        }
+                        self.start_transfer_task(session, generation, job, plan, skip_existing, app_tx);
+                    }
+                }
+            }
+            OverwritePending::Rename { session, old, new } => match choice {
+                OverwriteChoice::Overwrite | OverwriteChoice::OverwriteAll => {
+                    self.submit_rename_now(session, old, new, app_tx);
+                }
+                OverwriteChoice::Skip | OverwriteChoice::SkipAll => {
+                    self.set_status("已跳过重命名", StatusKind::Info);
+                }
+                OverwriteChoice::Cancel => {
+                    self.set_status("已取消重命名", StatusKind::Info);
+                }
+            },
+        }
+    }
+
+    /// 处理 SFTP 后台事件（generation 校验、队列推进）。
+    pub async fn handle_sftp_event(&mut self, ev: SftpEvent, app_tx: &mpsc::UnboundedSender<AppEvent>) {
+        let mut advance_session: Option<SessionId> = None;
+        match ev {
+            SftpEvent::Listed { session, generation, cwd, entries, notice } => {
+                let mut ok = false;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation {
+                        rt.pending_ops = rt.pending_ops.saturating_sub(1);
+                        rt.cwd = cwd;
+                        rt.entries = entries;
+                        rt.selected = 0;
+                        rt.filter = FilterState::default();
+                        if let Some(n) = notice {
+                            rt.message = Some(n);
+                        } else if rt.message.as_deref() == Some("正在连接 SFTP…") {
+                            rt.message = None;
+                        }
+                        rt.sync_busy();
+                        ok = true;
+                    }
+                }
+                if ok {
+                    self.force_redraw = true;
+                    advance_session = Some(session);
+                }
+            }
+            SftpEvent::ListFailed { session, generation, message } => {
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation {
+                        rt.pending_ops = rt.pending_ops.saturating_sub(1);
+                        rt.message = Some(message.clone());
+                        rt.sync_busy();
+                        self.set_status(message, StatusKind::Error);
+                        self.force_redraw = true;
+                    }
+                }
+            }
+            SftpEvent::OperationDone { session, generation, message, refresh } => {
+                let mut ok = false;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation {
+                        rt.pending_ops = rt.pending_ops.saturating_sub(1);
+                        rt.message = Some(message.clone());
+                        rt.sync_busy();
+                        ok = true;
+                    }
+                }
+                if ok {
+                    self.set_status(message, StatusKind::Success);
+                    self.force_redraw = true;
+                    if refresh {
+                        self.spawn_sftp_list(session, None, app_tx);
+                    }
+                    advance_session = Some(session);
+                }
+            }
+            SftpEvent::OperationFailed { session, generation, message } => {
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation {
+                        rt.pending_ops = rt.pending_ops.saturating_sub(1);
+                        rt.message = Some(message.clone());
+                        rt.sync_busy();
+                        self.set_status(message, StatusKind::Error);
+                        self.force_redraw = true;
+                    }
+                }
+            }
+            SftpEvent::ScanDone { session, generation, job_id, plan, conflicts } => {
+                let mut job_for_confirm: Option<(TransferJob, u32, FilePlan, Vec<String>)> = None;
+                let mut start_task: Option<(u32, TransferJob, FilePlan, bool)> = None;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation
+                        && rt.scanning
+                        && rt.scan_job.as_ref().is_some_and(|j| j.id == job_id)
+                    {
+                        rt.scanning = false;
+                        rt.scan_abort = None;
+                        let job = rt.scan_job.take();
+                        if let Some(job) = job {
+                            if conflicts.is_empty() {
+                                rt.sync_busy();
+                                start_task = Some((generation, job, plan, false));
+                            } else {
+                                match rt.batch_policy {
+                                    Some(BatchOverwrite::OverwriteAll) => {
+                                        rt.sync_busy();
+                                        start_task = Some((generation, job, plan, false));
+                                    }
+                                    Some(BatchOverwrite::SkipAll) => {
+                                        rt.sync_busy();
+                                        start_task = Some((generation, job, plan, true));
+                                    }
+                                    _ => {
+                                        let prepared = PreparedTransfer {
+                                            job: job.clone(),
+                                            plan: plan.clone(),
+                                            conflicts: conflicts.clone(),
+                                        };
+                                        rt.pending_plan = Some(prepared);
+                                        rt.sync_busy();
+                                        job_for_confirm = Some((job, generation, plan, conflicts));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((generation, job, plan, skip)) = start_task {
+                    self.start_transfer_task(session, generation, job, plan, skip, app_tx);
+                } else if let Some((job, generation, plan, conflicts)) = job_for_confirm {
+                    // 覆盖确认期间若已切换会话：取消该任务（按方案）。
+                    if self.active_session().map(|r| r.id) != Some(session) {
+                        if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                            rt.pending_plan = None;
+                            rt.sync_busy();
+                        }
+                        self.set_status("已取消传输", StatusKind::Info);
+                        advance_session = Some(session);
+                    } else {
+                        self.overwrite_pending = Some(OverwritePending::Transfer {
+                            session,
+                            generation,
+                            job,
+                            plan,
+                            conflicts: conflicts.clone(),
+                        });
+                        self.modal = Some(Modal::OverwriteConfirm(OverwriteConfirmModal {
+                            session,
+                            count: conflicts.len(),
+                            files: conflicts.iter().take(5).cloned().collect(),
+                            message: format!("覆盖 {} 个已存在文件？", conflicts.len()),
+                        }));
+                        self.force_redraw = true;
+                    }
+                }
+            }
+            SftpEvent::ScanFailed { session, generation, job_id, message } => {
+                let mut ok = false;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation
+                        && rt.scanning
+                        && rt.scan_job.as_ref().is_some_and(|j| j.id == job_id)
+                    {
+                        rt.scanning = false;
+                        rt.scan_job = None;
+                        rt.scan_abort = None;
+                        rt.message = Some(message.clone());
+                        rt.sync_busy();
+                        ok = true;
+                    }
+                }
+                if ok {
+                    self.set_status(format!("传输失败：{message}"), StatusKind::Error);
+                    self.force_redraw = true;
+                    advance_session = Some(session);
+                }
+            }
+            SftpEvent::TransferProgress { session, generation, task_id, info } => {
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation {
+                        if let Some(active) = rt.active.as_mut() {
+                            if active.task_id == task_id {
+                                active.direction = info.direction;
+                                active.file_name = info.file_name;
+                                active.done = info.done;
+                                active.total = info.total;
+                                active.file_index = info.file_index;
+                                active.file_count = info.file_count;
+                                self.force_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            SftpEvent::TransferDone { session, generation, task_id, message, skipped } => {
+                let mut ok = false;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation && rt.active.as_ref().is_some_and(|a| a.task_id == task_id)
+                    {
+                        rt.active.take();
+                        rt.message = Some(message.clone());
+                        if rt.queue.is_empty() && rt.pending_plan.is_none() && !rt.scanning {
+                            rt.batch_policy = None;
+                        }
+                        rt.sync_busy();
+                        ok = true;
+                    }
+                }
+                if ok {
+                    let text = if skipped > 0 {
+                        format!("{message}（已跳过 {skipped} 个已存在文件）")
+                    } else {
+                        message
+                    };
+                    self.set_status(text, StatusKind::Success);
+                    self.force_redraw = true;
+                    advance_session = Some(session);
+                }
+            }
+            SftpEvent::TransferFailed { session, generation, task_id, message } => {
+                let mut ok = false;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation && rt.active.as_ref().is_some_and(|a| a.task_id == task_id)
+                    {
+                        rt.active.take();
+                        rt.message = Some(message.clone());
+                        if rt.queue.is_empty() && rt.pending_plan.is_none() && !rt.scanning {
+                            rt.batch_policy = None;
+                        }
+                        rt.sync_busy();
+                        ok = true;
+                    }
+                }
+                if ok {
+                    self.set_status(message, StatusKind::Error);
+                    self.force_redraw = true;
+                    advance_session = Some(session);
+                }
+            }
+            SftpEvent::TransferCancelled { session, generation, task_id, message } => {
+                let mut ok = false;
+                if let Some(rt) = self.sftp_runtimes.get_mut(&session) {
+                    if rt.generation == generation && rt.active.as_ref().is_some_and(|a| a.task_id == task_id)
+                    {
+                        rt.active.take();
+                        rt.message = Some(message.clone());
+                        rt.sync_busy();
+                        ok = true;
+                    }
+                }
+                if ok {
+                    self.set_status(message, StatusKind::Info);
+                    self.force_redraw = true;
+                    advance_session = Some(session);
+                }
+            }
+        }
+        if let Some(session) = advance_session {
+            self.advance_transfer_queue(session, app_tx).await;
+        }
     }
 
     /// 取出并清除“重连成功后重新打开 SFTP”标记。
@@ -5656,6 +7500,20 @@ pub enum Action {
     /// 端口转发：删除规则。
     DeleteForwardRule {
         rule_id: String,
+    },
+    /// SFTP：上传本地文件或目录（来自本地浏览器/旧路径输入）。
+    UploadLocalPath {
+        session: SessionId,
+        local: PathBuf,
+    },
+    /// 覆盖确认选择。
+    ResolveOverwrite {
+        session: SessionId,
+        choice: OverwriteChoice,
+    },
+    /// SFTP：取消当前活动传输并重建 SFTP 会话。
+    SftpCancelTransfer {
+        session: SessionId,
     },
     /// 复制选中内容。
     CopySelection,
@@ -5951,7 +7809,7 @@ mod tests {
         assert!(matches!(actions.as_slice(), [Action::SftpRename { session: 7 }]), "{actions:?}");
         let actions = s.handle_key(ch('h'));
         assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]), "{actions:?}");
-        assert!(s.sftp.as_ref().unwrap().show_hidden);
+        assert!(s.active_sftp().unwrap().show_hidden);
         assert_eq!(s.focus, Focus::Sftp, "SFTP 焦点下 h 仍切换隐藏文件而不是移动焦点");
         let actions = s.handle_key(ch('p'));
         assert!(actions.is_empty(), "SFTP 焦点下 p 不应触发 SetHostPassword：{actions:?}");
@@ -6439,14 +8297,19 @@ mod tests {
 
     // ---- B. 焦点切换 + Vim 模式 ----------------------------------------
 
+    fn set_test_sftp(a: &mut App, session: SessionId, cwd: &str, entries: Vec<crate::sftp::SftpEntry>) {
+        a.sftp_runtimes.insert(session, SftpRuntime::for_test(session, cwd, entries));
+    }
+
     fn app_with_sftp() -> App {
         use crate::sftp::SftpEntry;
         let mut a = app();
         a.sftp_visible = true;
-        a.sftp = Some(SftpPanel {
-            session: 7,
-            cwd: "/home/user".into(),
-            entries: vec![
+        set_test_sftp(
+            &mut a,
+            7,
+            "/home/user",
+            vec![
                 SftpEntry {
                     name: "a.txt".into(),
                     path: "/home/user/a.txt".into(),
@@ -6462,11 +8325,7 @@ mod tests {
                     permissions: None,
                 },
             ],
-            selected: 0,
-            show_hidden: false,
-            busy: false,
-            message: None,
-        });
+        );
         a
     }
 
@@ -6513,6 +8372,7 @@ mod tests {
 
         // 有 SFTP 时 h/l 也参与循环。
         a.sftp_visible = true;
+        set_test_sftp(&mut a, 7, "/home/user", Vec::new());
         a.focus = Focus::Terminal;
         a.handle_key(ch('l'));
         assert_eq!(a.focus, Focus::Sidebar);
@@ -6539,6 +8399,7 @@ mod tests {
 
         // sidebar + terminal + SFTP：修复了以前 Terminal → SFTP → Terminal 跳过侧栏的 bug
         a.sftp_visible = true;
+        set_test_sftp(&mut a, 7, "/home/user", Vec::new());
         a.focus = Focus::Terminal;
         a.handle_key(key(KeyCode::Tab));
         assert_eq!(a.focus, Focus::Sidebar);
@@ -6559,6 +8420,7 @@ mod tests {
         let mut a = app();
         a.sidebar_visible = false;
         a.sftp_visible = true;
+        set_test_sftp(&mut a, 7, "/home/user", Vec::new());
         a.focus = Focus::Terminal;
         a.handle_key(key(KeyCode::Tab));
         assert_eq!(a.focus, Focus::Sftp);
@@ -6600,17 +8462,17 @@ mod tests {
         let mut a = app_with_sftp();
         a.focus = Focus::Sftp;
         a.handle_key(ch('j'));
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 1);
+        assert_eq!(a.active_sftp().unwrap().selected, 1);
         a.handle_key(ch('k'));
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        assert_eq!(a.active_sftp().unwrap().selected, 0);
         a.handle_key(ch('G'));
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 1);
+        assert_eq!(a.active_sftp().unwrap().selected, 1);
         a.handle_key(ch('g'));
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        assert_eq!(a.active_sftp().unwrap().selected, 0);
 
         // 保留现有快捷操作键：h 切换隐藏文件（而不是移动焦点）。
         let actions = a.handle_key(ch('h'));
-        assert!(a.sftp.as_ref().unwrap().show_hidden);
+        assert!(a.active_sftp().unwrap().show_hidden);
         assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]));
         assert_eq!(a.focus, Focus::Sftp);
 
@@ -6731,7 +8593,7 @@ mod tests {
         let actions = a.handle_key(ch('s'));
         assert!(matches!(actions.as_slice(), [Action::ToggleSftp]));
         assert!(!a.sftp_visible);
-        assert!(a.sftp.is_none());
+        assert!(a.sftp_runtimes.is_empty());
     }
 
     // ---- C. 命名凭证体系 -------------------------------------------------
@@ -7651,41 +9513,41 @@ mod tests {
             size: 3,
             permissions: None,
         };
-        a.sftp.as_mut().unwrap().entries.push(extra);
+        a.active_sftp_mut().unwrap().entries.push(extra);
         // entries: a.txt(0), docs(1), Beta.log(2)
 
         a.handle_key(ch('/'));
-        assert!(a.sftp_filter.active);
+        assert!(a.active_sftp().unwrap().filter.active);
         // 过滤输入期间字母进入输入框（x 不触发删除远端文件）。
         a.handle_key(ch('x'));
-        assert_eq!(a.sftp_filter.query, "x");
+        assert_eq!(a.active_sftp().unwrap().filter.query, "x");
         assert_eq!(a.filtered_sftp_indices(), vec![0], "a.txt 匹配 x");
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        assert_eq!(a.active_sftp().unwrap().selected, 0);
         // Ctrl+U 清空。
         a.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert!(a.sftp_filter.query.is_empty());
+        assert!(a.active_sftp().unwrap().filter.query.is_empty());
         // 不区分大小写子串匹配文件名：doc → docs(1)。
         for c in "DOC".chars() {
             a.handle_key(ch(c));
         }
         assert_eq!(a.filtered_sftp_indices(), vec![1]);
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 1);
+        assert_eq!(a.active_sftp().unwrap().selected, 1);
         a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!a.sftp_filter.active);
+        assert!(!a.active_sftp().unwrap().filter.active);
         let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             actions.as_slice(),
             [Action::SftpEnterDir { session: 7, path }] if path == "/home/user/docs"
         ));
-        assert!(a.sftp_filter.query.is_empty(), "进入目录应清空 SFTP 过滤");
-        assert!(!a.sftp_filter.active);
+        assert!(a.active_sftp().unwrap().filter.query.is_empty(), "进入目录应清空 SFTP 过滤");
+        assert!(!a.active_sftp().unwrap().filter.active);
 
         // 刷新也清空过滤。
-        a.sftp_filter.query = "a.txt".into();
-        a.sftp_filter.active = false;
+        a.active_sftp_mut().unwrap().filter.query = "a.txt".into();
+        a.active_sftp_mut().unwrap().filter.active = false;
         let actions = a.handle_key(ch('f'));
         assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]));
-        assert!(a.sftp_filter.query.is_empty(), "刷新应清空 SFTP 过滤");
+        assert!(a.active_sftp().unwrap().filter.query.is_empty(), "刷新应清空 SFTP 过滤");
 
         // 过滤后只有两个匹配项（a.txt 与 Beta.log），导航只在可见项之间移动。
         a.handle_key(ch('/'));
@@ -7694,10 +9556,10 @@ mod tests {
         }
         // "t" 匹配 a.txt(0) 和 Beta.log(2)（docs 不含 t）。
         assert_eq!(a.filtered_sftp_indices(), vec![0, 2]);
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 0);
+        assert_eq!(a.active_sftp().unwrap().selected, 0);
         a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         a.handle_key(ch('j'));
-        assert_eq!(a.sftp.as_ref().unwrap().selected, 2);
+        assert_eq!(a.active_sftp().unwrap().selected, 2);
         let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(
             matches!(
@@ -7721,10 +9583,10 @@ mod tests {
 
         // Esc 清空并退出输入。
         a.handle_key(ch('/'));
-        assert!(a.sftp_filter.active);
+        assert!(a.active_sftp().unwrap().filter.active);
         a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!a.sftp_filter.active);
-        assert!(a.sftp_filter.query.is_empty());
+        assert!(!a.active_sftp().unwrap().filter.active);
+        assert!(a.active_sftp().unwrap().filter.query.is_empty());
         assert_eq!(a.filtered_sftp_indices(), vec![0, 1, 2]);
     }
 
@@ -7865,17 +9727,9 @@ mod tests {
 
         // SFTP 面板属于被关闭的会话时一并清理。
         a.sftp_visible = true;
-        a.sftp = Some(SftpPanel {
-            session: id1,
-            cwd: "/".into(),
-            entries: Vec::new(),
-            selected: 0,
-            show_hidden: false,
-            busy: false,
-            message: None,
-        });
+        set_test_sftp(&mut a, id1, "/", Vec::new());
         a.remove_session_record(id1);
-        assert!(a.sftp.is_none());
+        assert!(!a.sftp_runtimes.contains_key(&id1));
         assert!(!a.sftp_visible);
         assert!(a.sessions.is_empty());
         assert_eq!(a.active, None);
@@ -8593,19 +10447,14 @@ mod tests {
         let mut a = App::new(cfg, None);
         let id = a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
         a.sftp_visible = true;
-        a.sftp = Some(SftpPanel {
-            session: id,
-            cwd: "/home".into(),
-            entries: Vec::new(),
-            selected: 0,
-            show_hidden: false,
-            busy: false,
-            message: None,
-        });
+        set_test_sftp(&mut a, id, "/home", Vec::new());
         let plan = a.on_ssh_disconnected(id, 1, SshFailure::ConnectionClosed);
         assert!(plan.is_some());
-        assert!(a.sftp.is_none() && !a.sftp_visible, "断开后应清理旧 SFTP 面板");
         assert!(a.record_by_id(id).unwrap().reload_sftp_after_reconnect);
+        // 主循环随后调用 stop_sftp_runtime 清理旧 runtime 并保留 resume cwd。
+        a.clear_sftp_for_session(id);
+        assert!(!a.sftp_runtimes.contains_key(&id));
+        assert_eq!(a.sftp_resume_cwd.get(&id).map(String::as_str), Some("/home"));
         assert!(a.take_reload_sftp_request(id), "应返回重载标记");
         assert!(!a.take_reload_sftp_request(id), "标记取出后清零");
     }
@@ -8785,34 +10634,25 @@ mod tests {
     }
 
     #[test]
-    fn switch_to_non_live_clears_sftp_singleton_and_moves_focus_to_terminal() {
+    fn switch_to_non_live_hides_sftp_and_moves_focus_but_preserves_runtime() {
         let mut a = app();
         let id1 = a.create_session_record(HostConfig::new("h1", "alpha", "1.1.1.1"));
         let _id2 = a.create_session_record(HostConfig::new("h2", "beta", "2.2.2.2"));
         a.active = Some(0);
         a.sftp_visible = true;
-        a.sftp = Some(SftpPanel {
-            session: id1,
-            cwd: "/home/alpha".into(),
-            entries: Vec::new(),
-            selected: 0,
-            show_hidden: false,
-            busy: false,
-            message: None,
-        });
+        set_test_sftp(&mut a, id1, "/home/alpha", Vec::new());
         a.focus = Focus::Sftp;
         assert!(!a.active_sftp_allowed(), "Pending 活动会话不允许 SFTP");
         assert!(!a.visible_panels().contains(&Focus::Sftp), "非 Live 时 SFTP 不进入焦点循环");
         a.ensure_focus_visible();
         assert_eq!(a.focus, Focus::Terminal, "非 Live 时焦点应收回终端");
 
-        // 切到另一条非 Live 记录：清理旧 SFTP 面板，保留期望可见标记待恢复。
+        // 切到另一条非 Live 记录：保留各会话独立 runtime，只隐藏 SFTP 面板。
         a.sftp_visible = true;
         a.focus = Focus::Sftp;
         let need_sftp = a.activate_session_index(1);
         assert!(!need_sftp);
-        assert!(a.sftp.is_none());
-        assert!(a.sftp_client.is_none());
+        assert!(a.sftp_runtimes.contains_key(&id1), "切换会话不应销毁旧会话 runtime");
         assert!(a.sftp_visible, "切换非 Live 不清除用户此前开启 SFTP 的意愿");
         assert_eq!(a.focus, Focus::Terminal);
         assert_eq!(a.active, Some(1));

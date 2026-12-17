@@ -17,13 +17,12 @@ use tokio::sync::mpsc;
 
 use windterm_tui::app::{
     Action, App, AppEvent, ConfirmAction, CredentialSource, CredentialTarget, HostEditorModal, Modal,
-    SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
+    SftpEvent, StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::config::AppConfig;
 use windterm_tui::forward::ForwardsFile;
 use windterm_tui::prompt;
 use windterm_tui::session::{SessionCreds, SessionId, SessionState};
-use windterm_tui::sftp::SftpClient;
 use windterm_tui::ssh::{
     self, CancelHandle, ConnectOptions, ConnectRequest, CredentialAnswer, CredentialKind, CredentialRequest,
     Role, SshEvent,
@@ -186,7 +185,7 @@ async fn event_loop(
                 let actions = match ev {
                     AppEvent::Input(e) => app.handle_event(e),
                     AppEvent::Ssh(e) => handle_ssh_event(app, e, app_tx).await,
-                    AppEvent::Sftp(e) => handle_sftp_event(app, e),
+                    AppEvent::Sftp(e) => handle_sftp_event(app, e, app_tx).await,
                     AppEvent::ReconnectDue { session_id, attempt } => {
                         handle_reconnect_due(app, session_id, attempt, ssh_tx);
                         Vec::new()
@@ -247,8 +246,9 @@ async fn handle_ssh_event(
                 on_session_reconnected_hooks(app);
                 app.restart_forwards_after_connect(session_id).await;
                 let reload_sftp = app.take_reload_sftp_request(session_id);
-                if reload_sftp && app.active_session().is_some_and(|r| r.id == session_id) {
-                    open_sftp_for_active(app).await;
+                if reload_sftp && app.sftp_visible && app.active_session().is_some_and(|r| r.id == session_id)
+                {
+                    app.open_sftp_session(session_id, app_tx).await;
                 }
             }
             Vec::new()
@@ -281,6 +281,8 @@ async fn handle_ssh_event(
         }
         SshEvent::Disconnected { session_id, attempt, reason } => {
             let plan = app.on_ssh_disconnected(session_id, attempt, reason);
+            // 会话断开：停止旧 SFTP runtime 并清理临时文件/传播取消；保留 cwd 供重连后恢复。
+            app.stop_sftp_runtime(session_id).await;
             // 会话断开：停止关联转发；重连前在运行的规则保留待恢复标记。
             app.stop_forwards_for_session(session_id, true).await;
             if let Some(plan) = plan {
@@ -333,61 +335,14 @@ fn on_session_reconnected_hooks(_app: &mut App) {
     // 阶段 1 尚无转发引擎；保留与 R2 约定的重连恢复钩子。
 }
 
-/// 处理 SFTP 后台事件。
-fn handle_sftp_event(app: &mut App, ev: SftpEvent) -> Vec<Action> {
-    match ev {
-        SftpEvent::Home { session, path } => {
-            if let Some(p) = app.sftp.as_mut() {
-                if p.session == session {
-                    p.cwd = path;
-                }
-            }
-            app.clear_sftp_filter();
-            Vec::new()
-        }
-        SftpEvent::Listed { session, entries } => {
-            if let Some(p) = app.sftp.as_mut() {
-                if p.session == session {
-                    p.entries = entries;
-                    p.selected = 0;
-                    p.busy = false;
-                    p.message = None;
-                }
-            }
-            // 进入目录 / 刷新完成后清空 SFTP 过滤。
-            app.clear_sftp_filter();
-            Vec::new()
-        }
-        SftpEvent::Progress { session, done, total } => {
-            if let Some(p) = app.sftp.as_mut() {
-                if p.session == session {
-                    let pct = done.checked_mul(100).and_then(|d| d.checked_div(total)).unwrap_or(0);
-                    p.message = Some(format!("进度 {done}/{total} 字节（{pct}%）"));
-                }
-            }
-            Vec::new()
-        }
-        SftpEvent::Done { session, message } => {
-            if let Some(p) = app.sftp.as_mut() {
-                if p.session == session {
-                    p.message = Some(message.clone());
-                    p.busy = false;
-                }
-            }
-            app.set_status(message, StatusKind::Success);
-            Vec::new()
-        }
-        SftpEvent::Failed { session, message } => {
-            if let Some(p) = app.sftp.as_mut() {
-                if p.session == session {
-                    p.message = Some(message.clone());
-                    p.busy = false;
-                }
-            }
-            app.set_status(message, StatusKind::Error);
-            Vec::new()
-        }
-    }
+/// 处理 SFTP 后台事件（交给 App 做 generation 校验、队列推进与状态更新）。
+async fn handle_sftp_event(
+    app: &mut App,
+    ev: SftpEvent,
+    app_tx: &mpsc::UnboundedSender<AppEvent>,
+) -> Vec<Action> {
+    app.handle_sftp_event(ev, app_tx).await;
+    Vec::new()
 }
 
 /// 同步终端尺寸并通知远端。
@@ -456,18 +411,20 @@ async fn exec_action(
             reconnect_active(app, ssh_tx).await;
         }
         Action::NextSession => {
-            switch_active_session(app, 1).await;
+            switch_active_session(app, 1, app_tx).await;
         }
         Action::PrevSession => {
-            switch_active_session(app, -1).await;
+            switch_active_session(app, -1, app_tx).await;
         }
         Action::ReloadSftpForActive => {
             if app.sftp_visible && app.active_sftp_allowed() {
-                open_sftp_for_active(app).await;
+                if let Some(id) = app.active_session().map(|r| r.id) {
+                    app.open_sftp_session(id, app_tx).await;
+                }
             }
         }
         Action::ToggleSftp => {
-            toggle_sftp(app).await;
+            toggle_sftp(app, app_tx).await;
         }
         Action::NewHost => {
             app.modal = Some(Modal::HostEditor(HostEditorModal::for_new_host(whoami())));
@@ -580,41 +537,28 @@ async fn exec_action(
             confirm_action(app, action, app_tx).await;
         }
         Action::SftpEnterDir { session, path } => {
-            app.clear_sftp_filter();
-            let dir = if path == ".." {
-                windterm_tui::sftp::remote_parent(&current_dir(app, session))
-            } else {
-                path
-            };
-            sftp_list(app, app_tx, session, dir);
+            app.sftp_enter_dir(session, path, app_tx);
         }
         Action::SftpRefresh { session } => {
-            app.clear_sftp_filter();
-            let dir = current_dir(app, session);
-            sftp_list(app, app_tx, session, dir);
+            app.sftp_refresh(session, app_tx);
         }
         Action::SftpUpload { session } => {
-            app.modal = Some(Modal::TextInput(TextInputModal {
-                title: "上传文件".into(),
-                hint: "输入本地文件路径（支持 ~）".into(),
-                input: String::new(),
-                target: TextTarget::SftpUploadPath { session },
-                error: None,
-            }));
+            app.open_local_browser(session);
         }
         Action::SftpDownload { session, remote } => {
             let remote = if remote.is_empty() {
-                match app.sftp.as_ref().and_then(|p| p.entries.get(p.selected)) {
+                match app.sftp_runtimes.get(&session).and_then(|rt| rt.entries.get(rt.selected)) {
                     Some(e) => e.path.clone(),
                     None => return,
                 }
             } else {
                 remote
             };
-            let dir = app.config.general.download_dir.clone();
-            let name = windterm_tui::sftp::remote_file_name(&remote).to_string();
-            let local = windterm_tui::sftp::join_remote(&dir, &name);
-            sftp_download(app, app_tx, session, remote, local);
+            let (dir, notice) = app.resolve_download_dir();
+            if let Some(n) = notice {
+                app.set_status(n, StatusKind::Info);
+            }
+            app.start_download(session, remote, dir, app_tx).await;
         }
         Action::SftpMkdir { session } => {
             app.modal = Some(Modal::TextInput(TextInputModal {
@@ -626,7 +570,7 @@ async fn exec_action(
             }));
         }
         Action::SftpRename { session } => {
-            let path = match app.sftp.as_ref().and_then(|p| p.entries.get(p.selected)) {
+            let path = match app.sftp_runtimes.get(&session).and_then(|rt| rt.entries.get(rt.selected)) {
                 Some(e) => e.path.clone(),
                 None => return,
             };
@@ -639,7 +583,7 @@ async fn exec_action(
             }));
         }
         Action::SftpRemove { session } => {
-            let path = match app.sftp.as_ref().and_then(|p| p.entries.get(p.selected)) {
+            let path = match app.sftp_runtimes.get(&session).and_then(|rt| rt.entries.get(rt.selected)) {
                 Some(e) => e.path.clone(),
                 None => return,
             };
@@ -647,6 +591,15 @@ async fn exec_action(
                 message: format!("确定要删除 {path} 吗？"),
                 action: ConfirmAction::DeleteRemote { session, path },
             }));
+        }
+        Action::UploadLocalPath { session, local } => {
+            app.start_local_upload(session, local, app_tx).await;
+        }
+        Action::ResolveOverwrite { session, choice } => {
+            app.resolve_overwrite(session, choice, app_tx).await;
+        }
+        Action::SftpCancelTransfer { session } => {
+            app.cancel_active_transfer(session, app_tx).await;
         }
         Action::ForwardStart { rule_id } => {
             app.start_forward_rule(&rule_id, None).await;
@@ -733,15 +686,6 @@ async fn exec_action(
     }
 }
 
-/// 当前 SFTP 目录。
-fn current_dir(app: &App, session: SessionId) -> String {
-    app.sftp
-        .as_ref()
-        .filter(|p| p.session == session)
-        .map(|p| p.cwd.clone())
-        .unwrap_or_else(|| ".".to_string())
-}
-
 /// 提交文本输入。
 async fn submit_text_input(
     app: &mut App,
@@ -763,26 +707,32 @@ async fn submit_text_input(
             let _ = app.save_key_passphrase(&host_id, input, cfg_path);
         }
         TextTarget::SftpMkdir { session } => {
-            let dir = current_dir(app, session);
+            let dir = app
+                .sftp_runtimes
+                .get(&session)
+                .map(|rt| rt.cwd.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| ".".to_string());
             let path = windterm_tui::sftp::join_remote(&dir, &input);
-            sftp_mkdir(app, app_tx, session, path);
+            app.submit_sftp_mkdir(session, path, app_tx);
         }
         TextTarget::SftpRename { session, path } => {
             let dir = windterm_tui::sftp::remote_parent(&path);
             let new_path = windterm_tui::sftp::join_remote(&dir, &input);
-            sftp_rename(app, app_tx, session, path, new_path);
+            app.submit_sftp_rename(session, path, new_path, app_tx).await;
         }
         TextTarget::SftpDownloadPath { session, remote } => {
-            sftp_download(app, app_tx, session, remote, input);
+            let expanded = windterm_tui::ssh::expand_tilde(&input);
+            let dir = if expanded.is_dir() {
+                expanded
+            } else {
+                expanded.parent().map(|p| p.to_path_buf()).unwrap_or(expanded)
+            };
+            app.start_download(session, remote, dir, app_tx).await;
         }
         TextTarget::SftpUploadPath { session } => {
-            let dir = current_dir(app, session);
-            let name = std::path::Path::new(&input)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "upload.bin".to_string());
-            let remote = windterm_tui::sftp::join_remote(&dir, &name);
-            sftp_upload(app, app_tx, session, input, remote);
+            let local = windterm_tui::ssh::expand_tilde(&input);
+            app.start_local_upload(session, local, app_tx).await;
         }
     }
 }
@@ -798,9 +748,10 @@ async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unb
             app.set_status("主机已删除", StatusKind::Success);
         }
         ConfirmAction::DeleteRemote { session, path } => {
-            sftp_remove(app, app_tx, session, path);
+            app.submit_sftp_remove(session, path, app_tx);
         }
         ConfirmAction::DisconnectSession(id) => {
+            app.stop_sftp_runtime(id).await;
             app.remove_session_record(id);
         }
         ConfirmAction::CloseSession(id) => {
@@ -957,6 +908,7 @@ async fn disconnect_active(app: &mut App) {
             live.cancel_transport();
         }
     }
+    let had_sftp = app.sftp_visible && app.sftp_runtimes.contains_key(&id);
     {
         let rec = &mut app.sessions[idx];
         if let Some(cancel) = &rec.connect_cancel {
@@ -965,11 +917,11 @@ async fn disconnect_active(app: &mut App) {
         if let Some(task) = rec.cancel.take() {
             task.abort();
         }
-        rec.reload_sftp_after_reconnect = false;
+        rec.reload_sftp_after_reconnect = had_sftp;
         rec.mark_disconnected(None);
     }
     app.drop_credential_requests_for(id);
-    app.clear_sftp_for_session(id);
+    app.stop_sftp_runtime(id).await;
     app.stop_forwards_for_session(id, true).await;
     app.force_redraw = true;
     app.set_status("已断开连接", StatusKind::Info);
@@ -992,13 +944,14 @@ async fn close_session_by_id(app: &mut App, id: SessionId) {
             live.cancel_transport();
         }
     }
+    app.stop_sftp_runtime(id).await;
     app.stop_forwards_for_session(id, false).await;
     app.remove_session_record(id);
     app.set_status("会话已关闭", StatusKind::Info);
 }
 
 /// `[` / `]` 循环切换活动会话，并在需要时重载该会话的 SFTP 面板。
-async fn switch_active_session(app: &mut App, delta: isize) {
+async fn switch_active_session(app: &mut App, delta: isize, app_tx: &mpsc::UnboundedSender<AppEvent>) {
     if app.sessions.is_empty() {
         return;
     }
@@ -1007,7 +960,9 @@ async fn switch_active_session(app: &mut App, delta: isize) {
     let next = (cur + delta).rem_euclid(len as isize) as usize;
     let need_sftp = app.activate_session_index(next);
     if need_sftp {
-        open_sftp_for_active(app).await;
+        if let Some(id) = app.active_session().map(|r| r.id) {
+            app.open_sftp_session(id, app_tx).await;
+        }
     }
 }
 
@@ -1033,9 +988,9 @@ async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent
             task.abort();
         }
     }
-    let had_sftp = app.sftp.as_ref().is_some_and(|p| p.session == id) && app.sftp_visible;
+    let had_sftp = app.sftp_visible && app.sftp_runtimes.contains_key(&id);
     app.drop_credential_requests_for(id);
-    app.clear_sftp_for_session(id);
+    app.stop_sftp_runtime(id).await;
     app.stop_forwards_for_session(id, true).await;
     let (cols, rows) = app.term_size;
     let (host, jump_host, creds, attempt) = {
@@ -1048,182 +1003,30 @@ async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent
     spawn_connect_task(app, id, attempt, host, jump_host, creds, ssh_tx);
 }
 
-/// 打开 / 关闭 SFTP 面板（仅活动会话 Live 可用）。
-async fn toggle_sftp(app: &mut App) {
+/// 打开 / 关闭 SFTP 面板（仅活动会话 Live 可用；每会话独立 runtime）。
+async fn toggle_sftp(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>) {
     if !app.active_sftp_allowed() {
         app.set_status("当前会话未连接，无法打开 SFTP", StatusKind::Info);
         return;
     }
     if app.sftp_visible {
+        // 隐藏面板：保留该会话 runtime（切换回来或再次按 s 可直接复用）。
         app.sftp_visible = false;
-        app.sftp = None;
-        app.sftp_client = None;
-        app.clear_sftp_filter();
         app.ensure_focus_visible();
         app.force_redraw = true;
         return;
     }
-    open_sftp_for_active(app).await;
-}
-
-/// 为当前活动且 Live 的会话打开 SFTP 面板。
-async fn open_sftp_for_active(app: &mut App) {
-    let Some(idx) = app.active else {
+    let Some(id) = app.active_session().map(|r| r.id) else {
         app.set_sftp_needs_connection();
         return;
     };
-    let Some(rec) = app.sessions.get(idx) else {
-        app.set_sftp_needs_connection();
-        return;
-    };
-    if !rec.is_connected() {
-        app.set_status("会话未连接，无法打开 SFTP", StatusKind::Info);
-        return;
-    }
-    let session_id = rec.id;
-    if app.sftp.as_ref().is_some_and(|p| p.session == session_id) {
+    if app.sftp_runtimes.get(&id).is_some_and(|rt| rt.session.is_some()) {
         app.sftp_visible = true;
+        app.ensure_focus_visible();
         app.force_redraw = true;
         return;
     }
-    let Some(handle) = app.sessions[idx].live().map(|l| l.handle.clone()) else {
-        app.set_sftp_needs_connection();
-        return;
-    };
-    match ssh::open_sftp(&handle).await {
-        Ok(session) => {
-            let client = SftpClient::start(session);
-            app.sftp_client = Some(client);
-            app.sftp_visible = true;
-            app.clear_sftp_filter();
-            app.sftp = Some(SftpPanel {
-                session: session_id,
-                cwd: String::new(),
-                entries: Vec::new(),
-                selected: 0,
-                show_hidden: app.config.general.show_hidden_files,
-                busy: true,
-                message: Some("正在连接 SFTP…".into()),
-            });
-            app.force_redraw = true;
-        }
-        Err(e) => {
-            app.set_status(format!("打开 SFTP 失败: {e}"), StatusKind::Error);
-        }
-    }
-}
-
-/// 列出远程目录。
-fn sftp_list(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: SessionId, path: String) {
-    let Some(client) = app.sftp_client.clone() else { return };
-    let show_hidden = app.sftp.as_ref().map(|p| p.show_hidden).unwrap_or(false);
-    let tx = app_tx.clone();
-    tokio::spawn(async move {
-        let res = client.list(&path, show_hidden).await;
-        let _ = tx.send(AppEvent::Sftp(match res {
-            Ok(entries) => SftpEvent::Listed { session, entries },
-            Err(e) => SftpEvent::Failed { session, message: e },
-        }));
-    });
-}
-
-/// 上传。
-fn sftp_upload(
-    app: &mut App,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: SessionId,
-    local: String,
-    remote: String,
-) {
-    let Some(client) = app.sftp_client.clone() else { return };
-    let local_path = windterm_tui::ssh::expand_tilde(&local);
-    let tx = app_tx.clone();
-    let (ptx, mut prx) = mpsc::unbounded_channel::<(u64, u64)>();
-    let ptx2 = tx.clone();
-    tokio::spawn(async move {
-        while let Some((done, total)) = prx.recv().await {
-            let _ = ptx2.send(AppEvent::Sftp(SftpEvent::Progress { session, done, total }));
-        }
-    });
-    tokio::spawn(async move {
-        let res = client.upload(&local_path, &remote, Some(ptx)).await;
-        let _ = tx.send(AppEvent::Sftp(match res {
-            Ok(msg) => SftpEvent::Done { session, message: msg },
-            Err(e) => SftpEvent::Failed { session, message: e },
-        }));
-    });
-}
-
-/// 下载。
-fn sftp_download(
-    app: &mut App,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: SessionId,
-    remote: String,
-    local: String,
-) {
-    let Some(client) = app.sftp_client.clone() else { return };
-    let local_path = windterm_tui::ssh::expand_tilde(&local);
-    let tx = app_tx.clone();
-    let (ptx, mut prx) = mpsc::unbounded_channel::<(u64, u64)>();
-    let ptx2 = tx.clone();
-    tokio::spawn(async move {
-        while let Some((done, total)) = prx.recv().await {
-            let _ = ptx2.send(AppEvent::Sftp(SftpEvent::Progress { session, done, total }));
-        }
-    });
-    tokio::spawn(async move {
-        let res = client.download(&remote, &local_path, Some(ptx)).await;
-        let _ = tx.send(AppEvent::Sftp(match res {
-            Ok(msg) => SftpEvent::Done { session, message: msg },
-            Err(e) => SftpEvent::Failed { session, message: e },
-        }));
-    });
-}
-
-/// 新建目录。
-fn sftp_mkdir(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: SessionId, path: String) {
-    let Some(client) = app.sftp_client.clone() else { return };
-    let tx = app_tx.clone();
-    tokio::spawn(async move {
-        let res = client.mkdir(&path).await;
-        let _ = tx.send(AppEvent::Sftp(match res {
-            Ok(msg) => SftpEvent::Done { session, message: msg },
-            Err(e) => SftpEvent::Failed { session, message: e },
-        }));
-    });
-}
-
-/// 重命名。
-fn sftp_rename(
-    app: &mut App,
-    app_tx: &mpsc::UnboundedSender<AppEvent>,
-    session: SessionId,
-    old: String,
-    new: String,
-) {
-    let Some(client) = app.sftp_client.clone() else { return };
-    let tx = app_tx.clone();
-    tokio::spawn(async move {
-        let res = client.rename(&old, &new).await;
-        let _ = tx.send(AppEvent::Sftp(match res {
-            Ok(msg) => SftpEvent::Done { session, message: msg },
-            Err(e) => SftpEvent::Failed { session, message: e },
-        }));
-    });
-}
-
-/// 删除。
-fn sftp_remove(app: &mut App, app_tx: &mpsc::UnboundedSender<AppEvent>, session: SessionId, path: String) {
-    let Some(client) = app.sftp_client.clone() else { return };
-    let tx = app_tx.clone();
-    tokio::spawn(async move {
-        let res = client.remove(&path).await;
-        let _ = tx.send(AppEvent::Sftp(match res {
-            Ok(msg) => SftpEvent::Done { session, message: msg },
-            Err(e) => SftpEvent::Failed { session, message: e },
-        }));
-    });
+    app.open_sftp_session(id, app_tx).await;
 }
 
 /// 导入 `~/.ssh/config`（成功后保存配置）。
@@ -1309,12 +1112,17 @@ mod tests {
     async fn disconnect_keeps_record_with_readonly_state() {
         let (mut app, id) = app_with_pending();
         app.record_by_id_mut(id).unwrap().term.feed(b"keep-me\r\n");
+        app.sftp_visible = true;
+        app.sftp_runtimes.insert(id, windterm_tui::app::SftpRuntime::for_test(id, "/home/user", Vec::new()));
         disconnect_active(&mut app).await;
         let rec = app.record_by_id(id).unwrap();
         assert_eq!(rec.state, SessionState::Disconnected);
         assert!(rec.user_closed);
+        assert!(rec.reload_sftp_after_reconnect, "断开前 SFTP 打开时应标记重连后恢复");
         assert!(rec.term.visible_lines().iter().any(|l| l.contains("keep-me")));
         assert!(matches!(rec.conn, windterm_tui::session::SessionConn::Disconnected));
+        assert!(!app.sftp_runtimes.contains_key(&id), "断开应停止旧 SFTP runtime");
+        assert_eq!(app.sftp_resume_cwd.get(&id).map(String::as_str), Some("/home/user"));
         assert!(app.status.as_ref().is_some_and(|s| s.text.contains("已断开")));
     }
 
@@ -1583,15 +1391,7 @@ mod tests {
         }
         app.sftp_visible = true;
         app.focus = windterm_tui::app::Focus::Sftp;
-        app.sftp = Some(SftpPanel {
-            session: id1,
-            cwd: "/home".into(),
-            entries: Vec::new(),
-            selected: 0,
-            show_hidden: false,
-            busy: false,
-            message: None,
-        });
+        app.sftp_runtimes.insert(id1, windterm_tui::app::SftpRuntime::for_test(id1, "/home", Vec::new()));
         close_session_by_id(&mut app, id1).await;
         assert!(cancel.is_cancelled(), "关闭应取消底层流");
         let res = tokio::time::timeout(Duration::from_secs(1), task).await.expect("任务应被 abort");
@@ -1600,7 +1400,8 @@ mod tests {
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(app.sessions[0].id, id2);
         assert_eq!(app.active, Some(0), "active 应 clamp 到剩余记录");
-        assert!(app.sftp.is_none() && app.sftp_client.is_none() && !app.sftp_visible);
+        assert!(!app.sftp_runtimes.contains_key(&id1) && !app.sftp_visible);
+        assert_eq!(app.sftp_resume_cwd.get(&id1).map(String::as_str), Some("/home"));
         assert_eq!(app.focus, windterm_tui::app::Focus::Terminal);
         assert!(app.status.as_ref().is_some_and(|s| s.text.contains("会话已关闭")));
     }
@@ -1625,12 +1426,80 @@ mod tests {
             cfg.hosts.push(h.clone());
             app.create_session_record(h);
         }
+        let (app_tx, _app_rx) = mpsc::unbounded_channel::<AppEvent>();
         assert_eq!(app.active, Some(2));
-        switch_active_session(&mut app, 1).await;
+        switch_active_session(&mut app, 1, &app_tx).await;
         assert_eq!(app.active, Some(0));
-        switch_active_session(&mut app, -1).await;
+        switch_active_session(&mut app, -1, &app_tx).await;
         assert_eq!(app.active, Some(2));
-        switch_active_session(&mut app, -1).await;
+        switch_active_session(&mut app, -1, &app_tx).await;
         assert_eq!(app.active, Some(1));
+    }
+    #[tokio::test]
+    async fn toggle_sftp_hides_panel_but_keeps_runtime_for_session() {
+        let mut app = App::new(AppConfig::default(), None);
+        let id = 7;
+        app.sftp_visible = true;
+        app.sftp_runtimes.insert(id, windterm_tui::app::SftpRuntime::for_test(id, "/home/user", Vec::new()));
+        let (app_tx, _app_rx) = mpsc::unbounded_channel::<AppEvent>();
+        toggle_sftp(&mut app, &app_tx).await;
+        assert!(!app.sftp_visible, "再次切换应隐藏 SFTP 面板");
+        assert!(app.sftp_runtimes.contains_key(&id), "隐藏面板不应销毁 runtime/传输");
+    }
+
+    #[tokio::test]
+    async fn exec_action_sftp_upload_opens_local_browser_and_download_queues_selected_file() {
+        use windterm_tui::app::SftpRuntime;
+        use windterm_tui::sftp::SftpEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.general.download_dir = dir.path().display().to_string();
+        let mut app = App::new(cfg, None);
+        app.sftp_runtimes.insert(
+            7,
+            SftpRuntime::for_test(
+                7,
+                "/home/u",
+                vec![SftpEntry {
+                    name: "a.txt".into(),
+                    path: "/home/u/a.txt".into(),
+                    is_dir: false,
+                    size: 1,
+                    permissions: None,
+                }],
+            ),
+        );
+        let (ssh_tx, _ssh_rx) = mpsc::unbounded_channel::<SshEvent>();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let cfg_path = dir.path().join("config.toml");
+
+        exec_action(&mut app, Action::SftpUpload { session: 7 }, &ssh_tx, &app_tx, &cfg_path).await;
+        match app.modal.as_ref() {
+            Some(Modal::LocalBrowser(lb)) => {
+                assert_eq!(lb.session, 7);
+                assert_eq!(lb.remote_dir, "/home/u");
+                assert_eq!(lb.cwd, dir.path());
+            }
+            other => panic!("SftpUpload 应打开本地浏览器：{other:?}"),
+        }
+        app.modal = None;
+
+        exec_action(
+            &mut app,
+            Action::SftpDownload { session: 7, remote: String::new() },
+            &ssh_tx,
+            &app_tx,
+            &cfg_path,
+        )
+        .await;
+        let rt = &app.sftp_runtimes[&7];
+        assert_eq!(rt.queue.len(), 1, "下载任务应进入队列");
+        match &rt.queue[0].kind {
+            windterm_tui::transfer::TransferJobKind::Download { remote, local_dir } => {
+                assert_eq!(remote, "/home/u/a.txt", "remote 为空时应下载当前选中条目");
+                assert_eq!(local_dir, dir.path(), "下载目录应来自 config.general.download_dir");
+            }
+            other => panic!("期望下载任务：{other:?}"),
+        }
     }
 }

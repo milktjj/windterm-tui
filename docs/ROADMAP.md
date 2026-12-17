@@ -350,3 +350,25 @@ async fn server_channel_open_forwarded_tcpip(&mut self, channel: Channel<Msg>, c
 4. 自动重连固定 2 秒可取消延迟、无指数退避；只复用 `SessionCreds`，缺失凭据重新提示。
 5. SFTP 仍为单例面板（每会话 `SftpRuntime` 属 R5）：切换清理并在返回 Live 时重载（回 home），关闭清理单例；重启转发钩子 `on_session_reconnected_hooks` 为空，等 R4 接入。
 6. `Layout.session_bar: Option<Rect>`、`Layout.session_chips: Vec<SessionChipHit>`（`session_id/index/rect/close_rect`）；窄宽度时活动 chip 始终保留（可能重排到最左），其余按序截断/省略，行尾有余列时绘制 `…`。
+
+---
+
+## 10. 阶段 2 实现记录（2026-12-18）
+
+阶段 2 按 R4 → R5 顺序实现（每项独立 commit 落在 master，未 push），不含阶段 3+（CLI/R9、改键/R8、凭据库/配置包/高亮/书签等）。完整测试明细见 `docs/TEST_REPORT.md` §16（R4）与 §17（R5）。
+
+| 顺序 | Commit | 条目 |
+| --- | --- | --- |
+| 1 | `ed1e805` | R4 端口转发 Local / Remote / Dynamic SOCKS5（无认证）、`forwards.toml`、管理/编辑/主机选择界面与生命周期 |
+| 2 | `feat(r5)` 提交（随本文件落盘） | R5 SFTP 实用增强：每会话 `SftpRuntime`、传输队列/取消重建、原子临时文件、递归上传下载、覆盖确认、本地浏览器、进度显示与通用滚动窗口 |
+
+**已实现要点**
+
+- **R4**：`src/forward.rs` 规则文件（缺失为空、0600 原子保存、中文校验、id 自动生成）、`ForwardRegistry`/`ForwardStats`（连接与错误计数、1s 限流）；Local 监听 + 每连接独立任务与 `watch` 取消 + `direct-tcpip` 双向复制；Dynamic 内置无认证 SOCKS5（纯函数编解码 + 状态机，0x00/0xFF、IPv4/域名/IPv6、BIND/UDP 0x07、错误映射应答码）；Remote `tcpip_forward`（固定端口/0 由远端分配）、注册表按 session+port+地址匹配（空/`0.0.0.0`/`::` 通配，其余精确）、`ClientHandler::server_channel_open_forwarded_tcpip` 接受并桥接/无匹配 `AdministrativelyProhibited` 拒绝、停止 `cancel_tcpip_forward`；绑定当前活动或该主机第一条 Connected 会话、同规则单实例、断开/关闭/退出停止、重连恢复（`auto_start` 或重连前运行）、启动失败错误态中文原因；顶部「转发」菜单与端口转发管理/编辑/主机选择模态框、键位/鼠标/提示栏/帮助；`connect_with_options_in_registry` 让目标连接注入主 registry、跳板使用独立空 registry。
+- **R5**：`src/sftp.rs` 重构为 `Arc<SftpSession>` + `&self` 并发方法（保留旧 `SftpClient` 兼容）；`src/transfer.rs` 传输引擎（32KiB 分块、取消 `watch` 每块监听、同任务 2s `close` 超时/协调者强制 abort、远端 `.<name>.wtui-tmp.*` + `posix_rename`/备份回退、本地 `.<name>.wtui-part.*` + 权限 0600/保留已有目标权限 + rename、递归跳过符号链接/深度 32/逐级目录、冲突预扫描、`skip_existing`、进度回调、中文消息、`TempTracker`）；App 每会话 `SftpRuntime`（generation、队列串行与自动推进、active、pending_plan、batch_policy、scanning、rebuilding、busy 派生），切换会话保留状态与传输，关闭/断开/重连前 `stop_sftp_runtime` 取消并清理临时文件、保存 resume cwd，重连后按原 cwd 重列失败回退 home；`SftpEvent` 全事件带 session/generation 并丢弃旧 generation 事件；SFTP 焦点有活动传输时 Esc 取消（无传输保持 raw ESC、终端模式不变），取消后递增 generation/丢弃旧 Arc/重建会话/清理残留/重列/推进队列；覆盖确认模态框（覆盖/全部覆盖/跳过/全部跳过/取消，批次记忆，重命名覆盖同样确认，切换/关闭会话取消）；本地浏览器模态框（导航/过滤/隐藏/路径输入/双击/按钮/目录递归上传/符号链接拒绝/`download_dir` 缺失回退 HOME 提示）；进度/队列底部行；`src/scrolling.rs` 通用 `ScrollWindow` 应用于 SFTP 列表、侧栏、本地浏览器、凭据管理/选择、主机/跳板/转发主机选择、转发管理与帮助，标题位置总数与鼠标可见行映射；新增 keymap 上下文与帮助/提示栏/右键标签；`scripts/pty_smoke.py` 增加真实二进制 SFTP 面板 + 本地浏览器基本流程。
+
+**实现差异 / 遗留（详见 `docs/TEST_REPORT.md` §16.4、§17.4）**
+
+1. R4：`forwards.toml` 校验仍要求端口 1..=65535（Remote 端口 0 仅引擎支持）；Remote 注册在 `tcpip_forward` 回复后写入存在理论极短窗口；启动失败置 `Error(reason)` 非运行态；顶部「转发」菜单追加在「帮助」之后保持既有鼠标坐标。
+2. R5：重命名覆盖复用传输覆盖确认模态框（跳过/取消语义适配）；取消流程在协调者内同步等待任务结束（≤约 2.6s）再重建 SFTP 以保证 generation 隔离；覆盖确认额外提供「全部跳过」按钮/`s` 键（保留 `p` 跳过当前）；模态列表一次最多 8 行，SFTP/侧栏按实际面板高度滚动；`s` 隐藏 SFTP 仅隐藏并保留 runtime/传输（`X`/断开/关闭/退出才停止并保存 resume cwd）；原 R3/R4 的 SFTP 单例切换清理测试已按每会话运行时语义更新。
+3. 未实现（留后续阶段）：SFTP 并行传输/断点续传/限速、本地文件写操作、Remote 端口 0 配置入口、SOCKS5 认证转发（按方案仅无认证）、`--proxy` 与 CLI 非交互模式（R9）、`[keybindings]` 配置与界面（R8）等。

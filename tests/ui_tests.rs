@@ -190,7 +190,7 @@ fn click_outside_host_list_does_not_connect() {
 fn help_modal_renders_shortcut_list() {
     let mut app = app_with_hosts();
     app.modal = Some(Modal::Help);
-    let buf = render(&mut app, 120, 40);
+    let buf = render(&mut app, 120, 70);
     let text = lines(&buf).join("\n");
     assert!(text.contains("q 退出"), "帮助里没有退出单键说明：\n{text}");
     assert!(text.contains("b 开关侧栏"), "帮助里没有侧栏单键说明：\n{text}");
@@ -600,7 +600,7 @@ fn sftp_hint_when_unconnected_expires_and_restores_bar() {
     assert!(matches!(actions.as_slice(), [Action::ToggleSftp]));
     app.set_sftp_needs_connection();
     assert!(!app.sftp_visible);
-    assert!(app.sftp.is_none());
+    assert!(app.sftp_runtimes.is_empty());
 
     let buf = render(&mut app, 160, 24);
     let line = lines(&buf).last().cloned().unwrap_or_default();
@@ -758,7 +758,7 @@ fn status_bar_handles_cjk_messages_and_tiny_widths_without_panicking() {
 fn help_modal_documents_credentials_management_and_masks() {
     let mut app = app_with_hosts();
     app.modal = Some(Modal::Help);
-    let buf = render(&mut app, 120, 40);
+    let buf = render(&mut app, 120, 70);
     let text = lines(&buf).join("\n");
     assert!(text.contains("C 凭证管理"), "帮助缺少凭证管理单键：\n{text}");
     assert!(text.contains("p 设置登录密码"), "帮助缺少 p 说明：\n{text}");
@@ -828,30 +828,29 @@ fn assert_key_bar_row_background(buf: &Buffer) {
 fn app_with_sftp_panel() -> App {
     let mut app = app_with_hosts();
     app.sftp_visible = true;
-    app.sftp = Some(windterm_tui::app::SftpPanel {
-        session: 7,
-        cwd: "/home/user".into(),
-        entries: vec![
-            windterm_tui::sftp::SftpEntry {
-                name: "a.txt".into(),
-                path: "/home/user/a.txt".into(),
-                is_dir: false,
-                size: 12,
-                permissions: None,
-            },
-            windterm_tui::sftp::SftpEntry {
-                name: "docs".into(),
-                path: "/home/user/docs".into(),
-                is_dir: true,
-                size: 0,
-                permissions: None,
-            },
-        ],
-        selected: 0,
-        show_hidden: false,
-        busy: false,
-        message: None,
-    });
+    app.sftp_runtimes.insert(
+        7,
+        windterm_tui::app::SftpRuntime::for_test(
+            7,
+            "/home/user",
+            vec![
+                windterm_tui::sftp::SftpEntry {
+                    name: "a.txt".into(),
+                    path: "/home/user/a.txt".into(),
+                    is_dir: false,
+                    size: 12,
+                    permissions: None,
+                },
+                windterm_tui::sftp::SftpEntry {
+                    name: "docs".into(),
+                    path: "/home/user/docs".into(),
+                    is_dir: true,
+                    size: 0,
+                    permissions: None,
+                },
+            ],
+        ),
+    );
     app
 }
 
@@ -1455,15 +1454,8 @@ async fn switching_sessions_hides_sftp_for_non_live_and_requests_reload_for_live
 
     // Live 会话打开 SFTP：布局显示 SFTP、状态栏目录跟随活动记录。
     app.sftp_visible = true;
-    app.sftp = Some(windterm_tui::app::SftpPanel {
-        session: live_id,
-        cwd: "/home/live".into(),
-        entries: Vec::new(),
-        selected: 0,
-        show_hidden: false,
-        busy: false,
-        message: None,
-    });
+    app.sftp_runtimes
+        .insert(live_id, windterm_tui::app::SftpRuntime::for_test(live_id, "/home/live", Vec::new()));
     let buf = render(&mut app, 120, 24);
     assert!(app.layout.sftp.is_some(), "Live 活动会话应显示 SFTP 面板");
     assert!(status_line(&buf).contains("/home/live"), "状态栏应显示活动会话 SFTP 目录");
@@ -1473,8 +1465,8 @@ async fn switching_sessions_hides_sftp_for_non_live_and_requests_reload_for_live
     let actions = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert!(actions.is_empty(), "{actions:?}");
     assert_eq!(app.active, Some(1));
-    assert!(app.sftp.is_none() && app.sftp_client.is_none(), "旧 SFTP 单例应清理");
-    assert!(app.sftp_visible, "保留期望可见标记以便返回 Live 时重载");
+    assert!(app.sftp_runtimes.contains_key(&live_id), "切换会话应保留原会话 SFTP runtime");
+    assert!(app.sftp_visible, "保留期望可见标记以便返回 Live 时恢复显示");
     assert_eq!(app.focus, Focus::Terminal);
     let buf = render(&mut app, 120, 24);
     assert!(app.layout.sftp.is_none(), "非 Live 活动会话必须隐藏 SFTP");
@@ -1485,26 +1477,17 @@ async fn switching_sessions_hides_sftp_for_non_live_and_requests_reload_for_live
     let text = lines(&buf).join("\n");
     assert!(text.contains("正在连接"), "应显示 Pending 占位：\n{text}");
 
-    // 命令模式 1 切回 Live：请求重载 SFTP 面板。
+    // 命令模式 1 切回 Live：已有 runtime 直接复用，无需重载。
     let actions = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-    assert!(
-        matches!(actions.as_slice(), [Action::ReloadSftpForActive]),
-        "回到 Live 且此前开启 SFTP 应重载：{actions:?}"
-    );
+    assert!(actions.is_empty(), "runtime 仍存在时无需 Reload：{actions:?}");
     assert_eq!(app.active, Some(0));
+    let buf = render(&mut app, 120, 24);
+    assert!(app.layout.sftp.is_some(), "切回 Live 后应恢复显示原 SFTP runtime");
+    assert!(status_line(&buf).contains("/home/live"));
 
     // 关闭 Live 会话后应用不再残留 SFTP。
-    app.sftp = Some(windterm_tui::app::SftpPanel {
-        session: live_id,
-        cwd: "/home/live".into(),
-        entries: Vec::new(),
-        selected: 0,
-        show_hidden: false,
-        busy: false,
-        message: None,
-    });
     app.remove_session_record(live_id);
-    assert!(app.sftp.is_none());
+    assert!(!app.sftp_runtimes.contains_key(&live_id));
     assert!(!app.sftp_visible);
     assert_eq!(app.sessions.len(), 1);
     assert_eq!(app.active, Some(0));

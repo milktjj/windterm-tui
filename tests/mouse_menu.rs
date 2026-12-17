@@ -11,7 +11,7 @@ use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use windterm_tui::app::{
     Action, App, ConfirmAction, ConfirmModal, CredentialItem, CredentialSource, CredentialTarget,
-    CredentialsModal, Focus, HostDraft, HostEditorModal, Modal, ModalButton, ProxyAuthModal, SftpPanel,
+    CredentialsModal, Focus, HostDraft, HostEditorModal, Modal, ModalButton, ProxyAuthModal, SftpRuntime,
     StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::clipboard::{ClipboardBackend, ClipboardError};
@@ -61,30 +61,29 @@ fn app_with_hosts() -> App {
 fn app_with_sftp() -> App {
     let mut app = app_with_hosts();
     app.sftp_visible = true;
-    app.sftp = Some(SftpPanel {
-        session: 7,
-        cwd: "/home/user".into(),
-        entries: vec![
-            SftpEntry {
-                name: "a.txt".into(),
-                path: "/home/user/a.txt".into(),
-                is_dir: false,
-                size: 12,
-                permissions: None,
-            },
-            SftpEntry {
-                name: "docs".into(),
-                path: "/home/user/docs".into(),
-                is_dir: true,
-                size: 0,
-                permissions: None,
-            },
-        ],
-        selected: 0,
-        show_hidden: false,
-        busy: false,
-        message: None,
-    });
+    app.sftp_runtimes.insert(
+        7,
+        SftpRuntime::for_test(
+            7,
+            "/home/user",
+            vec![
+                SftpEntry {
+                    name: "a.txt".into(),
+                    path: "/home/user/a.txt".into(),
+                    is_dir: false,
+                    size: 12,
+                    permissions: None,
+                },
+                SftpEntry {
+                    name: "docs".into(),
+                    path: "/home/user/docs".into(),
+                    is_dir: true,
+                    size: 0,
+                    permissions: None,
+                },
+            ],
+        ),
+    );
     app
 }
 
@@ -476,11 +475,11 @@ fn sftp_row_right_click_menu_items_trigger_file_actions() {
     let actions = app.handle_mouse(right_click(c, r));
     assert!(actions.is_empty());
     assert_eq!(app.focus, Focus::Sftp);
-    assert_eq!(app.sftp.as_ref().unwrap().selected, 0);
+    assert_eq!(app.active_sftp().unwrap().selected, 0);
     assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(MenuKind::SftpContext));
     let _ = render(&mut app, 100, 24);
     let text = lines(&render(&mut app, 100, 24)).join("\n");
-    assert!(text.contains("上传（输入路径）"), "SFTP 右键菜单缺少上传：\n{text}");
+    assert!(text.contains("上传（本地文件…）"), "SFTP 右键菜单缺少上传：\n{text}");
     assert!(text.contains("隐藏文件开关"), "SFTP 右键菜单缺少隐藏文件开关：\n{text}");
 
     let actions = click_menu_command(&mut app, MenuCommand::SftpDownload);
@@ -527,10 +526,10 @@ fn sftp_row_right_click_selects_row_and_toggles_hidden_files() {
     let row1 = app.layout.sftp_rows[1].0;
     let (c, r) = center(row1);
     app.handle_mouse(right_click(c, r));
-    assert_eq!(app.sftp.as_ref().unwrap().selected, 1, "右键应选中第二行");
+    assert_eq!(app.active_sftp().unwrap().selected, 1, "右键应选中第二行");
     let _ = render(&mut app, 100, 24);
     let actions = click_menu_command(&mut app, MenuCommand::SftpToggleHidden);
-    assert!(app.sftp.as_ref().unwrap().show_hidden, "应切换 show_hidden");
+    assert!(app.active_sftp().unwrap().show_hidden, "应切换 show_hidden");
     assert!(matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]));
 }
 
@@ -1255,11 +1254,11 @@ fn filtered_sftp_mouse_rows_map_to_original_entries() {
     let (c, r) = center(rect);
     let actions = app.handle_mouse(click(c, r));
     assert!(actions.is_empty());
-    assert_eq!(app.sftp.as_ref().unwrap().selected, 1);
+    assert_eq!(app.active_sftp().unwrap().selected, 1);
     let actions = app.handle_mouse(right_click(c, r));
     assert!(actions.is_empty());
     assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(MenuKind::SftpContext));
-    assert_eq!(app.sftp.as_ref().unwrap().selected, 1);
+    assert_eq!(app.active_sftp().unwrap().selected, 1);
 }
 
 #[test]

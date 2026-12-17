@@ -1069,3 +1069,57 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 2. Remote 注册表在 `tcpip_forward` 成功后写入；理论上远端在回复与注册之间有极短竞态窗口，正常 sshd 在回复后立即接受连接，测试未触发。
 3. 启动失败状态保存在 `ForwardStatus::Error(reason)`（非运行态，可再次启停）；用户手动停止清空错误并清除重连恢复标记。
 4. 顶部“转发”菜单追加在“帮助”之后（保持既有鼠标菜单坐标与 pty_smoke 点击位置不变）。
+
+---
+
+## 17. 阶段 2 R5 SFTP 实用增强变更与测试
+
+实现日期：2026-12-18。实现基线：R4 提交 `ed1e805`。按 `docs/ROADMAP.md` §2.3/§2.5/§3 R5/§7.2/§7.5 实现每会话 SFTP 运行时、传输队列与取消重建、原子临时文件、递归上传/下载、覆盖确认、本地浏览器、进度显示与通用滚动窗口；不含阶段 3+。R5 作为独立提交落在 master（不 push）。
+
+### 17.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| `src/sftp.rs` | 重构为 `Arc<SftpSession>` 包装（`inner()` 暴露底层会话；`list`/`mkdir`/`remove`/`rename`/`exists`/`rename_replace`/`mkdir_all`/`home` 均为 `&self` 可并发调用）；保留旧 `SftpClient` 兼容接口（委托 `transfer::compat_upload_file` / `compat_download_file`，`tests/sftp_integration.rs` 保持通过）；路径规范化/拼接/父目录/文件名与 `~` 展开；3 个路径/展开单测更新 |
+| `src/transfer.rs`（新） | 传输引擎（无 UI 依赖）：`CHUNK_SIZE=32KiB`、`MAX_DEPTH=32`、`CLOSE_TIMEOUT=2s`；`plan_upload`（同步扫描、根符号链接报错、嵌套符号链接跳过计数、深度校验、目录父先序）/ `plan_download`（`symlink_metadata` + `FileType::Symlink` 跳过、`Box::pin` 递归、深度上限）；`scan_conflicts`；原子临时路径 `remote_temp_path` (`.<name>.wtui-tmp.<rand>`) / `remote_backup_path` (`.<name>.wtui-bak.<rand>`) / `local_temp_path` (`.<name>.wtui-part.<rand>`)；`remote_ensure_dir`、`remote_replace_file`（`posix_rename` `Ok(true)` 原子；`Ok(false)`/错误回退备份替换并失败回滚）、`remote_rename_replace`；`upload_one`/`download_one` 每 32KiB 块 `biased select!` 监听 `watch` 取消，同任务 `timeout(2s, file.close())` 消费 `File`（超时 Drop `close_nowait`），取消/失败仅删临时文件；下载临时文件 `OpenOptions.mode(0o600)`、已有目标沿用权限、本地 rename；`execute_plan` 逐级建目录/逐文件处理 `skip_existing` 策略/进度回调/中文完成与取消消息；`TempTracker`、`BatchOverwrite{Ask,OverwriteAll,SkipAll}`、`TransferOutcome{ Done, Cancelled, Failed }`（含 `cleanup_remote`）；5 个单测 |
+| `src/scrolling.rs`（新） | 通用 `ScrollWindow { offset, height, total }`：`new`/`update`/`ensure_visible`/`visible_range`/`is_visible`/`row_of`/`index_at_row`/`position_label` 与 `window_for`；选中项保持可见、offset 收敛、空/零高度安全；3 个单测 |
+| `src/app.rs` | 每会话 `HashMap<SessionId, SftpRuntime>`（`generation`、`session: Option<Arc<SftpSession>>`、cwd、entries、selected、filter、show_hidden、busy、pending_ops、message、queue、scanning/scan_job/scan_abort、pending_plan、active、batch_policy、rebuilding），`sftp_resume_cwd`、`overwrite_pending`、`next_transfer_id`；`app.sftp`/`sftp_client`/`sftp_filter` 单例移除。`SftpEvent` 新事件：`Listed/ListFailed/OperationDone/OperationFailed/ScanDone/ScanFailed/TransferProgress/TransferDone/TransferFailed/TransferCancelled`（均带 session/generation，传输事件带 task_id）；`handle_sftp_event` 校验 generation（丢旧事件）、任务 id、busy 复位、覆盖确认弹窗/切会话取消、批次策略记忆与清空、完成后自动推进队列。新增 `open_local_browser`/`local_browser_*`（条目读 `symlink_metadata` 不跟随链接、路径绝对/`~`/相对、过滤移动、隐藏开关保持选择、`UploadLocalPath` 动作）、`open_sftp_session`（真实 `open_sftp`、`Arc<SftpSession>`、generation 递增、`spawn_initial_list` 原 cwd 失败回退 home + 提示）、`spawn_sftp_list`/`sftp_enter_dir`/`sftp_refresh`/`submit_sftp_mkdir`/`submit_sftp_remove`/`submit_sftp_rename`（目标存在先弹覆盖确认）/`submit_rename_now`/`sftp_move_selection`；`start_local_upload`/`start_download` 入队；`advance_transfer_queue` 每会话串行：拉队首 → 后台扫描冲突 → 无冲突/批次策略直接开始，有冲突弹 `OverwriteConfirm`；`start_transfer_task` 创建 `ActiveTransfer`（取消 sender、JoinHandle、TempTracker、oneshot 结果）并 spawn `execute_plan`、事件带 session/generation/task_id；`resolve_overwrite`（覆盖/全部覆盖/跳过/全部跳过/取消，重命名覆盖确认复用）；`stop_sftp_runtime`（移除 runtime、保存 resume cwd、中止扫描、取消并等待/超时 abort 活动任务、清理本地/远端临时文件、收回焦点）；`cancel_active_transfer`（递增 generation、丢弃旧 `Arc`、等待 2600ms/abort、清理临时、重开 SFTP、清理残留、重列 cwd、推进队列）；`handle_key` 中仅命令模式 SFTP 焦点且有活动传输时 Esc 返回 `SftpCancelTransfer`；新增 `Action::UploadLocalPath/ResolveOverwrite/SftpCancelTransfer`；`OverwriteConfirmModal`/`OverwriteChoice`/`LocalBrowserModal`/`LocalEntry`/`ActiveTransfer` 等（无秘密字段） |
+| `src/ui.rs` | SFTP 面板按活动会话 runtime 渲染：标题 `▶ SFTP {cwd} 过滤计数 [位置/总数]`，顶部消息行保留错误/提示，底部进度/队列行（方向/文件名/`[i/n]`/字节/百分比/`Esc 取消`），列表用 `ScrollWindow`；本地浏览器模态框（路径栏第 0 行映射哨兵 `usize::MAX`、过滤/隐藏状态行、可见条目第 3 行起、错误/提示/按键提示、4 个按钮）；覆盖确认模态框（消息、最多 8 个冲突文件、5 个按钮）；凭据选择 / 凭据管理 / 主机凭证选择 / 跳板机选择 / 转发管理 / 转发主机选择 / 侧栏主机列表全部改用 `ScrollWindow`（固定上限 8 行或侧栏内部高度，标题 `[位置/总数]`，行命中矩形映射回原始下标）；输入提示/帮助文案更新 |
+| `src/main.rs` | 事件循环 `AppEvent::Sftp` 交由 `App::handle_sftp_event(ev, app_tx).await`；启动/动作执行接入：`Action::SftpUpload` 打开本地浏览器、`SftpDownload` 解析选中条目与 `download_dir`（缺失回退 HOME 提示）并调用 `start_download`、`UploadLocalPath` → `start_local_upload`、`ResolveOverwrite` → `resolve_overwrite`、`SftpCancelTransfer` → `cancel_active_transfer`、`SftpEnterDir/Refresh/Mkdir/Rename/Remove` 使用 runtime API（重命名/删除确认流程保留）；`ToggleSftp` 仅隐藏面板保留 runtime；`Ready` 按重载标记 + `sftp_visible` 调 `open_sftp_session`；`Disconnected` / `disconnect_active` / `reconnect_active` / `close_session_by_id` / `ConfirmAction::DisconnectSession` 调 `stop_sftp_runtime` 并保存重连恢复标记；旧 `SftpPanel`/单例辅助函数移除 |
+| keymap / 菜单 | 新增 `Context::ModalOverwrite` / `Context::ModalLocalBrowser`，`MODAL_OVERWRITE`（Enter/y、a、s、p、Esc/n）与 `MODAL_LOCAL_BROWSER`（j/k/g/G/Enter/Space/Bksp/./h///p/Esc）进入统一绑定表、key bar 与 `?` 帮助；SFTP 右键上传标签改为「上传（本地文件…）」；菜单/空格键/按钮与鼠标映射 |
+| 安全 | 传输/本地浏览器/覆盖确认状态均不包含任何密码/口令/认证秘密；错误/状态/快照仅含路径、文件名、字节数与中文原因；无新依赖 |
+
+### 17.2 新增测试明细（R5 新增 37 个，阶段 2 累计新增 60 个）
+
+* `src/transfer.rs`（5）：`temp_paths_are_sibling_hidden_names`、`plan_upload_file_and_recursive_with_symlink_and_depth`、`transfer_job_display_and_direction`、`temp_tracker_tracks_and_takes`、`conflict_set_contains_all`。
+* `src/scrolling.rs`（3）：`selected_keeps_visible_and_clamps`、`window_for_scrolls_and_maps_rows`、`ensure_visible_handles_height_larger_than_total`。
+* `tests/transfer_integration.rs`（5，真实临时 sshd）：`recursive_upload_download_atomic_replace_and_policy`、`cancel_large_upload_preserves_target_and_rebuild_works`、`cancel_large_download_preserves_local_target_and_cleans_temp`、`remote_rename_replace_overwrites_existing_and_cleans_backup`、`plan_upload_missing_path_returns_chinese_error`。
+* `tests/sftp_ui.rs`（15）：`local_browser_navigation_filter_hidden_path_and_symlink`、`local_browser_mouse_rows_double_click_path_and_buttons`、`local_browser_scrolling_maps_visible_rows_to_original_indices`、`local_browser_missing_download_dir_falls_back_to_home_with_notice`、`overwrite_confirm_keys_and_buttons_render_and_emit_choices`、`overwrite_confirm_cancelled_on_session_switch_and_close`、`sftp_progress_footer_and_esc_cancel_only_when_active_transfer`、`sftp_runtime_generation_drops_stale_events_and_syncs_busy`、`switching_sessions_preserves_per_session_sftp_state_and_filter`、`credential_manager_long_list_scrolls_and_mouse_maps_original_rows`、`credential_chooser_credentials_and_host_choosers_scroll_long_lists`、`sftp_panel_long_list_scrolls_and_mouse_maps_visible_rows`、`transfer_failure_cancel_and_scan_failure_messages_are_retained_in_chinese`、`sidebar_long_host_list_scrolls_and_mouse_maps_visible_rows`、`port_forward_long_list_scrolls_and_maps_visible_rows`。
+* `tests/sftp_workflow.rs`（7，真实临时 sshd + App 级事件泵）：`app_upload_download_recursive_overwrite_confirm_and_batch_policy`、`app_rename_confirm_and_directory_operations`、`esc_cancels_large_upload_rebuilds_sftp_cleans_temp_preserves_target_and_advances_queue`、`stop_sftp_runtime_cancels_cleans_and_reconnect_resumes_cwd_or_falls_back_home`、`overwrite_confirm_cancelled_on_session_switch_preserving_runtime_and_retry`、`switching_two_live_sftp_runtimes_preserves_state_and_transfer_continues`、`sftp_focus_esc_sends_raw_esc_when_no_active_transfer_and_terminal_mode_unchanged`。
+* `src/main.rs`（新增 2）：`toggle_sftp_hides_panel_but_keeps_runtime_for_session`、`exec_action_sftp_upload_opens_local_browser_and_download_queues_selected_file`；扩展 `disconnect_keeps_record_with_readonly_state`（断开保存重载标记与 resume cwd、停止旧 runtime）与 `close_session_by_id_aborts_tasks_cleans_sftp_and_clamps_active`（关闭保存 resume cwd）。
+* 既有测试更新：`src/app.rs` / `tests/ui_tests.rs` / `tests/mouse_menu.rs` / `src/keymap.rs` 改用 `SftpRuntime` 运行时注入；会话切换测试改为验证保留 runtime 不销毁；帮助测试放大渲染高度以完整覆盖新增 R5 帮助小节；`tests/common/mod.rs` 的 sshd 就绪检测增加 50ms 后二次确认进程存活与端口可连（降低并行测试端口竞争导致的偶发连接拒绝）。
+* `scripts/pty_smoke.py`：新增 PASS-3c / PASS-3d（真实二进制打开 SFTP 面板切到 SFTP 焦点、按 `u` 打开本地浏览器并校验路径栏/隐藏文件/按钮，再关闭恢复）。
+
+### 17.3 阶段 2-R5 验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **409 passed / 0 failed**（247 lib + 16 bin + 6 forward_integration + 8 forward_ui + 3 jump + 4 keepalive + 37 mouse + 6 password + 6 proxy + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh + 5 transfer_integration + 39 ui + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（含 PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4，全部通过） |
+
+阶段 2 合计新增测试：R4 23 个（349→372）+ R5 37 个（372→409）= **60 个**（≥50 目标）。
+
+### 17.4 与方案的差异 / 遗留
+
+1. **重命名覆盖确认**与传输覆盖确认共用 `OverwriteConfirmModal` / `ResolveOverwrite`：跳过/全部跳过在重命名场景等价“跳过重命名”，取消关闭确认；覆盖/全部覆盖执行 `rename_replace`。
+2. **覆盖确认取消按钮**：`p` 跳过当前、`Enter/y` 覆盖当前、`a` 全部覆盖、`s` 全部跳过、`Esc/n` 取消；批次级“全部覆盖/全部跳过”记忆保存在 `SftpRuntime.batch_policy`，队列清空/下一个批次开始时复位；取消单个任务不写入批次策略。
+3. **本地浏览器初始目录**复用 `config.general.download_dir`（缺失回退 `$HOME` 并在弹窗提示 `notice`），而不是固定 `$HOME`；路径栏/过滤/隐藏文件开关状态属于模态框本地状态，不持久化。
+4. **取消流程同步等待**：`cancel_active_transfer` 在 App 协调者内等待任务完成（上限约 2.6s，任务内 close 上限 2s）并重建 SFTP，期间界面阻塞但保证不会用旧 generation 继续操作；超时则 `AbortHandle` 强制中止并依赖 `File` Drop `close_nowait`，随后新会话尽力删除跟踪到的临时路径。
+5. **按钮“跳过”**：方案文字选项为“覆盖/全部覆盖/跳过/取消”，实现额外提供“全部跳过”按钮与 `s` 键（与方案键位 `s` 对应），并保留 `p` 作为跳过当前键。
+6. **滚动窗口上限**：模态框/本地浏览器列表一次最多显示 8 行（标题 `[位置/总数]`），SFTP 列表与侧栏按实际面板高度显示；鼠标命中矩形仅记录可见窗口内行并映射回原始下标，窗口外行不可点击。帮助弹窗沿用既有 `help_scroll` 机制（同样显示位置/总数）。
+7. **SFTP 面板隐藏**：`s` 隐藏面板仅设 `sftp_visible=false` 并保留 runtime/队列/活动传输；切换会话到非 Live 时同样只隐藏不销毁，切回 Live 复用 runtime（无 runtime 时才由主循环按需 `open_sftp_session`）；`X`/断开/关闭/退出才停止 runtime 并保存 resume cwd。
+8. **R4 阶段遗留的旧测试语义调整**：原“切换非 Live 会话清理 SFTP 单例”改为“保留各会话 runtime，仅隐藏/禁 SFTP 与收回焦点”；原 `switching_sessions_hides_sftp...` 不再期望 `ReloadSftpForActive`（runtime 已存在），仅在无 runtime 时为 Live 会话返回重载动作。
+9. **未实现（明确留待后续）**：SFTP 并行传输/断点续传/限速、远程任意目标路径选择、本地浏览器写权限/新建/删除本地文件、SOCKS5 认证转发、CLI 非交互命令（R9）、`[keybindings]` 配置解析与界面（R8）。

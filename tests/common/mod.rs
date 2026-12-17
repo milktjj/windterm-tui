@@ -159,7 +159,15 @@ fn wait_ready(child: &mut Child, port: u16, logfile: &Path) -> std::io::Result<(
             return Err(std::io::Error::other(format!("sshd 提前退出（{status}）：{log}")));
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok(());
+            // 端口可能恰好被并行测试中另一个 sshd 占用；稍等确认本进程仍存活且端口仍可连。
+            std::thread::sleep(Duration::from_millis(50));
+            if let Some(status) = child.try_wait()? {
+                let log = std::fs::read_to_string(logfile).unwrap_or_default();
+                return Err(std::io::Error::other(format!("sshd 提前退出（{status}）：{log}")));
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Ok(());
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }

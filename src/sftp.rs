@@ -1,14 +1,17 @@
-//! SFTP 文件浏览器。
+//! SFTP 文件浏览器底层：会话包装、目录操作、路径工具与兼容用 `SftpClient`。
 //!
-//! 与 shell 复用同一条 SSH 连接（在同一会话上另开一个 `sftp` 子系统通道）。
-//!
-//! 后台任务持有 `SftpSession`，UI 通过命令通道下发操作并接收结果，
-//! 这样 UI 线程不会被网络 I/O 阻塞。
+//! R5 起 `SftpSession` 由 `Arc` 持有并以 `&self` 并发调用；上传/下载/取消/原子替换
+//! 由 [`crate::transfer`] 实现。`SftpClient` 保留给既有调用方/集成测试（内部同样
+//! 走临时文件 + 原子替换）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use russh_sftp::client::SftpSession;
-use tokio::sync::{mpsc, oneshot};
+use russh_sftp::client::SftpSession as RawSftpSession;
+use russh_sftp::protocol::OpenFlags;
+use tokio::sync::mpsc;
+
+use crate::transfer::{self, ProgressCallback, TransferProgressInfo};
 
 /// 远程目录条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,133 +27,149 @@ pub struct SftpEntry {
 /// 操作结果。
 pub type SftpResult<T> = Result<T, String>;
 
-/// 发送给 SFTP 后台任务的命令。
-#[derive(Debug)]
-pub enum SftpCommand {
-    /// 列出目录。
-    List { path: String, show_hidden: bool, reply: oneshot::Sender<SftpResult<Vec<SftpEntry>>> },
-    /// 查询家目录。
-    Home { reply: oneshot::Sender<SftpResult<String>> },
-    /// 上传本地文件。
-    Upload {
-        local: PathBuf,
-        remote: String,
-        progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
-        reply: oneshot::Sender<SftpResult<String>>,
-    },
-    /// 下载远程文件。
-    Download {
-        remote: String,
-        local: PathBuf,
-        progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
-        reply: oneshot::Sender<SftpResult<String>>,
-    },
-    /// 新建目录。
-    Mkdir { path: String, reply: oneshot::Sender<SftpResult<String>> },
-    /// 重命名。
-    Rename { old: String, new: String, reply: oneshot::Sender<SftpResult<String>> },
-    /// 删除（文件或目录）。
-    Remove { path: String, reply: oneshot::Sender<SftpResult<String>> },
-    /// 退出后台任务。
-    Quit,
+/// SFTP 会话包装（方法均为 `&self`，可放进 `Arc` 并发调用）。
+pub struct SftpSession {
+    inner: RawSftpSession,
 }
 
-/// SFTP 客户端句柄（UI 侧）。
-#[derive(Debug, Clone)]
-pub struct SftpClient {
-    tx: mpsc::UnboundedSender<SftpCommand>,
+impl std::fmt::Debug for SftpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SftpSession")
+    }
 }
 
-impl SftpClient {
-    /// 启动后台任务。
-    pub fn start(session: SftpSession) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<SftpCommand>();
-        tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    SftpCommand::Quit => break,
-                    SftpCommand::Home { reply } => {
-                        let _ = reply.send(home_dir(&session).await);
-                    }
-                    SftpCommand::List { path, show_hidden, reply } => {
-                        let _ = reply.send(list_dir(&session, &path, show_hidden).await);
-                    }
-                    SftpCommand::Upload { local, remote, progress, reply } => {
-                        let _ = reply.send(upload(&session, &local, &remote, progress).await);
-                    }
-                    SftpCommand::Download { remote, local, progress, reply } => {
-                        let _ = reply.send(download(&session, &remote, &local, progress).await);
-                    }
-                    SftpCommand::Mkdir { path, reply } => {
-                        let _ = reply.send(mkdir(&session, &path).await);
-                    }
-                    SftpCommand::Rename { old, new, reply } => {
-                        let _ = reply.send(rename(&session, &old, &new).await);
-                    }
-                    SftpCommand::Remove { path, reply } => {
-                        let _ = reply.send(remove(&session, &path).await);
-                    }
-                }
-            }
-        });
-        Self { tx }
+impl SftpSession {
+    /// 包装 russh-sftp 会话。
+    pub fn from_inner(inner: RawSftpSession) -> Self {
+        Self { inner }
     }
 
-    /// 列出目录。
-    pub async fn list(&self, path: &str, show_hidden: bool) -> SftpResult<Vec<SftpEntry>> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::List { path: path.to_string(), show_hidden, reply: tx })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+    /// 访问底层 russh-sftp 会话（transfer 模块使用）。
+    pub fn inner(&self) -> &RawSftpSession {
+        &self.inner
     }
 
     /// 查询家目录。
     pub async fn home(&self) -> SftpResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(SftpCommand::Home { reply: tx }).map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+        match self.inner.canonicalize(".").await {
+            Ok(p) => Ok(p.to_string()),
+            Err(e) => Err(format!("无法获取远程家目录: {e}")),
+        }
     }
 
-    /// 上传本地文件。
+    /// 列出目录（目录在前、其余按名称排序；可按隐藏文件过滤）。
+    pub async fn list(&self, path: &str, show_hidden: bool) -> SftpResult<Vec<SftpEntry>> {
+        list_dir(&self.inner, path, show_hidden).await
+    }
+
+    /// 新建目录。
+    pub async fn mkdir(&self, path: &str) -> SftpResult<String> {
+        self.inner.create_dir(path).await.map_err(|e| format!("新建目录失败: {e}"))?;
+        Ok(format!("已创建目录 {path}"))
+    }
+
+    /// 删除（先尝试文件，再尝试目录）。
+    pub async fn remove(&self, path: &str) -> SftpResult<String> {
+        if self.inner.remove_file(path).await.is_ok() {
+            return Ok(format!("已删除 {path}"));
+        }
+        self.inner.remove_dir(path).await.map_err(|e| format!("删除失败: {e}"))?;
+        Ok(format!("已删除目录 {path}"))
+    }
+
+    /// 重命名（不覆盖已有目标；覆盖流程由 [`Self::rename_replace`] 处理）。
+    pub async fn rename(&self, old: &str, new: &str) -> SftpResult<String> {
+        self.inner.rename(old, new).await.map_err(|e| format!("重命名失败: {e}"))?;
+        Ok(format!("已重命名为 {new}"))
+    }
+
+    /// 目标路径是否已存在。
+    pub async fn exists(&self, path: &str) -> Result<bool, String> {
+        match self.inner.symlink_metadata(path).await {
+            Ok(_) => Ok(true),
+            Err(russh_sftp::client::error::Error::Status(s))
+                if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(format!("查询远端路径失败: {e}")),
+        }
+    }
+
+    /// 原子重命名替换（`posix_rename` 优先；不支持时备份-替换-删备份，失败回滚）。
+    pub async fn rename_replace(&self, old: &str, new: &str) -> Result<(), String> {
+        transfer::remote_rename_replace(&self.inner, old, new).await
+    }
+
+    /// 创建目录（递归/忽略已存在；供递归上传逐级建目录）。
+    pub async fn mkdir_all(&self, path: &str) -> Result<(), String> {
+        transfer::remote_ensure_dir(&self.inner, path).await
+    }
+}
+
+/// 旧版串行 SFTP 客户端（`Arc<SftpSession>` 异步实现；保留方法签名兼容既有测试）。
+#[derive(Debug, Clone)]
+pub struct SftpClient {
+    session: Arc<SftpSession>,
+}
+
+impl SftpClient {
+    /// 由底层 russh-sftp 会话创建客户端。
+    pub fn start(session: RawSftpSession) -> Self {
+        Self { session: Arc::new(SftpSession::from_inner(session)) }
+    }
+
+    /// 由包装会话创建客户端。
+    pub fn from_session(session: Arc<SftpSession>) -> Self {
+        Self { session }
+    }
+
+    /// 访问底层包装会话。
+    pub fn session(&self) -> &Arc<SftpSession> {
+        &self.session
+    }
+
+    /// 列出目录。
+    pub async fn list(&self, path: &str, show_hidden: bool) -> SftpResult<Vec<SftpEntry>> {
+        self.session.list(path, show_hidden).await
+    }
+
+    /// 查询家目录。
+    pub async fn home(&self) -> SftpResult<String> {
+        self.session.home().await
+    }
+
+    /// 上传本地文件（临时文件 + 原子替换）。
     pub async fn upload(
         &self,
         local: &Path,
         remote: &str,
         progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
     ) -> SftpResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::Upload {
-                local: local.to_path_buf(),
-                remote: remote.to_string(),
-                progress,
-                reply: tx,
-            })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+        let cb: Option<ProgressCallback> = progress.map(|tx| {
+            Arc::new(move |info: TransferProgressInfo| {
+                let _ = tx.send((info.done, info.total));
+            }) as ProgressCallback
+        });
+        transfer::compat_upload_file(&self.session, local, remote, cb).await
     }
 
-    /// 下载远程文件。
+    /// 下载远程文件（本地临时文件 + 原子替换）。
     pub async fn download(
         &self,
         remote: &str,
         local: &Path,
         progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
     ) -> SftpResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::Download {
-                remote: remote.to_string(),
-                local: local.to_path_buf(),
-                progress,
-                reply: tx,
-            })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+        let cb: Option<ProgressCallback> = progress.map(|tx| {
+            Arc::new(move |info: TransferProgressInfo| {
+                let _ = tx.send((info.done, info.total));
+            }) as ProgressCallback
+        });
+        transfer::compat_download_file(&self.session, remote, local, cb).await
     }
 
-    /// 写入一段文本（内部使用 upload 的等价实现）。
+    /// 写入一段文本。
     pub async fn write_text(&self, path: &str, content: &str) -> SftpResult<String> {
         let mut tmp = tempfile::NamedTempFile::new().map_err(|e| format!("创建临时文件失败: {e}"))?;
         use std::io::Write;
@@ -161,35 +180,21 @@ impl SftpClient {
 
     /// 新建目录。
     pub async fn mkdir(&self, path: &str) -> SftpResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::Mkdir { path: path.to_string(), reply: tx })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+        self.session.mkdir(path).await
     }
 
     /// 重命名。
     pub async fn rename(&self, old: &str, new: &str) -> SftpResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::Rename { old: old.to_string(), new: new.to_string(), reply: tx })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+        self.session.rename(old, new).await
     }
 
     /// 删除。
     pub async fn remove(&self, path: &str) -> SftpResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SftpCommand::Remove { path: path.to_string(), reply: tx })
-            .map_err(|_| "SFTP 后台任务已退出".to_string())?;
-        rx.await.map_err(|_| "SFTP 后台任务已退出".to_string())?
+        self.session.remove(path).await
     }
 
-    /// 关闭后台任务。
-    pub fn quit(&self) {
-        let _ = self.tx.send(SftpCommand::Quit);
-    }
+    /// 关闭（兼容空操作；会话随 Arc drop 释放）。
+    pub fn quit(&self) {}
 }
 
 /// 归一化远程路径：`..` 上一级，`.` 当前级。
@@ -242,14 +247,7 @@ pub fn remote_parent(path: &str) -> String {
     }
 }
 
-async fn home_dir(session: &SftpSession) -> SftpResult<String> {
-    match session.canonicalize(".").await {
-        Ok(p) => Ok(p.to_string()),
-        Err(e) => Err(format!("无法获取远程家目录: {e}")),
-    }
-}
-
-async fn list_dir(session: &SftpSession, path: &str, show_hidden: bool) -> SftpResult<Vec<SftpEntry>> {
+async fn list_dir(session: &RawSftpSession, path: &str, show_hidden: bool) -> SftpResult<Vec<SftpEntry>> {
     let rd = session.read_dir(path).await.map_err(|e| format!("列目录失败: {e}"))?;
     let mut entries: Vec<SftpEntry> = Vec::new();
     for item in rd {
@@ -263,69 +261,32 @@ async fn list_dir(session: &SftpSession, path: &str, show_hidden: bool) -> SftpR
         let full = join_remote(path, &name);
         entries.push(SftpEntry { name, path: full, is_dir, size, permissions });
     }
-    // 目录在前，其余按名称排序。
     entries.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(entries)
 }
 
-async fn upload(
-    session: &SftpSession,
-    local: &Path,
-    remote: &str,
-    progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
-) -> SftpResult<String> {
-    let data = tokio::fs::read(local).await.map_err(|e| format!("读取本地文件失败: {e}"))?;
-    let total = data.len() as u64;
-    if let Some(p) = &progress {
-        let _ = p.send((0, total));
-    }
-    session.write(remote, &data).await.map_err(|e| format!("上传失败: {e}"))?;
-    if let Some(p) = &progress {
-        let _ = p.send((total, total));
-    }
-    Ok(format!("已上传 {} ({} 字节)", remote_file_name(remote), total))
+/// 供测试/兼容：以远端临时文件原子上传本地字节（不经过 UI）。
+pub async fn write_remote_atomic(session: &SftpSession, path: &str, bytes: &[u8]) -> SftpResult<()> {
+    let tmp_local = tempfile::NamedTempFile::new().map_err(|e| format!("创建临时文件失败: {e}"))?;
+    tokio::fs::write(tmp_local.path(), bytes).await.map_err(|e| format!("写入临时文件失败: {e}"))?;
+    let mut local_file =
+        tokio::fs::File::open(tmp_local.path()).await.map_err(|e| format!("打开临时文件失败: {e}"))?;
+    let tmp_remote = transfer::remote_temp_path(path);
+    let mut remote_file = session
+        .inner()
+        .open_with_flags(&tmp_remote, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE)
+        .await
+        .map_err(|e| format!("上传失败: {e}"))?;
+    tokio::io::copy(&mut local_file, &mut remote_file).await.map_err(|e| format!("上传失败: {e}"))?;
+    let _ = remote_file.close().await;
+    transfer::remote_replace_file(session.inner(), &tmp_remote, path).await
 }
 
-async fn download(
-    session: &SftpSession,
-    remote: &str,
-    local: &Path,
-    progress: Option<mpsc::UnboundedSender<(u64, u64)>>,
-) -> SftpResult<String> {
-    let data = session.read(remote).await.map_err(|e| format!("下载失败: {e}"))?;
-    let total = data.len() as u64;
-    if let Some(p) = &progress {
-        let _ = p.send((0, total));
-    }
-    if let Some(parent) = local.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建本地目录失败: {e}"))?;
-    }
-    tokio::fs::write(local, &data).await.map_err(|e| format!("写入本地文件失败: {e}"))?;
-    if let Some(p) = &progress {
-        let _ = p.send((total, total));
-    }
-    Ok(format!("已下载到 {}", local.display()))
-}
-
-async fn mkdir(session: &SftpSession, path: &str) -> SftpResult<String> {
-    session.create_dir(path).await.map_err(|e| format!("新建目录失败: {e}"))?;
-    Ok(format!("已创建目录 {path}"))
-}
-
-async fn rename(session: &SftpSession, old: &str, new: &str) -> SftpResult<String> {
-    session.rename(old, new).await.map_err(|e| format!("重命名失败: {e}"))?;
-    Ok(format!("已重命名为 {new}"))
-}
-
-async fn remove(session: &SftpSession, path: &str) -> SftpResult<String> {
-    // 先尝试删文件，再尝试删目录。
-    if session.remove_file(path).await.is_ok() {
-        return Ok(format!("已删除 {path}"));
-    }
-    session.remove_dir(path).await.map_err(|e| format!("删除失败: {e}"))?;
-    Ok(format!("已删除目录 {path}"))
+/// 兼容辅助：本地路径展开 `~`。
+pub fn expand_local_path(path: &str) -> PathBuf {
+    crate::ssh::expand_tilde(path)
 }
 
 #[cfg(test)]

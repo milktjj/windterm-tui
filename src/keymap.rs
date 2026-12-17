@@ -55,6 +55,10 @@ pub enum Context {
     ModalForwardEditor,
     /// 端口转发主机选择弹窗。
     ModalForwardHost,
+    /// 覆盖确认弹窗。
+    ModalOverwrite,
+    /// 本地浏览器弹窗。
+    ModalLocalBrowser,
 }
 
 /// 绑定动作标识。
@@ -627,11 +631,11 @@ fn sidebar_focused(app: &App) -> bool {
 }
 
 fn sftp_focused(app: &App) -> bool {
-    app.focus == Focus::Sftp && app.sftp_visible && app.sftp.is_some()
+    app.focus == Focus::Sftp && app.sftp_visible && app.active_sftp().is_some()
 }
 
 fn not_sftp_focus(app: &App) -> bool {
-    !(app.focus == Focus::Sftp && app.sftp_visible && app.sftp.is_some())
+    !(app.focus == Focus::Sftp && app.sftp_visible && app.active_sftp().is_some())
 }
 
 fn has_visible_hosts(app: &App) -> bool {
@@ -1243,6 +1247,57 @@ pub static MODAL_FORWARD_HOST: &[Binding] = &[
     bind(&[plain(KeyCode::Esc)], "Esc", Intent::ModalCancel, "返回编辑", always, always, 1, false),
 ];
 
+/// 覆盖确认弹窗按键（R5）。
+pub static MODAL_OVERWRITE: &[Binding] = &[
+    bind(
+        &[plain(KeyCode::Enter), ch('y')],
+        "Enter/y",
+        Intent::ModalConfirm,
+        "覆盖当前",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(&[ch('a')], "a", Intent::ModalEdit, "全部覆盖", always, always, 1, false),
+    bind(&[ch('s')], "s", Intent::ModalEdit, "全部跳过", always, always, 2, false),
+    bind(&[ch('p')], "p", Intent::ModalEdit, "跳过", always, always, 3, false),
+    bind(&[plain(KeyCode::Esc), ch('n')], "Esc/n", Intent::ModalCancel, "取消", always, always, 1, false),
+];
+
+/// 本地浏览器弹窗按键（R5）。
+pub static MODAL_LOCAL_BROWSER: &[Binding] = &[
+    bind(&[ch('j'), plain(KeyCode::Down)], "j/↓", Intent::ModalDown, "下移", always, always, 1, false),
+    bind(&[ch('k'), plain(KeyCode::Up)], "k/↑", Intent::ModalUp, "上移", always, always, 1, false),
+    bind(&[ch('g'), plain(KeyCode::Home)], "g/Home", Intent::ModalUp, "首个", always, always, 2, false),
+    bind(&[ch('G'), plain(KeyCode::End)], "G/End", Intent::ModalDown, "末个", always, always, 2, false),
+    bind(
+        &[plain(KeyCode::Enter)],
+        "Enter",
+        Intent::ModalConfirm,
+        "进入目录/选择文件",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(&[ch(' ')], "Space", Intent::ModalEdit, "选中上传（含目录）", always, always, 1, false),
+    bind(
+        &[plain(KeyCode::Backspace), ch('.')],
+        "Bksp/.",
+        Intent::ModalCancel,
+        "上级目录",
+        always,
+        always,
+        2,
+        false,
+    ),
+    bind(&[ch('h')], "h", Intent::ModalEdit, "隐藏文件开关", always, always, 2, false),
+    bind(&[ch('/')], "/", Intent::ModalEdit, "过滤", always, always, 2, false),
+    bind(&[ch('p')], "p", Intent::ModalEdit, "路径输入", always, always, 2, false),
+    bind(&[plain(KeyCode::Esc)], "Esc", Intent::ModalClose, "关闭", always, always, 1, false),
+];
+
 /// 某个上下文包含的所有绑定（已解决覆盖关系，顺序固定）。
 ///
 /// 命令模式焦点上下文：焦点专属绑定在前，全局绑定在后（SFTP 焦点下全局 `h`
@@ -1277,6 +1332,8 @@ pub fn bindings_for(ctx: Context) -> Vec<&'static Binding> {
         Context::ModalForward => MODAL_FORWARD.iter().collect(),
         Context::ModalForwardEditor => MODAL_FORWARD_EDITOR.iter().collect(),
         Context::ModalForwardHost => MODAL_FORWARD_HOST.iter().collect(),
+        Context::ModalOverwrite => MODAL_OVERWRITE.iter().collect(),
+        Context::ModalLocalBrowser => MODAL_LOCAL_BROWSER.iter().collect(),
     }
 }
 
@@ -1291,6 +1348,8 @@ pub fn context_for(app: &App) -> Context {
             Modal::PortForward(_) => Context::ModalForward,
             Modal::PortForwardEditor(_) => Context::ModalForwardEditor,
             Modal::ForwardHostChooser(_) => Context::ModalForwardHost,
+            Modal::OverwriteConfirm(_) => Context::ModalOverwrite,
+            Modal::LocalBrowser(_) => Context::ModalLocalBrowser,
             _ => Context::ModalList,
         };
     }
@@ -1556,6 +1615,9 @@ const MANUAL_LINES: &[&str] = &[
     "端口转发：顶部菜单「转发」→ 端口转发管理…（也可全部启动/全部停止）；规则存于 forwards.toml。",
     "端口转发管理：a 新建 e 编辑 d 删除 Enter/Space 启停 Esc 关闭；规则绑定当前活动或该主机第一条已连接会话。",
     "转发规则编辑：↑/↓ 选字段，Enter 编辑/选择/切换，Ctrl+S 保存，Esc 返回；主机列表回车选择。",
+    "SFTP 上传（u）打开本地浏览器：j/k/g/G 导航，Enter 进入目录或选文件，Space 选中当前文件/目录递归上传，Bksp/. 上级，h 隐藏文件，/ 过滤，p 输入绝对/~ 路径。",
+    "SFTP 传输进度显示在面板底部：方向、文件名、字节进度/百分比与「Esc 取消」；SFTP 焦点且有活动传输时 Esc 取消（不发送 ESC）。",
+    "覆盖确认：Enter/y 覆盖当前，a 全部覆盖（本批记住），s 全部跳过（本批记住），p/跳过按钮跳过，Esc/n 取消；重命名覆盖同样确认。",
 ];
 
 /// 根据当前焦点/模式生成上下文帮助内容。
@@ -1591,7 +1653,7 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
     };
     pack_bindings(&mut out, ctx_title, &current_bindings, width);
 
-    let other_sections: [(Context, &str, &[Binding]); 8] = [
+    let other_sections: [(Context, &str, &[Binding]); 10] = [
         (Context::CommandTerminal, "终端焦点（命令模式）", COMMAND_TERMINAL_EXTRA),
         (Context::CommandSidebar, "侧栏（命令模式）", COMMAND_SIDEBAR),
         (Context::CommandSftp, "SFTP（命令模式）", COMMAND_SFTP),
@@ -1600,6 +1662,8 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         (Context::ModalForward, "端口转发管理弹窗", MODAL_FORWARD),
         (Context::ModalForwardEditor, "端口转发规则编辑弹窗", MODAL_FORWARD_EDITOR),
         (Context::ModalForwardHost, "端口转发主机选择弹窗", MODAL_FORWARD_HOST),
+        (Context::ModalOverwrite, "覆盖确认弹窗", MODAL_OVERWRITE),
+        (Context::ModalLocalBrowser, "本地浏览器弹窗", MODAL_LOCAL_BROWSER),
     ];
     for (section_ctx, title, table) in other_sections {
         if section_ctx == ctx {
@@ -1657,6 +1721,8 @@ mod tests {
             Context::ModalForward,
             Context::ModalForwardEditor,
             Context::ModalForwardHost,
+            Context::ModalOverwrite,
+            Context::ModalLocalBrowser,
         ] {
             let bindings = bindings_for(ctx);
             for i in 0..bindings.len() {
@@ -1727,15 +1793,7 @@ mod tests {
             };
             if ctx == Context::CommandSftp {
                 a.sftp_visible = true;
-                a.sftp = Some(crate::app::SftpPanel {
-                    session: 1,
-                    cwd: "/".into(),
-                    entries: Vec::new(),
-                    selected: 0,
-                    show_hidden: false,
-                    busy: false,
-                    message: None,
-                });
+                a.sftp_runtimes.insert(1, crate::app::SftpRuntime::for_test(1, "/", Vec::new()));
             }
             if ctx == Context::TerminalMode {
                 a.mode = Mode::Terminal;

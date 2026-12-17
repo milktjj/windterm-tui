@@ -9,7 +9,8 @@
  5. g（选到第一台主机）→ Enter（连接并进入终端模式）；
  6. 终端模式按 Esc 回到命令模式、再按 i 进入终端模式，执行 `echo PTY_SMOKE_OK`；
  7. 检查会话栏已显示 `[1] smokehost`，命令模式按 w 弹出关闭会话确认后 Esc 取消；
- 8. Esc 回到命令模式后按 q 退出；清理：结束进程、杀掉 sshd、删除临时目录。
+ 8. 打开 SFTP 面板、切到 SFTP 焦点按 u 打开本地浏览器，再关闭恢复；
+ 9. Esc 回到命令模式后按 q 退出；清理：结束进程、杀掉 sshd、删除临时目录。
 
 用法： python3 scripts/pty_smoke.py [--binary target/debug/wtui]
 退出码 0 表示通过。
@@ -422,6 +423,38 @@ def main():
         # 退出：Esc 回命令模式 → w 弹出关闭会话确认（Esc 取消）→ q → y 确认退出。
         os.write(fd, b"\x1b")
         time.sleep(0.2)
+
+        # R5：SFTP 面板 + 本地浏览器基本流程（真实二进制）。
+        mark = len(captured)
+        os.write(fd, b"s")
+        time.sleep(0.4)
+        os.write(fd, b"l")
+        time.sleep(0.2)
+        os.write(fd, b"l")
+        if not wait_for("▶ SFTP", 6, mark):
+            log("失败：打开 SFTP 面板并切换焦点失败")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2500:]))
+            return 1
+        log("PASS-3c SFTP 面板已打开并切到 SFTP 焦点")
+        mark = len(captured)
+        os.write(fd, b"u")
+        if not wait_for("选择本地文件", 6, mark):
+            log("失败：SFTP 焦点按 u 没有打开本地浏览器")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2500:]))
+            return 1
+        pump(0.4)
+        modal_screen = strip_ansi(bytes(captured[mark:]))
+        if "选择本地文件" not in modal_screen or "路径:" not in modal_screen or "隐藏文件" not in modal_screen:
+            log("失败：本地浏览器界面内容不完整")
+            log(repr(modal_screen[-2500:]))
+            return 1
+        log("PASS-3d 本地浏览器已打开（路径栏 / 隐藏文件开关 / 按钮可见）")
+        # Esc 关闭本地浏览器，再按 s 隐藏 SFTP 面板（焦点收回终端）。
+        os.write(fd, b"\x1b")
+        time.sleep(0.3)
+        os.write(fd, b"s")
+        time.sleep(0.3)
+
         mark = len(captured)
         os.write(fd, b"w")
         if not wait_for("确定要关闭会话", 5, mark):
