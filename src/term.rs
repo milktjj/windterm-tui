@@ -19,6 +19,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::search::{SearchHighlight, SearchState};
+use crate::url::ViewportUrl;
 
 /// 终端响铃监听器（R12）。
 ///
@@ -305,6 +306,58 @@ impl TerminalState {
         let mut out = Vec::with_capacity(self.rows as usize);
         for row in 0..self.rows as i32 {
             out.push(self.row_text(row, offset));
+        }
+        out
+    }
+
+    /// 当前视口中识别到的全部 URL（含行/列范围，可能包含重复 URL 的多个位置）。
+    pub fn visible_urls(&self) -> Vec<ViewportUrl> {
+        let offset = self.display_offset() as i32;
+        let grid = self.term.grid();
+        let grid_cols = self.columns().min(grid.columns());
+        let mut out = Vec::new();
+        for row in 0..self.rows {
+            let line_idx = Line(row as i32 - offset);
+            if line_idx.0 >= grid.total_lines() as i32 || line_idx.0 < -(grid.history_size() as i32) {
+                continue;
+            }
+            let grid_row = &grid[line_idx];
+            let mut text = String::new();
+            let mut col_map: Vec<(u16, u16)> = Vec::new();
+            for col in 0..grid_cols {
+                let cell = &grid_row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let ch = if ch.is_control() { ' ' } else { ch };
+                let width = if cell.flags.contains(Flags::WIDE_CHAR)
+                    || (col + 1 < grid_cols
+                        && grid_row[Column(col + 1)].flags.contains(Flags::WIDE_CHAR_SPACER))
+                {
+                    2
+                } else {
+                    1
+                };
+                text.push(ch);
+                col_map.push((col as u16, (col + width).min(grid_cols) as u16));
+            }
+            // 去掉行尾空白（保持字符 → 列映射不变）。
+            while text.ends_with(' ') {
+                text.pop();
+                col_map.pop();
+            }
+            if text.is_empty() {
+                continue;
+            }
+            for span in crate::url::find_url_spans(&text) {
+                if span.start >= col_map.len() || span.end == 0 || span.end > col_map.len() {
+                    continue;
+                }
+                let col_start = col_map[span.start].0;
+                let col_end = col_map[span.end - 1].1;
+                out.push(ViewportUrl { row, col_start, col_end, url: span.url });
+            }
         }
         out
     }
@@ -827,5 +880,40 @@ mod tests {
         assert!(a.take_bell());
         assert!(b.bell_pending(), "消费 a 不应清除 b");
         assert!(b.take_bell());
+    }
+
+    // ---- R11 URL 识别 ---------------------------------------------------
+
+    #[test]
+    fn visible_urls_map_wide_char_columns_and_rows() {
+        let mut t = TerminalState::new(60, 5);
+        t.feed("中 http://a.test 尾巴\r\nhttps://b.test/x\r\n".as_bytes());
+        let urls = t.visible_urls();
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert_eq!(urls[0].url, "http://a.test");
+        assert_eq!(urls[0].row, 0);
+        // “中”占 0、1 列，空格占第 2 列 → URL 从第 3 列开始，长 13 列。
+        assert_eq!((urls[0].col_start, urls[0].col_end), (3, 16), "{urls:?}");
+        assert_eq!(urls[1].url, "https://b.test/x");
+        assert_eq!(urls[1].row, 1);
+        assert_eq!((urls[1].col_start, urls[1].col_end), (0, 16));
+        assert!(urls[0].contains_cell(3, 0));
+        assert!(urls[0].contains_cell(15, 0));
+        assert!(!urls[0].contains_cell(16, 0));
+    }
+
+    #[test]
+    fn visible_urls_only_scans_viewport_and_cleans_trailing_punctuation() {
+        let mut t = TerminalState::new(40, 3);
+        t.feed(b"(http://first.test/a).\r\n");
+        for i in 0..6 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        // 第一条 URL 已被滚入历史，不在视口内。
+        assert!(t.visible_urls().is_empty(), "{:?}", t.visible_urls());
+        t.scroll_display(100);
+        let urls = t.visible_urls();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url, "http://first.test/a");
     }
 }

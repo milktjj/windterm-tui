@@ -18,6 +18,7 @@ pub mod ssh_config;
 pub mod term;
 pub mod transfer;
 pub mod ui;
+pub mod url;
 pub mod vault;
 
 use std::ffi::OsStr;

@@ -1642,3 +1642,81 @@ fn bell_status_is_rendered_in_status_bar() {
     let status = status_line(&buf);
     assert!(status.contains("🔔 响铃"), "状态栏应显示响铃提示：{status}");
 }
+
+// ---- 阶段 3 R11：URL 选择列表与点击 ----------------------------------------
+
+#[test]
+fn url_chooser_modal_renders_and_click_row_opens() {
+    let mut app = app_with_hosts();
+    record_in_state(
+        &mut app,
+        SessionState::Connected,
+        Some(b"see http://a.test/x and https://b.test/y\r\n"),
+        None,
+    );
+    app.focus = Focus::Terminal;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    let buf = render(&mut app, 100, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("选择 URL"), "应显示 URL 选择弹窗：\n{text}");
+    assert!(text.contains("http://a.test/x") && text.contains("https://b.test/y"), "\n{text}");
+    assert!(key_bar_line(&buf).contains("Enter"));
+
+    // 点击第二行（https://b.test/y）直接打开对应 URL。
+    let modal = app.layout.modal.as_ref().expect("modal layout");
+    let row = modal.rows.iter().find(|(_, idx)| *idx == 1).map(|(r, _)| *r).expect("URL 列表第二行命中矩形");
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row.x + 1,
+        row: row.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(actions.as_slice(), [Action::OpenUrl { url }] if url == "https://b.test/y"),
+        "点击列表行应返回对应 URL：{actions:?}"
+    );
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn ctrl_click_on_terminal_url_opens_and_drag_keeps_selection() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"go http://example.com/path end\r\n"), None);
+    app.focus = Focus::Terminal;
+    let buf = render(&mut app, 100, 24);
+    let _ = buf;
+    let area = app.layout.terminal;
+    let col = area.x + 3;
+    let row = area.y;
+    let down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    let up = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    assert!(app.handle_mouse(down).is_empty());
+    let actions = app.handle_mouse(up);
+    assert!(
+        matches!(actions.as_slice(), [Action::OpenUrl { url }] if url == "http://example.com/path"),
+        "Ctrl+左键单击应打开 URL：{actions:?}"
+    );
+}
+
+#[test]
+fn terminal_key_bar_shows_search_and_url_hints() {
+    let mut app = app_with_hosts();
+    let line = key_bar_line(&render(&mut app, 140, 24));
+    assert!(line.contains("f 搜索回滚"), "终端提示栏应包含 f 搜索回滚：{line:?}");
+    assert!(line.contains("o 打开 URL"), "终端提示栏应包含 o 打开 URL：{line:?}");
+    let line = key_bar_line(&render(&mut app, 120, 24));
+    assert!(line.contains("? 帮助"), "120 列应保留 ? 帮助：{line:?}");
+    assert!(line.contains("f 搜索回滚"), "120 列应保留 f 搜索回滚：{line:?}");
+    assert!(line.contains("o 打开 URL"), "120 列应保留 o 打开 URL：{line:?}");
+}

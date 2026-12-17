@@ -1123,3 +1123,61 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 7. **SFTP 面板隐藏**：`s` 隐藏面板仅设 `sftp_visible=false` 并保留 runtime/队列/活动传输；切换会话到非 Live 时同样只隐藏不销毁，切回 Live 复用 runtime（无 runtime 时才由主循环按需 `open_sftp_session`）；`X`/断开/关闭/退出才停止 runtime 并保存 resume cwd。
 8. **R4 阶段遗留的旧测试语义调整**：原“切换非 Live 会话清理 SFTP 单例”改为“保留各会话 runtime，仅隐藏/禁 SFTP 与收回焦点”；原 `switching_sessions_hides_sftp...` 不再期望 `ReloadSftpForActive`（runtime 已存在），仅在无 runtime 时为 Live 会话返回重载动作。
 9. **未实现（明确留待后续）**：SFTP 并行传输/断点续传/限速、远程任意目标路径选择、本地浏览器写权限/新建/删除本地文件、SOCKS5 认证转发、CLI 非交互命令（R9）、`[keybindings]` 配置解析与界面（R8）。
+
+---
+
+## 18. 阶段 3（R6 搜索 / R12 滚轮与响铃 / R11 URL）变更与测试
+
+实现日期：2026-12-18。阶段 3 按 R6 → R12 → R11 顺序实现（每项独立 commit 落在 master，未 push），不含阶段 4+。完整测试明细如下；总测试数由阶段 2 的 409 增至 **461（+52）**。
+
+### 18.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| R6 `src/search.rs`（新） | `SearchMatch { line, col_start, col_end }`（`col_end` 不含）；`find_matches`/`search_terminal` 直接扫描网格全部历史 + 当前屏幕（alt screen 仅当前屏幕 `0..rows`），行坐标用 `Line`（历史为负），跳过 `WIDE_CHAR_SPACER` 并把宽字符映射为两列，行尾空白裁剪、大小写不敏感（Unicode 小写展开映射回原始字符下标）非重叠单行子串匹配；`scroll_delta_to_reveal` 计算把目标行滚入视口的增量；`SearchState`（active/editing/query/cursor/matches/current）支持输入编辑（插入/Backspace/Delete/左右/Home/End/清空）、`set_matches_bottom_most`、`next_match`/`prev_match` 循环、`match_label`（`第 k/n 个匹配`/`无匹配`）、`highlight_at`（Match/Current） |
+| R6 App / UI / keymap / 菜单 | `App.search: SearchState`；`start_search`/`exit_search`/`refresh_search`/`reveal_current_search_match`/`handle_search_key`；`handle_key` 在过滤之后、模式之前优先消费搜索按键（输入态 Esc/Enter/Backspace/Delete/左右/Home/End/Ctrl+U/字符；导航态 n/N/Esc，Backspace 回输入态）；实时增量搜索定位最底部匹配并滚动到视口，状态栏 Info 同步计数/无匹配；`start_search` 要求有活动会话并结束列表过滤输入；切换/关闭活动会话关闭搜索；`draw_search_bar` 占用提示栏行显示 `搜索: <query▏>` 与右侧计数（窄宽度截断）；`TerminalState::render_with_search` 叠加高亮：普通匹配黄底黑字、当前匹配额外 `REVERSED | BOLD`，宽字符占位格同样着色；查询变化/清除/退出设置 `force_redraw`；`Intent::SearchScrollback`/`IntentId::SearchScrollback`、全局绑定 `f`（`shown=focus_terminal`，SFTP 上下文过滤以保证 `f` 仍为 `SftpRefresh`）、`?` 帮助与提示栏同步；菜单「视图→搜索回滚」；README 更新 |
+| R12 配置 | `GeneralConfig.wheel_scroll_lines`（默认 3，serde default+skip，1..=50）、`wheel_gesture_quiet_ms`（默认 145，0..=1000）、`bell_enabled`（默认 true）；`validate()` 中文错误；App 启动校验并在状态栏报告非法值且回退 App 生效默认值（3/145） |
+| R12 `src/input.rs`（新） | `WheelDirection`、`WheelBatch::lines(lines_per_step)`、`MAX_WHEEL_BATCH_STEPS=12`、`WheelReducer`：`push`（同方向静默窗口内累计；反向或旧手势静默已到则输出旧批次并开启新手势）、`flush_due`（静默到点输出）、`interrupt`（按键/非滚轮鼠标立即结束输出）、`take_batch` 裁剪累计步数至 12；访问器 `is_pending`/`pending_direction`/`pending_steps`/`quiet_ms`/`set_quiet_ms` |
+| R12 App/主循环/UI | App 字段 `wheel_reducer`/`wheel_target`/`wheel_scroll_lines`/`wheel_gesture_quiet_ms`/`bell_enabled`/`bell_last_shown`；`handle_mouse_at` 滚轮走 `handle_wheel_scroll`（目标 Terminal/Modal/Sidebar/Sftp/Ignore，跨区域先结束旧手势；终端向主提示栏返回 `[Action::None]`），非滚轮鼠标事件与任意按键 `interrupt_wheel`；`apply_wheel_batch`：终端 `scroll_display(±steps × wheel_scroll_lines)`，弹窗列表（凭据/管理/选择/跳板/转发管理/主机选择/URL 选择/本地浏览器按过滤可见项）/帮助滚动/侧栏/SFTP 选中移动；`poll_wheel(now)` 由主循环每 tick 调用；`TerminalState` `BellListener` 置位由 `poll_bell(now)` 消费全部会话标志，`bell_enabled` 时状态栏 Info `🔔 响铃`（1 秒节流合并：显示后 1 秒内只消费不重复显示），禁用时仅消费；不发声；主循环同时调用 `poll_wheel`/`poll_bell` |
+| R12 `src/term.rs` | 本地 `pub struct BellListener { pub flag: Arc<AtomicBool> }` 实现 `EventListener`（仅 `Event::Bell` 置位）；`Term<BellListener>`，每 `TerminalState` 独立 `bell_flag`；`BellListener::new`/`new_flag`/`flag`/`take`；`TerminalState::bell_flag`/`bell_pending`/`take_bell`/`consume_bell` |
+| R11 `src/url.rs`（新） | `UrlSpan`/`UrlMatch`/`ViewportUrl`；`strip_ansi_and_controls`（CSI/OSC/单字符转义与其它控制字符，制表/换行转空格）；`trim_url_trailing`（尾部 `.,;:!?'"\`*` 与中文标点、不配对右括号按配对计数裁剪）；`find_url_spans`（正则识别 `http/https/ssh/sftp://` 与 `mailto:`，排除前导 ASCII 字母数字/下划线，清理后校验 scheme 后有目标内容，返回字符列范围）；`find_urls` 按行扫描并按 URL 去重保留首次出现；`ViewportUrl::contains_cell`；`OpenerPlan`/`opener_plan_with`/`opener_plan`/`build_command`（`WTUI_OPENER` 覆盖，macOS `open`/Linux `xdg-open`，`Command::new(program).args([url])` 不经过 shell，stdio 置空）；`open_url`/`open_url_with_timeout`/`open_url_with_plan` 轮询 `try_wait` 异步有界等待（默认 `OPEN_TIMEOUT=2s`，超时 kill+wait），非零退出返回程序名+退出码/信号原因，spawn/等待失败中文原因；`sanitize_status_text` |
+| R11 term/App/UI/主循环 | `TerminalState::visible_urls` 按视口行扫描网格（宽字符列映射、控制字符转空格、行尾裁剪）并调用 `find_url_spans` 映射到视口列范围；`App.viewport_unique_urls`/`open_url_from_viewport`/`url_at_viewport_cell`/`on_url_open_result`；`Modal::UrlChooser(UrlChooserModal { urls, selected })` 滚动列表（↑/↓/j/k、Enter、Esc、鼠标行点击、滚轮）；命令模式终端焦点 `o`（全局绑定 `shown=focus_terminal`）与 `IntentId::OpenUrl`；`Action::OpenUrl` 由主循环 `tokio::spawn` 调 `url::open_url` 并发 `AppEvent::UrlOpenResult`；成功 `已打开 <URL>` Success，失败复制 URL 到现有剪贴板并提示 `已复制（无法打开：<原因>）`（剪贴板失败提示两者），状态/错误文本清理控制字符；`handle_mouse` 记录 Ctrl+左键命中（仅命令模式终端区域），Drag 标记已拖动保持拖选，Up 未拖动且同单元格返回 `Action::OpenUrl`；模态/菜单/终端模式不触发；`PendingUrlClick`/`url_press`；切换会话清除候选；README/帮助/提示栏同步 |
+| 安全 / 兼容 | URL 打开参数数组不经 shell、`WTUI_OPENER` 单程序路径；错误/状态文本清理控制字符；无新依赖；旧配置缺省字段默认兼容；R6/R12/R11 互不破坏既有键位（SFTP `f` 仍刷新、终端模式 `f`/`o` 照常发送、命令模式 Ctrl+O 仍忽略） |
+
+### 18.2 新增测试明细（+52，合计 461）
+
+* **R6（+16）**
+  * `src/search.rs`（9）：`empty_query_returns_no_matches`、`case_insensitive_and_multiple_matches_on_one_line`、`wide_characters_map_to_grid_columns`、`long_wrapped_lines_are_matched_per_grid_line`、`history_lines_use_negative_line_coordinates`、`alt_screen_only_scans_current_screen`、`scroll_delta_reveals_lines_above_and_below_viewport`、`search_state_editing_and_navigation`、`no_match_label`。
+  * `src/app.rs`（5）：`search_keyboard_state_transitions_input_navigation_and_escape`、`search_navigation_cycles_and_escape_preserves_scroll_and_clears`、`search_no_match_shows_status_and_keeps_search_open`、`search_guard_sftp_f_refreshes_and_terminal_mode_f_is_remote`、`search_menu_item_starts_search`。
+  * `tests/ui_tests.rs`（2）：`search_bar_highlights_matches_distinguishes_current_and_escape_clears`、`search_no_match_shows_hint_in_bar_and_status`；扩展 `vim_modes_with_live_session_send_expected_bytes` 验证终端模式 `f` 发送远端与命令模式 `f` 打开搜索。
+* **R12（+17）**
+  * `src/config.rs`（1）：`wheel_and_bell_config_defaults_roundtrip_and_validation`。
+  * `src/input.rs`（7）：`same_direction_accumulates_until_quiet_timeout`、`quiet_boundary_zero_ms_flushes_immediately`、`quiet_elapsed_between_events_flushes_old_and_starts_new`、`reverse_direction_flushes_old_gesture_and_starts_new`、`keyboard_or_non_wheel_mouse_interrupt_flushes`、`batch_steps_are_capped_at_twelve`、`set_quiet_ms_updates_window`。
+  * `src/term.rs`（3）：`bell_listener_sets_flag_only_for_bell_event`、`terminal_bell_flag_is_set_by_bel_byte_and_consumed`、`bell_flags_are_independent_per_terminal`。
+  * `src/app.rs`（5）：`wheel_gesture_merges_applies_lines_and_quiet_flush`、`wheel_keyboard_interrupt_and_batch_cap`、`wheel_uses_configured_speed_and_invalid_values_fallback`、`wheel_in_modal_moves_list_selection_and_sidebar_moves_selection`、`bell_poll_status_throttle_and_disabled_consumes_only`。
+  * `tests/ui_tests.rs`（1）：`bell_status_is_rendered_in_status_bar`。
+* **R11（+19）**
+  * `src/url.rs`（11）：`recognizes_supported_schemes_and_ignores_others`、`trims_trailing_punctuation_and_unpaired_brackets`、`strips_ansi_and_control_characters_and_returns_column_ranges`、`multiple_matches_on_one_line_have_correct_ranges`、`find_urls_is_per_line_and_deduplicates`、`no_urls_on_plain_text_or_bad_schemes`、`viewport_url_contains_cell_checks_row_and_columns`、`opener_plan_uses_override_or_platform_default_without_shell`、`open_url_env_fake_opener_receives_single_arg_without_shell`、`open_url_reports_nonzero_exit_spawn_failure_and_timeout`、`env_override_parse_handles_non_utf8_and_empty`。
+  * `src/term.rs`（2）：`visible_urls_map_wide_char_columns_and_rows`、`visible_urls_only_scans_viewport_and_cleans_trailing_punctuation`。
+  * `src/app.rs`（3）：`open_url_key_opens_single_or_lists_multiple_and_dedupes`、`ctrl_click_url_opens_without_drag_and_keeps_drag_selection`、`url_open_result_success_fallback_clipboard_and_sanitizes_text`。
+  * `tests/ui_tests.rs`（3）：`url_chooser_modal_renders_and_click_row_opens`、`ctrl_click_on_terminal_url_opens_and_drag_keeps_selection`、`terminal_key_bar_shows_search_and_url_hints`。
+* **既有测试更新**：`tests/mouse_menu.rs` 视图菜单项数 3→4；`src/keymap.rs` 绑定表新增 `f`/`o` 后既有提示栏/帮助/冲突测试自动覆盖并通过。
+
+### 18.3 阶段 3 验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **461 passed / 0 failed**（293 lib + 16 bin + 6 forward_integration + 8 forward_ui + 3 jump + 4 keepalive + 37 mouse + 6 password + 6 proxy + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh + 5 transfer_integration + 45 ui + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过） |
+
+阶段 3 新增测试拆分：R6 16 个（409→425）+ R12 17 个（425→442）+ R11 19 个（442→461）= **52 个**（≥35 目标）。
+
+### 18.4 与方案的差异 / 遗留
+
+1. **R6 绑定位置**：`f` 放在 `GLOBAL_COMMAND` 并以 `shown = focus_terminal` 控制显示，同时在 `Context::CommandSftp` 过滤该全局绑定（与既有全局 `h` 被 SFTP 隐藏文件开关覆盖一致），从而在 SFTP 焦点保留 `f` 刷新且 120 列终端提示栏仍能完整显示 `? 帮助`；`f`/`o` 在侧栏/SFTP 不显示提示。导航态 `n` 从当前（初始为最新）循环到列表下一个（末尾回绕到最早），`N` 反向；Backspace 可从导航态回到输入态（额外便利）。搜索栏右侧与状态栏均显示匹配计数（状态栏 Info 4 秒过期）；搜索栏不支持鼠标点击定位输入。新输出到达时不会自动重算已有匹配网格坐标，需重新输入查询词刷新。菜单“搜索回滚”追加在视图菜单末尾（菜单项数 3→4，既有按命令名查找的测试自动适配）。
+2. **R12 滚轮与响铃**：单批上限 12 步按累计原始滚轮步数裁剪（`min(steps,12) × wheel_scroll_lines` 行），而非限制最终行数；滚轮批次在静默窗口到点后的主循环 tick 应用（循环 tick 约 60ms，因此最多比静默窗口多等一个 tick）；`wheel_gesture_quiet_ms=0` 时边界立即输出；非法 `wheel_scroll_lines`/`wheel_gesture_quiet_ms` 在启动状态栏报中文错误并在 App 内回退默认值（不重写 `config.general` 字段）；原代码只有终端区滚轮，本阶段补充了模态列表/侧栏/SFTP/帮助的滚轮移动以兼容“滚轮滚动列表”语义；响铃 1 秒节流为“显示后 1 秒内只消费不重复显示”，首次立即显示，禁用时仍消费清除标志；`poll_bell` 遍历全部会话避免非活动会话响铃丢失。
+3. **R11 URL**：`o` 为全局命令模式绑定（任意焦点可用，侧栏/SFTP 提示栏与帮助同步显示，终端模式不触发）；视口多个 URL 使用新增 `Modal::UrlChooser` 复用 `ScrollWindow` 与行点击；Ctrl+左键仅在命令模式终端区域且未发生 Drag 事件、释放位置与按下单元格一致时打开，拖动保持文本选区；模态/菜单/终端模式不触发；`WTUI_OPENER` 仅作为程序路径（不解析附带参数）；`find_url_spans` 返回全部出现位置供点击命中，`find_urls` 按 URL 全局去重保留首次出现；清理尾部标点/不配对括号，仅剩 scheme 的结果被丢弃；不识别 OSC 8 超链接、裸域名或 `ftp://`；opener 失败/非零退出/超时回退复制原始 URL 到现有剪贴板，状态/错误文本清理 ANSI/控制字符；`open_url_with_plan` 以 10ms 间隔轮询 `try_wait` 实现非阻塞有界等待（默认 2s，超时 kill+wait）；`WTUI_OPENER` 环境变量测试单元测试内部用 `tokio::sync::Mutex` 串行。
+4. **未实现（留阶段 4+）**：R9 CLI、`--proxy` 命令行、R15 macOS 真机清单、R8 自定义键/片段、R7 凭据与导出、R13 分组排序、R10 WindTerm 导入等；阶段 3 未新增 pty_smoke 专用步骤（保持既有全部 PASS），相关逻辑由单元/界面/真实进程测试覆盖。

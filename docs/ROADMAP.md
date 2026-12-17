@@ -372,3 +372,29 @@ async fn server_channel_open_forwarded_tcpip(&mut self, channel: Channel<Msg>, c
 1. R4：`forwards.toml` 校验仍要求端口 1..=65535（Remote 端口 0 仅引擎支持）；Remote 注册在 `tcpip_forward` 回复后写入存在理论极短窗口；启动失败置 `Error(reason)` 非运行态；顶部「转发」菜单追加在「帮助」之后保持既有鼠标坐标。
 2. R5：重命名覆盖复用传输覆盖确认模态框（跳过/取消语义适配）；取消流程在协调者内同步等待任务结束（≤约 2.6s）再重建 SFTP 以保证 generation 隔离；覆盖确认额外提供「全部跳过」按钮/`s` 键（保留 `p` 跳过当前）；模态列表一次最多 8 行，SFTP/侧栏按实际面板高度滚动；`s` 隐藏 SFTP 仅隐藏并保留 runtime/传输（`X`/断开/关闭/退出才停止并保存 resume cwd）；原 R3/R4 的 SFTP 单例切换清理测试已按每会话运行时语义更新。
 3. 未实现（留后续阶段）：SFTP 并行传输/断点续传/限速、本地文件写操作、Remote 端口 0 配置入口、SOCKS5 认证转发（按方案仅无认证）、`--proxy` 与 CLI 非交互模式（R9）、`[keybindings]` 配置与界面（R8）等。
+
+---
+
+## 11. 阶段 3 实现记录（2026-12-18）
+
+阶段 3 按 R6 → R12 → R11 顺序实现（每项独立 commit 落在 master，未 push），不含阶段 4+。完整测试明细见 `docs/TEST_REPORT.md` §18。
+
+| 顺序 | Commit | 条目 |
+| --- | --- | --- |
+| 1 | `e50bb7c` | R6 终端回滚搜索（`src/search.rs`、底部搜索栏、网格扫描/宽字符列映射/负行坐标、高亮与导航） |
+| 2 | `ecd6c6e` | R12 滚轮手势合并（`src/input.rs` `WheelReducer`）、滚动速度配置与 `BellListener` 响铃 |
+| 3 | `feat(r11)` 提交（随本文件落盘） | R11 终端 URL 识别与打开（`src/url.rs`、`o`/Ctrl+左键、异步 opener 与剪贴板回退） |
+
+**已实现要点**
+
+- **R6**：新增 `src/search.rs` 直接扫描 `alacritty_terminal` 网格（历史 + 当前屏幕；alt screen 仅当前屏幕），行坐标使用网格 `Line`（历史为负），宽字符占位格跳过并映射到真实网格列（宽字符占两列）；不区分大小写单行子串匹配，同一行返回全部（不重叠）匹配；`SearchState` 输入/导航状态机与查询编辑（Backspace/Delete/左右/Home/End/Ctrl+U）；命令模式终端焦点 `f` 与「视图→搜索回滚」菜单打开底部 `搜索: ` 栏，实时增量定位到最靠底部（最新）匹配并滚动到视口（`line + display_offset` 映射），`Enter` 进入导航态、`n`/`N` 循环、`Esc` 退出清除高亮并保留滚动位置；搜索栏与状态栏显示 `第 k/n 个匹配` 或 `无匹配`；普通匹配黄色背景黑字，当前匹配额外反色 + 粗体；查询变化/清除/退出设置 `force_redraw` 走现有整屏重绘；SFTP 焦点 `f` 仍为刷新、终端模式 `f` 正常发给远端；帮助/提示栏/README 同步。
+- **R12**：`GeneralConfig` 新增 `wheel_scroll_lines`（默认 3，1..=50）、`wheel_gesture_quiet_ms`（默认 145，0..=1000）、`bell_enabled`（默认 true），serde default + skip default，`validate()` 报中文错误；`src/input.rs` 纯逻辑 `WheelReducer`（同方向手势累计、静默/任意按键/非滚轮鼠标结束手势、反向立即新起、单批上限 12 步）；App 集成手势合并与目标区域（终端按 `步数 × wheel_scroll_lines` 滚动、弹窗列表/侧栏/SFTP/帮助滚轮滚动），主循环每 tick `poll_wheel`；保留 PgUp/PgDn/Alt+↑↓ 本地回滚与配置行为；`term.rs` 本地定义 `BellListener { flag: Arc<AtomicBool> }` 实现 `EventListener`（`Event::Bell` 置位），`Term<BellListener>` 每会话独立 flag，`TerminalState::take_bell`/`consume_bell` 消费；App 每 tick `poll_bell` 消费并（`bell_enabled=true` 时）状态栏 Info 显示 `🔔 响铃`（1 秒节流合并），禁用时只消费不显示、不发声。
+- **R11**：新增 `src/url.rs` 识别 `http://`/`https://`/`ssh://`/`sftp://`/`mailto:`（去 ANSI/控制字符、清理尾部标点与不配对括号、按行返回字符列范围、`find_urls` 去重）；`TerminalState::visible_urls` 从当前视口网格提取 URL 与视口列范围（宽字符列映射）；命令模式终端焦点 `o`（以及视口唯一 URL 直接打开/多个弹出可滚动 `Modal::UrlChooser` 列表选择/单击行或 Enter 打开）；命令模式终端区域 Ctrl+左键按下记录命中，未拖动释放则打开，发生 Drag 则保持拖选不打开（模态/菜单/终端模式不触发）；opener 按平台 `open`/`xdg-open`，`WTUI_OPENER` 覆盖（参数数组不经过 shell），主循环 spawn 异步任务有界等待 ≤2 秒（超时杀子进程）；成功提示 `已打开 <URL>`，失败/非零退出/超时复制 URL 到现有剪贴板并提示 `已复制（无法打开：<原因>）`，剪贴板也失败时提示原因；状态栏/错误文本清理控制字符与转义序列；keymap/提示栏/帮助/README 同步。
+
+**实现差异 / 遗留（详见 `docs/TEST_REPORT.md` §18.4）**
+
+1. R6：`f` 绑定放在全局绑定表并以 `shown = focus_terminal` 控制，同时在 SFTP 上下文过滤（与既有 `h` 覆盖方式一致），避免 SFTP 焦点冲突并保证 120 列终端提示栏仍可见 `? 帮助`；导航态 `n` 从最新匹配回绕到最早、`N` 反向；搜索栏右侧显示计数，状态栏同步显示（Info 4 秒过期）；实时输出到达时不会自动重算已有匹配（网格行坐标可能位移，重新输入查询词即刷新）；搜索栏不支持鼠标点击编辑。
+2. R12：单批上限 12 步按“累计原始滚轮步数”裁剪后再乘 `wheel_scroll_lines`（`min(steps,12) × lines`）；滚轮批次在静默窗口到点后的主循环 tick（约 60ms 间隔，最多多等一个 tick）应用；非法 `wheel_scroll_lines`/`wheel_gesture_quiet_ms` 在启动状态栏报中文错误并在 App 内回退默认值（不重写配置字段）；原实现只有终端区滚轮，本阶段补充模态列表/侧栏/SFTP/帮助的滚轮移动以兼容列表场景；响铃节流为显示后 1 秒内只消费不重复显示（首次立即显示）。
+3. R11：`o` 为全局命令模式绑定（任意焦点可用，终端模式不触发，侧栏/SFTP 提示栏/帮助同步显示）；`WTUI_OPENER` 只作为程序路径，不支持附带参数；不会识别 OSC 8 超链接、裸域名或 `ftp://`；`find_url_spans` 保留全部出现位置供点击命中，`find_urls` 全局按 URL 去重保留首次出现；多 URL 列表使用新增 `Modal::UrlChooser`（复用 `ScrollWindow` 与行点击）；打开失败回退剪贴板复制原始 URL（不修改 URL 本身），状态文本清理 ANSI/控制字符；`ssh://`/`sftp://`/`mailto:` 依赖系统 opener 配置。
+4. 提示栏宽度策略：81–120 列隐藏 priority 3 的低优先级项（如 g/G/End），以在 120 列终端同时显示 `? 帮助`、`f 搜索回滚`、`o 打开 URL` 等新键；更宽时显示全部，≤80 列保持仅 priority 1。
+5. 测试新增 52 个（409 → 461），`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release`、`scripts/pty_smoke.py --binary target/release/wtui` 全部通过。

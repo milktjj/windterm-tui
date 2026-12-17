@@ -90,6 +90,7 @@ pub enum Intent {
     SendPageUp,
     SendPageDown,
     SearchScrollback,
+    OpenUrl,
     // 侧栏 / SFTP 列表
     ListPrev,
     ListNext,
@@ -208,6 +209,7 @@ pub enum IntentId {
     SendPageUp,
     SendPageDown,
     SearchScrollback,
+    OpenUrl,
     ListPrev,
     ListNext,
     ListFirst,
@@ -256,6 +258,7 @@ impl IntentId {
         IntentId::SendPageUp,
         IntentId::SendPageDown,
         IntentId::SearchScrollback,
+        IntentId::OpenUrl,
         IntentId::ListPrev,
         IntentId::ListNext,
         IntentId::ListFirst,
@@ -304,6 +307,7 @@ impl IntentId {
             IntentId::SendPageUp => "send_page_up",
             IntentId::SendPageDown => "send_page_down",
             IntentId::SearchScrollback => "search_scrollback",
+            IntentId::OpenUrl => "open_url",
             IntentId::ListPrev => "list_prev",
             IntentId::ListNext => "list_next",
             IntentId::ListFirst => "list_first",
@@ -360,6 +364,7 @@ impl Intent {
             Intent::SendPageUp => IntentId::SendPageUp,
             Intent::SendPageDown => IntentId::SendPageDown,
             Intent::SearchScrollback => IntentId::SearchScrollback,
+            Intent::OpenUrl => IntentId::OpenUrl,
             Intent::ListPrev => IntentId::ListPrev,
             Intent::ListNext => IntentId::ListNext,
             Intent::ListFirst => IntentId::ListFirst,
@@ -673,6 +678,7 @@ fn has_line_scroll_keys(app: &App) -> bool {
 pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('?')], "?", Intent::Help, "帮助", always, always, 1, false),
     bind(&[ch('f')], "f", Intent::SearchScrollback, "搜索回滚", focus_terminal, has_any_session, 2, false),
+    bind(&[ch('o')], "o", Intent::OpenUrl, "打开 URL", always, has_any_session, 2, false),
     bind(&[ch('q')], "q", Intent::Quit, "退出", always, always, 1, false),
     bind(&[ch('b')], "b", Intent::ToggleSidebar, "开关侧栏", always, always, 1, false),
     bind(&[ch('s')], "s", Intent::ToggleSftp, "开关 SFTP", always, sftp_usable, 1, false),
@@ -1476,9 +1482,16 @@ pub fn build_key_bar(app: &App, width: usize) -> KeyBarLayout {
         return layout;
     }
     let all = key_bar_items(app);
-    let narrow = width <= 80;
-    let filtered: Vec<KeyBarItem> =
-        if narrow { all.iter().filter(|it| it.priority <= 1).cloned().collect() } else { all.clone() };
+    // 窄终端：≤80 列只保留高优先级（1）；81–120 列保留优先级 1–2（隐藏 g/G/End 等低优先级项），
+    // 更宽时显示全部。
+    let max_priority: u8 = if width <= 80 {
+        1
+    } else if width <= 120 {
+        2
+    } else {
+        u8::MAX
+    };
+    let filtered: Vec<KeyBarItem> = all.iter().filter(|it| it.priority <= max_priority).cloned().collect();
     let omitted_low_priority = filtered.len() < all.len();
 
     let mut used = 0usize;
@@ -1627,6 +1640,7 @@ const MANUAL_LINES: &[&str] = &[
     "SFTP 传输进度显示在面板底部：方向、文件名、字节进度/百分比与「Esc 取消」；SFTP 焦点且有活动传输时 Esc 取消（不发送 ESC）。",
     "覆盖确认：Enter/y 覆盖当前，a 全部覆盖（本批记住），s 全部跳过（本批记住），p/跳过按钮跳过，Esc/n 取消；重命名覆盖同样确认。",
     "回滚搜索：命令模式终端焦点按 f（菜单「视图→搜索回滚」）打开底部搜索栏；输入实时增量搜索并从最新匹配定位，Enter 进入导航态，n/N 循环下/上一个，Esc 退出并清除高亮（保留滚动位置）；SFTP 焦点 f 仍为刷新。",
+    "URL：命令模式按 o（任意焦点）打开当前视口 URL（多个弹出列表选择）；命令模式终端区域 Ctrl+左键单击 URL 打开（拖动仍为选择文本）；识别 http/https/ssh/sftp/mailto，自动清理尾部标点，失败时复制到剪贴板并提示原因。",
 ];
 
 /// 根据当前焦点/模式生成上下文帮助内容。

@@ -847,8 +847,16 @@ pub enum Modal {
     ForwardHostChooser(ForwardHostChooserModal),
     OverwriteConfirm(OverwriteConfirmModal),
     LocalBrowser(LocalBrowserModal),
+    UrlChooser(UrlChooserModal),
     Help,
     Message { title: String, body: String },
+}
+
+/// URL 多选列表弹窗状态（R11：视口内多个 URL 时选择打开）。
+#[derive(Debug, Clone, Default)]
+pub struct UrlChooserModal {
+    pub urls: Vec<String>,
+    pub selected: usize,
 }
 
 /// 普通状态消息（Info / Success）的显示时长。
@@ -935,6 +943,17 @@ pub enum AppEvent {
     Sftp(SftpEvent),
     /// 自动重连延迟到点（主循环处理：重新发起连接尝试）。
     ReconnectDue { session_id: SessionId, attempt: u32 },
+    /// URL 打开任务完成（成功或失败原因），主循环交给 App 更新状态 / 剪贴板回退。
+    UrlOpenResult { url: String, result: Result<(), String> },
+}
+
+/// Ctrl+左键点击 URL 的按下候选（区分未拖动点击与拖选）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUrlClick {
+    pub url: String,
+    pub col: u16,
+    pub row: u16,
+    pub dragged: bool,
 }
 
 /// 列表过滤输入状态。
@@ -1360,11 +1379,13 @@ pub struct App {
     pub bell_enabled: bool,
     /// 上次显示“🔔 响铃”的时间（1 秒节流合并）。
     pub bell_last_shown: Option<Instant>,
+    /// Ctrl+左键点击终端 URL 的按下候选（R11）；拖动后取消打开。
+    pub url_press: Option<PendingUrlClick>,
 }
 
 impl App {
     /// 新建应用。
-    pub fn new(config: AppConfig, vault: Option<Vault>) -> Self {
+    pub fn new(mut config: AppConfig, vault: Option<Vault>) -> Self {
         let pattern = config.general.password_prompt_pattern.clone();
         let prompt_re = Regex::new(&pattern)
             .unwrap_or_else(|_| Regex::new(crate::config::DEFAULT_PROMPT_PATTERN).unwrap());
@@ -1395,6 +1416,9 @@ impl App {
             ));
             wheel_gesture_quiet_ms = crate::config::default_wheel_gesture_quiet_ms();
         }
+        // 回退默认值同时写回内存配置，避免后续保存仍带非法值。
+        config.general.wheel_scroll_lines = wheel_scroll_lines;
+        config.general.wheel_gesture_quiet_ms = wheel_gesture_quiet_ms;
         if let Err(e) = config.general.validate() {
             if !e.contains("wheel_scroll_lines") && !e.contains("wheel_gesture_quiet_ms") {
                 config_errors.push(format!("配置无效：{e}"));
@@ -1454,6 +1478,7 @@ impl App {
             wheel_gesture_quiet_ms,
             bell_enabled,
             bell_last_shown: None,
+            url_press: None,
         };
 
         // 配置错误在启动时就提示给用户。
@@ -1707,6 +1732,7 @@ impl App {
         }
         self.active = Some(idx);
         self.mouse_anchor = None;
+        self.url_press = None;
         self.last_prompt = None;
         self.dirty = false;
         self.search.close();
@@ -3272,6 +3298,10 @@ impl App {
         }
         // 任意非滚轮鼠标事件结束当前滚轮手势并应用累计批次。
         self.interrupt_wheel();
+        // 新的鼠标按下清除旧的 URL 点击候选（抬起/拖动时保留）。
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.url_press = None;
+        }
 
         // 模态框打开时，鼠标只作用于模态框（不穿透到底层界面）。
         if self.modal.is_some() {
@@ -3359,10 +3389,22 @@ impl App {
                     if let Some(s) = self.active_session_mut() {
                         s.term.clear_selection();
                     }
+                    // R11：命令模式终端区域 Ctrl+左键按下时记录是否命中 URL。
+                    // 若释放前未拖动则打开；拖动则保持拖选（不触发打开）。
+                    if m.modifiers.contains(KeyModifiers::CONTROL) && self.mode == Mode::Command {
+                        if let Some((col, row)) = self.terminal_cell(&m) {
+                            if let Some(url) = self.url_at_viewport_cell(col, row) {
+                                self.url_press = Some(PendingUrlClick { url, col, row, dragged: false });
+                            }
+                        }
+                    }
                     self.force_redraw = true;
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(p) = self.url_press.as_mut() {
+                    p.dragged = true;
+                }
                 // 拖动选择：从按下位置拖到当前位置。
                 let Some((col, row)) = self.terminal_cell(&m) else {
                     return actions;
@@ -3378,6 +3420,13 @@ impl App {
                 self.mouse_anchor = None;
                 if let Some(s) = self.active_session_mut() {
                     s.term.end_selection();
+                }
+                if let Some(pending) = self.url_press.take() {
+                    let same_cell =
+                        self.terminal_cell(&m).is_some_and(|(c, r)| c == pending.col && r == pending.row);
+                    if !pending.dragged && same_cell && self.mode == Mode::Command {
+                        actions.push(Action::OpenUrl { url: pending.url });
+                    }
                 }
                 self.force_redraw = true;
             }
@@ -3522,6 +3571,7 @@ impl App {
             Some(Modal::JumpChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
             Some(Modal::PortForward(m)) => move_sel(&mut m.selected, self.forwards.rules.len(), delta),
             Some(Modal::ForwardHostChooser(c)) => move_sel(&mut c.selected, self.hosts.len(), delta),
+            Some(Modal::UrlChooser(c)) => move_sel(&mut c.selected, c.urls.len(), delta),
             Some(Modal::LocalBrowser(lb)) => {
                 let visible = lb.filtered_indices();
                 if visible.is_empty() {
@@ -3627,6 +3677,9 @@ impl App {
 
     /// 模态框打开时的鼠标处理（只响应左键按下）。
     fn handle_modal_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
+        if !matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            self.url_press = None;
+        }
         let mut actions = Vec::new();
         if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             return actions;
@@ -4114,6 +4167,22 @@ impl App {
                     self.modal = Some(Modal::TextInput(t));
                 }
             },
+            Modal::UrlChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::UrlChooser(c)),
+                    }
+                } else if let Some(idx) = row {
+                    if let Some(url) = c.urls.get(idx).cloned() {
+                        actions.push(Action::OpenUrl { url });
+                    } else {
+                        self.modal = Some(Modal::UrlChooser(c));
+                    }
+                } else {
+                    self.modal = Some(Modal::UrlChooser(c));
+                }
+            }
             Modal::Help => {
                 if button.is_none() {
                     self.modal = Some(Modal::Help);
@@ -4285,6 +4354,9 @@ impl App {
             }
             Intent::SearchScrollback => {
                 self.start_search();
+            }
+            Intent::OpenUrl => {
+                actions.extend(self.open_url_from_viewport());
             }
             Intent::SendPageUp | Intent::SendPageDown => {
                 // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端。
@@ -4815,6 +4887,7 @@ impl App {
             return;
         }
         self.search.open();
+        self.deactivate_filter_input();
         self.mouse_anchor = None;
         self.force_redraw = true;
     }
@@ -4962,6 +5035,78 @@ impl App {
             }
             Vec::new()
         }
+    }
+
+    // ---- R11 终端 URL 识别与打开 ----------------------------------------
+
+    /// 当前视口内的唯一 URL 列表（按首次出现顺序去重）。
+    pub fn viewport_unique_urls(&self) -> Vec<String> {
+        let Some(rec) = self.active_session() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for u in rec.term.visible_urls() {
+            if seen.insert(u.url.clone()) {
+                out.push(u.url);
+            }
+        }
+        out
+    }
+
+    /// 打开当前视口 URL：1 个直接打开，多个弹出列表选择，没有则状态栏提示。
+    pub fn open_url_from_viewport(&mut self) -> Vec<Action> {
+        if self.active_session().is_none() {
+            self.set_status("没有活动会话", StatusKind::Info);
+            return Vec::new();
+        }
+        let urls = self.viewport_unique_urls();
+        if urls.is_empty() {
+            self.set_status("当前视口没有 URL", StatusKind::Info);
+            return Vec::new();
+        }
+        if urls.len() == 1 {
+            return vec![Action::OpenUrl { url: urls[0].clone() }];
+        }
+        self.modal = Some(Modal::UrlChooser(UrlChooserModal { urls, selected: 0 }));
+        self.force_redraw = true;
+        Vec::new()
+    }
+
+    /// 视口单元格命中的 URL（用于 Ctrl+左键点击）。
+    pub fn url_at_viewport_cell(&self, col: u16, row: u16) -> Option<String> {
+        let rec = self.active_session()?;
+        rec.term
+            .visible_urls()
+            .into_iter()
+            .find(|u| u.row == row && col >= u.col_start && col < u.col_end)
+            .map(|u| u.url)
+    }
+
+    /// 处理 URL 打开任务结果：成功提示；失败复制到剪贴板并提示原因。
+    pub fn on_url_open_result(&mut self, url: &str, result: Result<(), String>) {
+        let url_clean = crate::url::sanitize_status_text(url);
+        match result {
+            Ok(()) => {
+                self.set_status(format!("已打开 {url_clean}"), StatusKind::Success);
+            }
+            Err(reason) => {
+                let reason_clean = crate::url::sanitize_status_text(&reason);
+                match self.clipboard.copy(url) {
+                    Ok(()) => {
+                        self.set_status(format!("已复制（无法打开：{reason_clean}）"), StatusKind::Error);
+                    }
+                    Err(e) => {
+                        let copy_err = crate::url::sanitize_status_text(&e.to_string());
+                        self.set_status(
+                            format!("无法打开：{reason_clean}；复制到剪贴板失败：{copy_err}"),
+                            StatusKind::Error,
+                        );
+                    }
+                }
+            }
+        }
+        self.force_redraw = true;
     }
 
     /// 复制当前会话的选区文本到剪贴板。
@@ -5756,6 +5901,29 @@ impl App {
                 }
                 _ => {
                     self.modal = Some(Modal::TextInput(t));
+                }
+            },
+            Modal::UrlChooser(mut c) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::UrlChooser(c));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if c.selected + 1 < c.urls.len() {
+                        c.selected += 1;
+                    }
+                    self.modal = Some(Modal::UrlChooser(c));
+                }
+                KeyCode::Enter => {
+                    if let Some(url) = c.urls.get(c.selected).cloned() {
+                        actions.push(Action::OpenUrl { url });
+                    } else {
+                        self.modal = Some(Modal::UrlChooser(c));
+                    }
+                }
+                _ => {
+                    self.modal = Some(Modal::UrlChooser(c));
                 }
             },
             Modal::Help => match key.code {
@@ -7933,6 +8101,10 @@ pub enum Action {
     CopySelection,
     /// 粘贴剪贴板内容。
     PasteFromClipboard,
+    /// 打开 URL（外部 opener，异步有界等待；主循环 spawn）。
+    OpenUrl {
+        url: String,
+    },
 }
 
 /// 按键对应的本地回滚动作。
@@ -11362,6 +11534,8 @@ mod tests {
         let a = App::new(bad, None);
         assert_eq!(a.wheel_scroll_lines, 3, "非法值回退默认 3");
         assert_eq!(a.wheel_gesture_quiet_ms, 145, "非法值回退默认 145");
+        assert_eq!(a.config.general.wheel_scroll_lines, 3, "内存配置也回退默认");
+        assert_eq!(a.config.general.wheel_gesture_quiet_ms, 145);
         let msg = a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
         assert!(msg.contains("wheel_scroll_lines") && msg.contains("wheel_gesture_quiet_ms"), "{msg}");
     }
@@ -11434,5 +11608,232 @@ mod tests {
         assert!(!b.poll_bell(t));
         assert!(b.status.is_none(), "禁用响铃提示时不应写入状态栏");
         assert!(!b.record_by_id(bid).unwrap().term.bell_pending(), "仍应消费清除 flag");
+    }
+
+    // ---- R11 终端 URL 识别与打开 -----------------------------------------
+
+    fn app_with_urls(content: &[u8]) -> App {
+        let mut a = app();
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "127.0.0.1"));
+        a.record_by_id_mut(id).unwrap().term.feed(content);
+        a.focus = Focus::Terminal;
+        a.layout.terminal = Rect::new(0, 2, 80, 20);
+        a
+    }
+
+    #[test]
+    fn open_url_key_opens_single_or_lists_multiple_and_dedupes() {
+        // 单个 URL 直接打开。
+        let mut a = app_with_urls(b"visit http://one.test/x now\r\n");
+        let actions = a.handle_key(ch('o'));
+        match actions.as_slice() {
+            [Action::OpenUrl { url }] => assert_eq!(url, "http://one.test/x"),
+            other => panic!("o 应返回 OpenUrl：{other:?}"),
+        }
+        assert!(a.modal.is_none());
+
+        // 多个 URL 弹出列表选择；重复 URL 去重。
+        let mut a = app_with_urls(b"http://a.test/x http://b.test/y http://a.test/x\r\n");
+        let actions = a.handle_key(ch('o'));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::UrlChooser(c)) => {
+                assert_eq!(c.urls, vec!["http://a.test/x".to_string(), "http://b.test/y".to_string()]);
+                assert_eq!(c.selected, 0);
+            }
+            other => panic!("多个 URL 应打开选择列表：{other:?}"),
+        }
+        // 方向键 / j 移动选择，Enter 返回选中 URL。
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::UrlChooser(c)) => assert_eq!(c.selected, 1),
+            other => panic!("{other:?}"),
+        }
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(actions.as_slice(), [Action::OpenUrl { url }] if url == "http://b.test/y"),
+            "{actions:?}"
+        );
+        assert!(a.modal.is_none());
+
+        // Esc 取消关闭列表。
+        a.handle_key(ch('o'));
+        assert!(matches!(a.modal, Some(Modal::UrlChooser(_))));
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.modal.is_none());
+
+        // 无视口 URL 时状态栏提示。
+        let mut a = app_with_urls(b"nothing to see\r\n");
+        let actions = a.handle_key(ch('o'));
+        assert!(actions.is_empty());
+        assert!(a.status.as_ref().is_some_and(|s| s.text.contains("没有 URL")), "{:?}", a.status);
+
+        // o 是全局命令模式键：侧栏 / SFTP 焦点同样打开当前视口 URL。
+        for focus in [Focus::Sidebar, Focus::Sftp] {
+            let mut a = app_with_urls(b"visit http://one.test/x now\r\n");
+            a.focus = focus;
+            let actions = a.handle_key(ch('o'));
+            assert!(
+                matches!(actions.as_slice(), [Action::OpenUrl { url }] if url == "http://one.test/x"),
+                "焦点 {focus:?} 下 o 应打开视口 URL：{actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_click_url_opens_without_drag_and_keeps_drag_selection() {
+        let mut a = app_with_urls(b"go http://example.com/path end\r\n");
+        let area = a.layout.terminal;
+        let col = area.x + 3; // "go " 之后 http 起始列
+        let row = area.y;
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        let up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        let actions = a.handle_mouse(down);
+        assert!(actions.is_empty(), "按下只记录候选：{actions:?}");
+        assert!(a.url_press.is_some());
+        let actions = a.handle_mouse(up);
+        assert!(
+            matches!(actions.as_slice(), [Action::OpenUrl { url }] if url == "http://example.com/path"),
+            "Ctrl+左键未拖动应打开 URL：{actions:?}"
+        );
+        assert!(a.url_press.is_none());
+
+        // 拖动：Ctrl+左键按下后 Drag，再 Up 不打开 URL，保持拖选。
+        let actions = a.handle_mouse(down);
+        assert!(actions.is_empty());
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col + 3,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        a.handle_mouse(drag);
+        let actions = a.handle_mouse(up);
+        assert!(actions.is_empty(), "有拖动不应触发打开：{actions:?}");
+        let selection = a.active_session().and_then(|r| r.term.selection_text()).unwrap_or_default();
+        assert!(selection.contains("http"), "拖动后应保留文本选区：{selection:?}");
+
+        // 非 Ctrl 点击不触发打开。
+        let mut a2 = app_with_urls(b"go http://example.com/path end\r\n");
+        let plain_down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let plain_up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        a2.handle_mouse(plain_down);
+        assert!(a2.url_press.is_none());
+        let actions = a2.handle_mouse(plain_up);
+        assert!(actions.is_empty());
+
+        // 终端模式不触发 Ctrl+左键打开。
+        let mut a3 = app_with_urls(b"go http://example.com/path end\r\n");
+        a3.layout.terminal = Rect::new(0, 2, 80, 20);
+        a3.mode = Mode::Terminal;
+        a3.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        });
+        assert!(a3.url_press.is_none(), "终端模式不应记录 URL 点击候选");
+        let actions = a3.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        });
+        assert!(actions.is_empty());
+
+        // 菜单打开时不触发（点击先被菜单消费，且不记录候选）。
+        let mut a4 = app_with_urls(b"go http://example.com/path end\r\n");
+        a4.open_bar_menu(MenuKind::View);
+        a4.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        });
+        assert!(a4.url_press.is_none());
+        let actions = a4.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        });
+        assert!(actions.is_empty(), "菜单打开时不应打开 URL：{actions:?}");
+    }
+
+    struct RecordingClipboard {
+        copied: Arc<std::sync::Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl ClipboardBackend for RecordingClipboard {
+        fn copy(&self, text: &str) -> Result<(), crate::clipboard::ClipboardError> {
+            if self.fail {
+                return Err(crate::clipboard::ClipboardError::Failed("测试失败".into()));
+            }
+            self.copied.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn paste(&self) -> Result<String, crate::clipboard::ClipboardError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn url_open_result_success_fallback_clipboard_and_sanitizes_text() {
+        let copied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut a = app();
+        a.clipboard = Box::new(RecordingClipboard { copied: copied.clone(), fail: false });
+        a.on_url_open_result("http://example.com/a", Ok(()));
+        let status = a.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Success);
+        assert!(
+            status.text.contains("已打开") && status.text.contains("http://example.com/a"),
+            "{}",
+            status.text
+        );
+
+        // 失败：复制 URL 到剪贴板并提示原因；控制字符/ANSI 被清理。
+        a.on_url_open_result(
+            "http://example.com/b\x1b[31m",
+            Err("xdotool 退出码 3\x07\n\x1b[0m".to_string()),
+        );
+        let status = a.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("已复制（无法打开："), "{}", status.text);
+        assert!(status.text.contains("退出码 3"), "{}", status.text);
+        assert!(!status.text.contains('\x1b') && !status.text.contains('\x07'), "{:?}", status.text);
+        assert!(!status.text.contains('\n'));
+        assert_eq!(copied.lock().unwrap().as_slice(), &["http://example.com/b\x1b[31m".to_string()]);
+
+        // 剪贴板也失败：提示复制失败原因。
+        let mut b = app();
+        b.clipboard =
+            Box::new(RecordingClipboard { copied: Arc::new(std::sync::Mutex::new(Vec::new())), fail: true });
+        b.on_url_open_result("http://example.com/c", Err("无法启动 opener".into()));
+        let status = b.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("无法打开：无法启动 opener"), "{}", status.text);
+        assert!(status.text.contains("复制到剪贴板失败"), "{}", status.text);
     }
 }

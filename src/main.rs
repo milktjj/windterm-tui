@@ -190,6 +190,10 @@ async fn event_loop(
                         handle_reconnect_due(app, session_id, attempt, ssh_tx);
                         Vec::new()
                     }
+                    AppEvent::UrlOpenResult { url, result } => {
+                        app.on_url_open_result(&url, result);
+                        Vec::new()
+                    }
                 };
                 for action in actions {
                     exec_action(app, action, ssh_tx, app_tx, cfg_path).await;
@@ -687,6 +691,15 @@ async fn exec_action(
             Ok(None) => app.set_status("没有活动的会话", StatusKind::Error),
             Err(e) => app.set_status(format!("粘贴失败：{e}"), StatusKind::Error),
         },
+        Action::OpenUrl { url } => {
+            // R11：外部 opener 异步启动 + 有界等待 ≤2s，不阻塞 UI 事件循环。
+            let tx = app_tx.clone();
+            let task_url = url.clone();
+            tokio::spawn(async move {
+                let result = windterm_tui::url::open_url(&task_url).await;
+                let _ = tx.send(AppEvent::UrlOpenResult { url: task_url, result });
+            });
+        }
     }
 }
 

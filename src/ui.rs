@@ -1459,6 +1459,30 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("关闭", ModalButton::Cancel));
             (format!(" 选择本地文件 [{}] → {} ", win.position_label(selected_pos), lb.remote_dir), lines)
         }
+        Modal::UrlChooser(c) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(c.urls.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let url = &c.urls[i];
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                let style = if i == c.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(format!("{marker}{url}"), style)));
+            }
+            if c.urls.is_empty() {
+                lines.push(Line::from("（没有 URL）"));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 或单击行打开  Esc/取消 取消",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (format!(" 选择 URL [{}] ", win.position_label(c.selected)), lines)
+        }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
@@ -1661,6 +1685,15 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                         break;
                     }
                     rows.push((Rect::new(inner.x, inner.y + line, inner.width, 1), visible[pos]));
+                }
+            }
+            Modal::UrlChooser(c) => {
+                let win = ScrollWindow::new(c.urls.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             _ => {}
