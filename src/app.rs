@@ -5,7 +5,7 @@
 //! * 把 [`crossterm::event::Event`] 转换成 [`Action`]；
 //! * 命中测试（鼠标双击主机列表）。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,9 @@ use regex::Regex;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::config::{validate_proxy_jump, AppConfig, AuthKind, HostConfig};
+use crate::forward::{
+    ForwardKind, ForwardRegistry, ForwardStats, ForwardsFile, PortForwardRule, RunningForward,
+};
 use crate::keybind::{parse_specs, KeySpec};
 use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
@@ -44,6 +47,18 @@ pub enum ModalButton {
     Edit,
     /// 凭证管理：删除。
     Delete,
+    /// 转发管理：启停 / 其他开关类按钮。
+    Toggle,
+    /// 本地浏览器：上级目录 / 其它返回类按钮。
+    Parent,
+    /// 本地浏览器：隐藏文件开关。
+    ToggleHidden,
+    /// 覆盖确认：全部覆盖。
+    OverwriteAll,
+    /// 覆盖确认：跳过。
+    Skip,
+    /// 覆盖确认：全部跳过。
+    SkipAll,
 }
 
 /// 模态框的命中测试矩形（每帧绘制时更新）。
@@ -650,6 +665,151 @@ pub struct ProxyAuthModal {
     pub error: Option<String>,
 }
 
+/// 端口转发规则运行状态。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ForwardStatus {
+    /// 未运行。
+    #[default]
+    Stopped,
+    /// 正在启动。
+    Starting,
+    /// 运行中。
+    Running,
+    /// 启动/运行失败（保留中文原因）。
+    Error(String),
+}
+
+impl ForwardStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, ForwardStatus::Starting | ForwardStatus::Running)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            ForwardStatus::Stopped => "停止".to_string(),
+            ForwardStatus::Starting => "启动中".to_string(),
+            ForwardStatus::Running => "运行中".to_string(),
+            ForwardStatus::Error(e) => format!("错误：{e}"),
+        }
+    }
+}
+
+/// 单条规则的运行期状态（UI 显示 + 重连恢复标记）。
+#[derive(Debug, Clone, Default)]
+pub struct ForwardRuleRuntime {
+    pub status: ForwardStatus,
+    pub actual_port: Option<u16>,
+    pub session_id: Option<SessionId>,
+    /// 会话断开后等待重连恢复（重连前在运行或 auto_start）。
+    pub pending_restart: bool,
+    pub stats: Option<std::sync::Arc<ForwardStats>>,
+}
+
+/// 端口转发管理模态框。
+#[derive(Debug, Clone, Default)]
+pub struct PortForwardModal {
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+/// 转发规则编辑草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardDraft {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub kind: ForwardKind,
+    pub bind_addr: String,
+    pub bind_port: String,
+    pub target_host: String,
+    pub target_port: String,
+    pub auto_start: bool,
+}
+
+impl ForwardDraft {
+    pub fn from_rule(rule: &PortForwardRule) -> Self {
+        Self {
+            id: rule.id.clone(),
+            name: rule.name.clone(),
+            host_id: rule.host_id.clone(),
+            kind: rule.kind,
+            bind_addr: rule.bind_addr.clone(),
+            bind_port: rule.bind_port.to_string(),
+            target_host: rule.target_host.clone(),
+            target_port: rule.target_port.to_string(),
+            auto_start: rule.auto_start,
+        }
+    }
+}
+
+/// 转发规则编辑模态框字段。
+pub const FORWARD_FIELDS: [&str; 8] =
+    ["名称", "主机", "类型", "绑定地址", "绑定端口", "目标地址", "目标端口", "自动启动"];
+
+/// 转发规则编辑模态框。
+#[derive(Debug, Clone)]
+pub struct PortForwardEditorModal {
+    pub draft: ForwardDraft,
+    pub field: usize,
+    pub editing: bool,
+    pub is_new: bool,
+    pub error: Option<String>,
+}
+
+impl PortForwardEditorModal {
+    /// 字段展示值（第 N 个字段）。
+    pub fn field_value_at(&self, idx: usize, hosts: &[HostConfig]) -> String {
+        match idx {
+            0 => self.draft.name.clone(),
+            1 => hosts
+                .iter()
+                .find(|h| h.id == self.draft.host_id)
+                .map(|h| h.display_name())
+                .unwrap_or_else(|| "（请选择主机）".to_string()),
+            2 => self.draft.kind.label().to_string(),
+            3 => self.draft.bind_addr.clone(),
+            4 => self.draft.bind_port.clone(),
+            5 => self.draft.target_host.clone(),
+            6 => self.draft.target_port.clone(),
+            7 => {
+                if self.draft.auto_start {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    pub fn field_value(&self, hosts: &[HostConfig]) -> String {
+        self.field_value_at(self.field, hosts)
+    }
+
+    /// 可直接编辑的文本字段。
+    pub fn is_text_field(idx: usize) -> bool {
+        matches!(idx, 0 | 3 | 4 | 5 | 6)
+    }
+
+    pub fn field_value_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.draft.name),
+            3 => Some(&mut self.draft.bind_addr),
+            4 => Some(&mut self.draft.bind_port),
+            5 => Some(&mut self.draft.target_host),
+            6 => Some(&mut self.draft.target_port),
+            _ => None,
+        }
+    }
+}
+
+/// 转发规则编辑器的“主机选择列表”模态框。
+#[derive(Debug, Clone)]
+pub struct ForwardHostChooserModal {
+    pub editor: Box<PortForwardEditorModal>,
+    pub selected: usize,
+}
+
 /// 模态框。
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -664,6 +824,9 @@ pub enum Modal {
     ProxyAuth(ProxyAuthModal),
     Confirm(ConfirmModal),
     TextInput(TextInputModal),
+    PortForward(PortForwardModal),
+    PortForwardEditor(PortForwardEditorModal),
+    ForwardHostChooser(ForwardHostChooserModal),
     Help,
     Message { title: String, body: String },
 }
@@ -913,6 +1076,18 @@ pub struct App {
     pub mouse_anchor: Option<(u16, u16)>,
     /// 当前会话有新输出（用于触发密码提示检测）。
     pub dirty: bool,
+    /// 端口转发规则（forwards.toml）。
+    pub forwards: ForwardsFile,
+    /// forwards.toml 显式路径（None 时跳过自动保存）。
+    pub forwards_path: Option<PathBuf>,
+    /// 每条转发规则的运行期状态。
+    pub forward_runtime: HashMap<String, ForwardRuleRuntime>,
+    /// 正在运行的转发句柄（按 rule_id）。
+    pub forward_running: HashMap<String, RunningForward>,
+    /// 远程转发注册表（目标连接共享）。
+    pub forward_registry: std::sync::Arc<std::sync::Mutex<ForwardRegistry>>,
+    /// 因会话断开而停止、等待重连恢复的规则 id。
+    pub forward_pending_restart: HashSet<String>,
 }
 
 impl App {
@@ -968,6 +1143,12 @@ impl App {
             clipboard: Box::new(SystemClipboard::new()),
             mouse_anchor: None,
             dirty: false,
+            forwards: ForwardsFile::default(),
+            forwards_path: None,
+            forward_runtime: HashMap::new(),
+            forward_running: HashMap::new(),
+            forward_registry: std::sync::Arc::new(std::sync::Mutex::new(ForwardRegistry::new())),
+            forward_pending_restart: HashSet::new(),
         };
 
         // 配置错误在启动时就提示给用户。
@@ -981,6 +1162,189 @@ impl App {
             app.set_status(errors.join("；"), StatusKind::Error);
         }
         app
+    }
+
+    // ---- R4 端口转发 -----------------------------------------------------
+
+    /// 设置转发规则与显式 `forwards.toml` 路径（启动时由主程序加载）。
+    pub fn set_forwards(&mut self, forwards: ForwardsFile, path: Option<PathBuf>) {
+        self.forwards = forwards;
+        self.forwards_path = path;
+    }
+
+    /// 保存 `forwards.toml`（无显式路径时静默跳过）。
+    pub fn save_forwards(&mut self) -> Result<(), String> {
+        if let Some(path) = self.forwards_path.clone() {
+            self.forwards.save(&path).map_err(|e| format!("保存转发规则失败：{e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 某规则的运行期状态（不存在时视为停止）。
+    pub fn forward_runtime_status(&self, rule_id: &str) -> ForwardStatus {
+        self.forward_runtime.get(rule_id).map(|r| r.status.clone()).unwrap_or_default()
+    }
+
+    /// 取（必要时创建）某规则的运行期状态。
+    pub fn forward_runtime_entry_mut(&mut self, rule_id: &str) -> &mut ForwardRuleRuntime {
+        self.forward_runtime.entry(rule_id.to_string()).or_default()
+    }
+
+    /// 规则状态显示文本（含实际端口）。
+    pub fn forward_status_text(&self, rule_id: &str) -> String {
+        let status = self.forward_runtime_status(rule_id);
+        match &status {
+            ForwardStatus::Running => match self.forward_runtime.get(rule_id).and_then(|r| r.actual_port) {
+                Some(port) => format!("运行中 (:{port})"),
+                None => "运行中".to_string(),
+            },
+            other => other.label(),
+        }
+    }
+
+    /// 主机显示名（按 host_id 查主机列表）。
+    pub fn host_label_by_id(&self, host_id: &str) -> String {
+        self.hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.display_name())
+            .unwrap_or_else(|| host_id.to_string())
+    }
+
+    /// 打开端口转发管理列表。
+    pub fn open_forward_manager(&mut self) {
+        let selected = self
+            .modal
+            .as_ref()
+            .and_then(|m| match m {
+                Modal::PortForward(m) => Some(m.selected),
+                _ => None,
+            })
+            .unwrap_or(0)
+            .min(self.forwards.rules.len().saturating_sub(1));
+        self.modal = Some(Modal::PortForward(PortForwardModal { selected, error: None }));
+        self.force_redraw = true;
+    }
+
+    /// 打开转发规则编辑框（`None` 新建，`Some(id)` 编辑已有）。
+    pub fn open_forward_editor(&mut self, rule_id: Option<&str>) {
+        let (draft, is_new) = match rule_id.and_then(|id| self.forwards.rule(id)) {
+            Some(rule) => (ForwardDraft::from_rule(rule), false),
+            None => {
+                let id = self.forwards.generate_id();
+                let host_id = self.hosts.first().map(|h| h.id.clone()).unwrap_or_default();
+                (
+                    ForwardDraft {
+                        id,
+                        name: String::new(),
+                        host_id,
+                        kind: ForwardKind::Local,
+                        bind_addr: "127.0.0.1".to_string(),
+                        bind_port: String::new(),
+                        target_host: String::new(),
+                        target_port: String::new(),
+                        auto_start: false,
+                    },
+                    true,
+                )
+            }
+        };
+        self.modal = Some(Modal::PortForwardEditor(PortForwardEditorModal {
+            draft,
+            field: 0,
+            editing: is_new,
+            is_new,
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开转发编辑器的主机选择列表。
+    pub fn open_forward_host_chooser(&mut self, editor: PortForwardEditorModal) {
+        let selected = self.hosts.iter().position(|h| h.id == editor.draft.host_id).unwrap_or(0);
+        self.modal =
+            Some(Modal::ForwardHostChooser(ForwardHostChooserModal { editor: Box::new(editor), selected }));
+        self.force_redraw = true;
+    }
+
+    /// 在主机选择列表里选中主机并返回编辑器；主机列表为空时在编辑器显示错误。
+    pub fn activate_forward_host_chooser_item(&mut self, chooser: ForwardHostChooserModal, idx: usize) {
+        let mut editor = *chooser.editor;
+        if let Some(host) = self.hosts.get(idx).cloned() {
+            editor.draft.host_id = host.id;
+            editor.error = None;
+        } else {
+            editor.error = Some("请先创建主机".to_string());
+        }
+        self.modal = Some(Modal::PortForwardEditor(editor));
+        self.force_redraw = true;
+    }
+
+    /// 把编辑草稿校验并转换为规则；失败返回中文错误。
+    pub fn validate_forward_editor(
+        &self,
+        editor: &PortForwardEditorModal,
+    ) -> Result<PortForwardRule, String> {
+        let d = &editor.draft;
+        let id = d.id.trim().to_string();
+        if id.is_empty() {
+            return Err("规则 id 不能为空".to_string());
+        }
+        if editor.is_new && self.forwards.rule(&id).is_some() {
+            return Err(format!("规则 id 重复：{id}"));
+        }
+        if !editor.is_new && self.forwards.rule(&id).is_none() {
+            // 编辑的规则被并发删除：按新增处理会破坏唯一性，直接报错。
+            return Err(format!("规则不存在：{id}"));
+        }
+        let bind_port = parse_port_input(&d.bind_port, "绑定端口")?;
+        let (target_host, target_port) = match d.kind {
+            ForwardKind::Dynamic => (String::new(), 0),
+            _ => {
+                let host = d.target_host.trim().to_string();
+                if host.is_empty() {
+                    return Err("目标地址不能为空".to_string());
+                }
+                let tp = parse_port_input(&d.target_port, "目标端口")?;
+                (host, tp)
+            }
+        };
+        let rule = PortForwardRule {
+            id: id.clone(),
+            name: d.name.trim().to_string(),
+            host_id: d.host_id.trim().to_string(),
+            kind: d.kind,
+            bind_addr: d.bind_addr.trim().to_string(),
+            bind_port,
+            target_host,
+            target_port,
+            auto_start: d.auto_start,
+        };
+        let host_ids: Vec<String> = self.hosts.iter().map(|h| h.id.clone()).collect();
+        ForwardsFile::validate_rule(&rule, &host_ids)?;
+        Ok(rule)
+    }
+
+    /// 保存已校验的转发规则到内存与磁盘。
+    pub fn apply_forward_rule(&mut self, rule: PortForwardRule, is_new: bool) -> Result<(), String> {
+        if is_new && self.forwards.rule(&rule.id).is_some() {
+            return Err(format!("规则 id 重复：{}", rule.id));
+        }
+        match self.forwards.rule_mut(&rule.id) {
+            Some(existing) => *existing = rule.clone(),
+            None => self.forwards.rules.push(rule.clone()),
+        }
+        let res = self.save_forwards();
+        self.forward_runtime.entry(rule.id).or_default();
+        res
+    }
+
+    /// 删除规则（内存 + 磁盘；调用方需先停止运行中的实例）。
+    pub fn remove_forward_rule(&mut self, rule_id: &str) -> Result<(), String> {
+        self.forwards.rules.retain(|r| r.id != rule_id);
+        self.forward_runtime.remove(rule_id);
+        self.forward_pending_restart.remove(rule_id);
+        self.save_forwards()
     }
 
     /// 当前激活会话记录。
@@ -2419,6 +2783,9 @@ impl App {
                     ),
                 });
             }
+            MenuCommand::ManageForwards => self.open_forward_manager(),
+            MenuCommand::StartAllForwards => actions.push(Action::ForwardStartAll),
+            MenuCommand::StopAllForwards => actions.push(Action::ForwardStopAll),
             MenuCommand::SftpDownload => {
                 if let Some(panel) = self.sftp.as_ref() {
                     if let Some(e) = panel.entries.get(panel.selected) {
@@ -2856,6 +3223,9 @@ impl App {
                             }
                         }
                         ModalButton::Close => {}
+                        _ => {
+                            self.modal = Some(Modal::CredentialManager(m));
+                        }
                     }
                 } else if let Some(idx) = row {
                     if idx < m.entries.len() {
@@ -2963,6 +3333,115 @@ impl App {
                     self.modal = Some(Modal::ProxyAuth(p));
                 } else {
                     self.modal = Some(Modal::ProxyAuth(p));
+                }
+            }
+            Modal::PortForward(mut m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::New => self.open_forward_editor(None),
+                        ModalButton::Edit => {
+                            let id = self.forwards.rules.get(m.selected).map(|r| r.id.clone());
+                            if let Some(id) = id {
+                                self.open_forward_editor(Some(&id));
+                            } else {
+                                m.error = Some("没有可编辑的转发规则".to_string());
+                                self.modal = Some(Modal::PortForward(m));
+                            }
+                        }
+                        ModalButton::Delete => {
+                            if let Some(id) = self.forwards.rules.get(m.selected).map(|r| r.id.clone()) {
+                                m.error = None;
+                                actions.push(Action::DeleteForwardRule { rule_id: id });
+                                self.modal = Some(Modal::PortForward(m));
+                            } else {
+                                m.error = Some("没有可删除的转发规则".to_string());
+                                self.modal = Some(Modal::PortForward(m));
+                            }
+                        }
+                        ModalButton::Toggle => {
+                            if let Some(id) = self.forwards.rules.get(m.selected).map(|r| r.id.clone()) {
+                                m.error = None;
+                                actions.push(Action::ForwardToggle { rule_id: id });
+                            }
+                            self.modal = Some(Modal::PortForward(m));
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => {
+                            self.modal = Some(Modal::PortForward(m));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    if idx < self.forwards.rules.len() {
+                        m.selected = idx;
+                        m.error = None;
+                        self.modal = Some(Modal::PortForward(m));
+                    } else {
+                        self.modal = Some(Modal::PortForward(m));
+                    }
+                } else {
+                    self.modal = Some(Modal::PortForward(m));
+                }
+            }
+            Modal::PortForwardEditor(mut e) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => match self.validate_forward_editor(&e) {
+                            Ok(rule) => {
+                                actions.push(Action::SaveForwardRule { rule, is_new: e.is_new });
+                            }
+                            Err(msg) => {
+                                e.error = Some(msg);
+                                e.editing = false;
+                                self.modal = Some(Modal::PortForwardEditor(e));
+                            }
+                        },
+                        ModalButton::Cancel | ModalButton::Close => self.open_forward_manager(),
+                        _ => {
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    if idx < FORWARD_FIELDS.len() {
+                        if idx == 1 {
+                            e.field = idx;
+                            e.editing = false;
+                            self.open_forward_host_chooser(e);
+                        } else if idx == 2 {
+                            e.field = idx;
+                            e.editing = false;
+                            e.draft.kind = e.draft.kind.next();
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        } else if idx == 7 {
+                            e.field = idx;
+                            e.editing = false;
+                            e.draft.auto_start = !e.draft.auto_start;
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        } else {
+                            e.field = idx;
+                            e.editing = false;
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                    } else {
+                        self.modal = Some(Modal::PortForwardEditor(e));
+                    }
+                } else {
+                    self.modal = Some(Modal::PortForwardEditor(e));
+                }
+            }
+            Modal::ForwardHostChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.modal = Some(Modal::PortForwardEditor(*c.editor));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::ForwardHostChooser(c));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    self.activate_forward_host_chooser_item(c, idx);
+                } else {
+                    self.modal = Some(Modal::ForwardHostChooser(c));
                 }
             }
             Modal::TextInput(t) => match button {
@@ -4051,6 +4530,169 @@ impl App {
                     }
                 }
             }
+            Modal::PortForward(mut m) => {
+                let rule_count = self.forwards.rules.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        m.selected = m.selected.saturating_sub(1);
+                        m.error = None;
+                        self.modal = Some(Modal::PortForward(m));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if m.selected + 1 < rule_count {
+                            m.selected += 1;
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::PortForward(m));
+                    }
+                    KeyCode::Char('a') => self.open_forward_editor(None),
+                    KeyCode::Char('e') => {
+                        let id = self.forwards.rules.get(m.selected).map(|r| r.id.clone());
+                        if let Some(id) = id {
+                            self.open_forward_editor(Some(&id));
+                        } else {
+                            m.error = Some("没有可编辑的转发规则".to_string());
+                            self.modal = Some(Modal::PortForward(m));
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(id) = self.forwards.rules.get(m.selected).map(|r| r.id.clone()) {
+                            m.error = None;
+                            actions.push(Action::DeleteForwardRule { rule_id: id });
+                        } else {
+                            m.error = Some("没有可删除的转发规则".to_string());
+                        }
+                        self.modal = Some(Modal::PortForward(m));
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(id) = self.forwards.rules.get(m.selected).map(|r| r.id.clone()) {
+                            m.error = None;
+                            actions.push(Action::ForwardToggle { rule_id: id });
+                        } else {
+                            m.error = Some("没有可操作的转发规则".to_string());
+                        }
+                        self.modal = Some(Modal::PortForward(m));
+                    }
+                    _ => {
+                        self.modal = Some(Modal::PortForward(m));
+                    }
+                }
+            }
+            Modal::PortForwardEditor(mut e) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                    match self.validate_forward_editor(&e) {
+                        Ok(rule) => {
+                            actions.push(Action::SaveForwardRule { rule, is_new: e.is_new });
+                        }
+                        Err(msg) => {
+                            e.error = Some(msg);
+                            e.editing = false;
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                    }
+                    return actions;
+                }
+                if e.editing {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc => {
+                            e.editing = false;
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(v) = e.field_value_mut() {
+                                v.pop();
+                            }
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        KeyCode::Char(c) if !ctrl && !blocked => {
+                            if let Some(v) = e.field_value_mut() {
+                                v.push(c);
+                            }
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => self.open_forward_manager(),
+                        KeyCode::Enter => match e.field {
+                            1 => self.open_forward_host_chooser(e),
+                            2 => {
+                                e.draft.kind = e.draft.kind.next();
+                                e.error = None;
+                                self.modal = Some(Modal::PortForwardEditor(e));
+                            }
+                            7 => {
+                                e.draft.auto_start = !e.draft.auto_start;
+                                self.modal = Some(Modal::PortForwardEditor(e));
+                            }
+                            idx if PortForwardEditorModal::is_text_field(idx) => {
+                                e.editing = true;
+                                e.error = None;
+                                self.modal = Some(Modal::PortForwardEditor(e));
+                            }
+                            _ => {
+                                self.modal = Some(Modal::PortForwardEditor(e));
+                            }
+                        },
+                        KeyCode::Char(' ') if e.field == 7 => {
+                            e.draft.auto_start = !e.draft.auto_start;
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        KeyCode::Up => {
+                            e.field = e.field.saturating_sub(1);
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        KeyCode::Down => {
+                            if e.field + 1 < FORWARD_FIELDS.len() {
+                                e.field += 1;
+                            }
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        KeyCode::Tab => {
+                            e.field = (e.field + 1) % FORWARD_FIELDS.len();
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        KeyCode::BackTab => {
+                            e.field = (e.field + FORWARD_FIELDS.len() - 1) % FORWARD_FIELDS.len();
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::PortForwardEditor(e));
+                        }
+                    }
+                }
+            }
+            Modal::ForwardHostChooser(mut c) => {
+                let host_count = self.hosts.len();
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Some(Modal::PortForwardEditor(*c.editor));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        c.selected = c.selected.saturating_sub(1);
+                        self.modal = Some(Modal::ForwardHostChooser(c));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if c.selected + 1 < host_count {
+                            c.selected += 1;
+                        }
+                        self.modal = Some(Modal::ForwardHostChooser(c));
+                    }
+                    KeyCode::Enter => {
+                        let idx = c.selected;
+                        self.activate_forward_host_chooser_item(c, idx);
+                    }
+                    _ => {
+                        self.modal = Some(Modal::ForwardHostChooser(c));
+                    }
+                }
+            }
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
@@ -4572,6 +5214,200 @@ impl App {
         plan
     }
 
+    /// 启动一条转发规则：优先活动且 Connected 且匹配 host_id 的会话，否则该 host 第一条 Connected 会话。
+    pub async fn start_forward_rule(&mut self, rule_id: &str, preferred_session: Option<SessionId>) -> bool {
+        let Some(rule) = self.forwards.rule(rule_id).cloned() else {
+            self.set_status(format!("找不到转发规则：{rule_id}"), StatusKind::Error);
+            return false;
+        };
+        if self.forward_running.contains_key(rule_id) {
+            return true;
+        }
+        let pick = |this: &App| -> Option<SessionId> {
+            if let Some(pref) = preferred_session {
+                if let Some(rec) = this.record_by_id(pref) {
+                    if rec.is_connected() && rec.host_id == rule.host_id && rec.live().is_some() {
+                        return Some(rec.id);
+                    }
+                }
+            }
+            if let Some(rec) = this.active_session() {
+                if rec.is_connected() && rec.host_id == rule.host_id && rec.live().is_some() {
+                    return Some(rec.id);
+                }
+            }
+            this.sessions
+                .iter()
+                .find(|r| r.is_connected() && r.host_id == rule.host_id && r.live().is_some())
+                .map(|r| r.id)
+        };
+        let Some(session_id) = pick(self) else {
+            self.forward_runtime_entry_mut(rule_id).status = ForwardStatus::Stopped;
+            self.set_status(
+                format!("请先连接主机（{}）", self.host_label_by_id(&rule.host_id)),
+                StatusKind::Info,
+            );
+            self.force_redraw = true;
+            return false;
+        };
+        let Some(handle) = self.record_by_id(session_id).and_then(|r| r.live().map(|l| l.handle.clone()))
+        else {
+            self.set_status("请先连接主机", StatusKind::Info);
+            return false;
+        };
+        {
+            let rt = self.forward_runtime_entry_mut(rule_id);
+            rt.status = ForwardStatus::Starting;
+            rt.actual_port = None;
+            rt.session_id = Some(session_id);
+            rt.stats = None;
+        }
+        self.force_redraw = true;
+        match crate::forward::start_forward(&rule, session_id, handle, &self.forward_registry).await {
+            Ok(running) => {
+                let actual = running.actual_port;
+                let stats = running.stats.clone();
+                self.forward_running.insert(rule_id.to_string(), running);
+                self.forward_pending_restart.remove(rule_id);
+                let rt = self.forward_runtime_entry_mut(rule_id);
+                rt.status = ForwardStatus::Running;
+                rt.actual_port = Some(actual);
+                rt.session_id = Some(session_id);
+                rt.pending_restart = false;
+                rt.stats = Some(stats);
+                self.set_status(
+                    format!(
+                        "端口转发已启动：{} {} → {}",
+                        rule.display_name(),
+                        rule.bind_display(),
+                        rule.target_display()
+                    ),
+                    StatusKind::Success,
+                );
+                self.force_redraw = true;
+                true
+            }
+            Err(e) => {
+                let rt = self.forward_runtime_entry_mut(rule_id);
+                rt.status = ForwardStatus::Error(e.clone());
+                rt.actual_port = None;
+                rt.session_id = None;
+                rt.stats = None;
+                self.set_status(
+                    format!("端口转发启动失败（{}）：{e}", rule.display_name()),
+                    StatusKind::Error,
+                );
+                self.force_redraw = true;
+                false
+            }
+        }
+    }
+
+    /// 停止单条规则（`user_initiated = true` 清除重连恢复标记）。
+    pub async fn stop_forward_rule(&mut self, rule_id: &str, user_initiated: bool) {
+        let was_active =
+            self.forward_running.contains_key(rule_id) || self.forward_runtime_status(rule_id).is_active();
+        if let Some(running) = self.forward_running.remove(rule_id) {
+            running.stop().await;
+        }
+        if let Some(rt) = self.forward_runtime.get_mut(rule_id) {
+            rt.status = ForwardStatus::Stopped;
+            rt.actual_port = None;
+            rt.session_id = None;
+            rt.stats = None;
+            if user_initiated {
+                rt.pending_restart = false;
+            }
+        }
+        if user_initiated || !was_active {
+            self.forward_pending_restart.remove(rule_id);
+        } else if was_active {
+            self.forward_pending_restart.insert(rule_id.to_string());
+        }
+        self.force_redraw = true;
+    }
+
+    /// 会话断开/关闭时停止其关联规则；`preserve_restart` 为 true 时记录“重连后重启”。
+    pub async fn stop_forwards_for_session(&mut self, session_id: SessionId, preserve_restart: bool) {
+        let rule_ids: Vec<String> = self
+            .forwards
+            .rules
+            .iter()
+            .filter(|r| {
+                self.forward_runtime.get(&r.id).is_some_and(|rt| rt.session_id == Some(session_id))
+                    || self.forward_running.get(&r.id).is_some_and(|rf| rf.session_id == session_id)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        for rule_id in rule_ids {
+            let was_running = self.forward_running.contains_key(&rule_id)
+                || self.forward_runtime_status(&rule_id).is_active();
+            if let Some(running) = self.forward_running.remove(&rule_id) {
+                running.stop().await;
+            }
+            if let Some(rt) = self.forward_runtime.get_mut(&rule_id) {
+                rt.status = ForwardStatus::Stopped;
+                rt.actual_port = None;
+                rt.session_id = None;
+                rt.stats = None;
+                rt.pending_restart = preserve_restart && was_running;
+            }
+            if preserve_restart && was_running {
+                self.forward_pending_restart.insert(rule_id);
+            } else if !preserve_restart {
+                self.forward_pending_restart.remove(&rule_id);
+            }
+        }
+        crate::forward::unregister_session(&self.forward_registry, session_id);
+        self.force_redraw = true;
+    }
+
+    /// 新会话 Connected 后：启动该主机的 auto_start 规则，以及重连前在运行的规则。
+    pub async fn restart_forwards_after_connect(&mut self, session_id: SessionId) {
+        let Some(rec) = self.record_by_id(session_id) else { return };
+        if !rec.is_connected() {
+            return;
+        }
+        let host_id = rec.host_id.clone();
+        let rule_ids: Vec<String> = self
+            .forwards
+            .rules
+            .iter()
+            .filter(|r| r.host_id == host_id)
+            .filter(|r| {
+                r.auto_start
+                    || self.forward_pending_restart.contains(&r.id)
+                    || self.forward_runtime.get(&r.id).is_some_and(|rt| rt.pending_restart)
+            })
+            .filter(|r| !self.forward_running.contains_key(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        for rule_id in rule_ids {
+            self.forward_pending_restart.remove(&rule_id);
+            if let Some(rt) = self.forward_runtime.get_mut(&rule_id) {
+                rt.pending_restart = false;
+            }
+            self.start_forward_rule(&rule_id, Some(session_id)).await;
+        }
+    }
+
+    /// 停止所有正在运行的规则（全部停止 / 退出）。
+    pub async fn stop_all_running_forwards(&mut self, user_initiated: bool) {
+        let ids: Vec<String> = self.forward_running.keys().cloned().collect();
+        for rule_id in ids {
+            self.stop_forward_rule(&rule_id, user_initiated).await;
+        }
+        // 清理可能残留的注册项。
+        let sessions: Vec<SessionId> = self.sessions.iter().map(|r| r.id).collect();
+        for sid in sessions {
+            crate::forward::unregister_session(&self.forward_registry, sid);
+        }
+    }
+
+    pub async fn stop_all_forwards(&mut self) {
+        self.stop_all_running_forwards(false).await;
+    }
+
     /// 取出并清除“重连成功后重新打开 SFTP”标记。
     pub fn take_reload_sftp_request(&mut self, session_id: SessionId) -> bool {
         self.record_by_id_mut(session_id).is_some_and(|rec| {
@@ -4665,6 +5501,14 @@ impl HostEditorModal {
             HOST_PROXY_CRED_FIELD => self.proxy_credential_display(),
             _ => String::new(),
         }
+    }
+}
+
+/// 解析端口输入（1..=65535），返回中文错误。
+pub fn parse_port_input(input: &str, label: &str) -> Result<u16, String> {
+    match input.trim().parse::<u32>() {
+        Ok(n) if (1..=65535).contains(&n) => Ok(n as u16),
+        _ => Err(format!("{label}必须是 1-65535 之间的整数")),
     }
 }
 
@@ -4787,6 +5631,31 @@ pub enum Action {
     /// SFTP：删除。
     SftpRemove {
         session: SessionId,
+    },
+    /// 端口转发：启动规则。
+    ForwardStart {
+        rule_id: String,
+    },
+    /// 端口转发：停止规则。
+    ForwardStop {
+        rule_id: String,
+    },
+    /// 端口转发：切换规则启停。
+    ForwardToggle {
+        rule_id: String,
+    },
+    /// 端口转发：启动全部规则。
+    ForwardStartAll,
+    /// 端口转发：停止全部规则。
+    ForwardStopAll,
+    /// 端口转发：保存规则。
+    SaveForwardRule {
+        rule: PortForwardRule,
+        is_new: bool,
+    },
+    /// 端口转发：删除规则。
+    DeleteForwardRule {
+        rule_id: String,
     },
     /// 复制选中内容。
     CopySelection,

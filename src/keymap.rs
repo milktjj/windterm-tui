@@ -49,6 +49,12 @@ pub enum Context {
     ModalList,
     /// 凭证管理弹窗。
     ModalCredManager,
+    /// 端口转发管理列表弹窗。
+    ModalForward,
+    /// 端口转发规则编辑弹窗。
+    ModalForwardEditor,
+    /// 端口转发主机选择弹窗。
+    ModalForwardHost,
 }
 
 /// 绑定动作标识。
@@ -1167,6 +1173,76 @@ pub static MODAL_CRED_MANAGER: &[Binding] = &[
     bind(&[plain(KeyCode::Esc)], "Esc", Intent::ModalClose, "关闭", always, always, 1, false),
 ];
 
+/// 端口转发管理列表按键（R4）。
+pub static MODAL_FORWARD: &[Binding] = &[
+    bind(
+        &[plain(KeyCode::Up), plain(KeyCode::Down), ch('j'), ch('k')],
+        "↑/↓",
+        Intent::ModalUp,
+        "选择规则",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(
+        &[plain(KeyCode::Enter), ch(' ')],
+        "Enter/Space",
+        Intent::ModalConfirm,
+        "启动/停止",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(&[ch('a')], "a", Intent::ModalNew, "新建规则", always, always, 2, false),
+    bind(&[ch('e')], "e", Intent::ModalEdit, "编辑规则", always, always, 2, false),
+    bind(&[ch('d')], "d", Intent::ModalDelete, "删除规则", always, always, 2, false),
+    bind(&[plain(KeyCode::Esc), ch('q')], "Esc/q", Intent::ModalClose, "关闭", always, always, 1, false),
+];
+
+/// 端口转发规则编辑弹窗按键。
+pub static MODAL_FORWARD_EDITOR: &[Binding] = &[
+    bind(
+        &[plain(KeyCode::Up), plain(KeyCode::Down), plain(KeyCode::Tab)],
+        "↑/↓/Tab",
+        Intent::ModalUp,
+        "选择字段",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(&[plain(KeyCode::Enter)], "Enter", Intent::ModalEdit, "编辑/选择/切换", always, always, 1, false),
+    bind(
+        &[combo(KeyCode::Char('s'), KeyModifiers::CONTROL)],
+        "Ctrl+S",
+        Intent::ModalSave,
+        "保存",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(&[plain(KeyCode::Esc)], "Esc", Intent::ModalClose, "返回列表", always, always, 1, false),
+];
+
+/// 端口转发主机选择弹窗按键。
+pub static MODAL_FORWARD_HOST: &[Binding] = &[
+    bind(
+        &[plain(KeyCode::Up), plain(KeyCode::Down), ch('j'), ch('k')],
+        "↑/↓",
+        Intent::ModalUp,
+        "选择主机",
+        always,
+        always,
+        1,
+        false,
+    ),
+    bind(&[plain(KeyCode::Enter)], "Enter", Intent::ModalConfirm, "确认主机", always, always, 1, false),
+    bind(&[plain(KeyCode::Esc)], "Esc", Intent::ModalCancel, "返回编辑", always, always, 1, false),
+];
+
 /// 某个上下文包含的所有绑定（已解决覆盖关系，顺序固定）。
 ///
 /// 命令模式焦点上下文：焦点专属绑定在前，全局绑定在后（SFTP 焦点下全局 `h`
@@ -1198,6 +1274,9 @@ pub fn bindings_for(ctx: Context) -> Vec<&'static Binding> {
         Context::ModalEditor => MODAL_EDITOR.iter().collect(),
         Context::ModalList => MODAL_LIST.iter().collect(),
         Context::ModalCredManager => MODAL_CRED_MANAGER.iter().collect(),
+        Context::ModalForward => MODAL_FORWARD.iter().collect(),
+        Context::ModalForwardEditor => MODAL_FORWARD_EDITOR.iter().collect(),
+        Context::ModalForwardHost => MODAL_FORWARD_HOST.iter().collect(),
     }
 }
 
@@ -1209,6 +1288,9 @@ pub fn context_for(app: &App) -> Context {
             Modal::Confirm(_) => Context::ModalConfirm,
             Modal::HostEditor(_) | Modal::CredentialEditor(_) => Context::ModalEditor,
             Modal::CredentialManager(_) => Context::ModalCredManager,
+            Modal::PortForward(_) => Context::ModalForward,
+            Modal::PortForwardEditor(_) => Context::ModalForwardEditor,
+            Modal::ForwardHostChooser(_) => Context::ModalForwardHost,
             _ => Context::ModalList,
         };
     }
@@ -1471,6 +1553,9 @@ const MANUAL_LINES: &[&str] = &[
     "确认框：删除主机 / 删除文件 / 断开连接 / 有活动会话时退出均有确认；Enter/y 确认，Esc/n 取消。",
     "凭证管理：C 打开；凭证管理：n 新建 e/Enter 编辑 d 删除 Esc 关闭；密码均以 * 掩码。",
     "主机编辑 Esc 先结束字段编辑，再按取消；macOS 可用 Cmd+C/V 复制粘贴（Ctrl+Shift+C/V 亦可）。",
+    "端口转发：顶部菜单「转发」→ 端口转发管理…（也可全部启动/全部停止）；规则存于 forwards.toml。",
+    "端口转发管理：a 新建 e 编辑 d 删除 Enter/Space 启停 Esc 关闭；规则绑定当前活动或该主机第一条已连接会话。",
+    "转发规则编辑：↑/↓ 选字段，Enter 编辑/选择/切换，Ctrl+S 保存，Esc 返回；主机列表回车选择。",
 ];
 
 /// 根据当前焦点/模式生成上下文帮助内容。
@@ -1506,12 +1591,15 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
     };
     pack_bindings(&mut out, ctx_title, &current_bindings, width);
 
-    let other_sections: [(Context, &str, &[Binding]); 5] = [
+    let other_sections: [(Context, &str, &[Binding]); 8] = [
         (Context::CommandTerminal, "终端焦点（命令模式）", COMMAND_TERMINAL_EXTRA),
         (Context::CommandSidebar, "侧栏（命令模式）", COMMAND_SIDEBAR),
         (Context::CommandSftp, "SFTP（命令模式）", COMMAND_SFTP),
         (Context::TerminalMode, "终端模式", TERMINAL_MODE),
         (Context::FilterInput, "过滤输入（按 / 后）", FILTER_INPUT),
+        (Context::ModalForward, "端口转发管理弹窗", MODAL_FORWARD),
+        (Context::ModalForwardEditor, "端口转发规则编辑弹窗", MODAL_FORWARD_EDITOR),
+        (Context::ModalForwardHost, "端口转发主机选择弹窗", MODAL_FORWARD_HOST),
     ];
     for (section_ctx, title, table) in other_sections {
         if section_ctx == ctx {
@@ -1566,6 +1654,9 @@ mod tests {
             Context::ModalEditor,
             Context::ModalList,
             Context::ModalCredManager,
+            Context::ModalForward,
+            Context::ModalForwardEditor,
+            Context::ModalForwardHost,
         ] {
             let bindings = bindings_for(ctx);
             for i in 0..bindings.len() {

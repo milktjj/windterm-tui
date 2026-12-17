@@ -1092,6 +1092,124 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             (" 代理认证 ".to_string(), lines)
         }
+        Modal::PortForward(m) => {
+            let mut lines = Vec::new();
+            for (i, rule) in app.forwards.rules.iter().enumerate() {
+                let marker = if i == m.selected { "▶ " } else { "  " };
+                let style = if i == m.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let host = app.host_label_by_id(&rule.host_id);
+                let status = app.forward_status_text(&rule.id);
+                let status_style = match app.forward_runtime_status(&rule.id) {
+                    crate::app::ForwardStatus::Running => Style::default().fg(Color::Green),
+                    crate::app::ForwardStatus::Starting => Style::default().fg(Color::Yellow),
+                    crate::app::ForwardStatus::Error(_) => Style::default().fg(Color::Red),
+                    crate::app::ForwardStatus::Stopped => Style::default().fg(Color::DarkGray),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(marker.to_string(), style),
+                    Span::styled(format!("{} ", rule.display_name()), style),
+                    Span::styled(format!("[{}] ", rule.kind.label()), Style::default().fg(Color::Magenta)),
+                    Span::styled(
+                        format!("{}→{} ", rule.bind_display(), rule.target_display()),
+                        Style::default().fg(Color::LightBlue),
+                    ),
+                    Span::styled(format!("@{} ", host), Style::default().fg(Color::DarkGray)),
+                    Span::styled(status, status_style),
+                ]));
+            }
+            if app.forwards.rules.is_empty() {
+                lines.push(Line::from("（暂无转发规则，按 a 新建）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "a 新建  e 编辑  d 删除  Enter/Space 启停  Esc/q 关闭（可点击行/按钮）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("新建", ModalButton::New));
+            buttons.push(("编辑", ModalButton::Edit));
+            buttons.push(("删除", ModalButton::Delete));
+            buttons.push(("启停", ModalButton::Toggle));
+            buttons.push(("关闭", ModalButton::Close));
+            (" 端口转发管理 ".to_string(), lines)
+        }
+        Modal::PortForwardEditor(e) => {
+            let mut lines = Vec::new();
+            for (i, name) in crate::app::FORWARD_FIELDS.iter().enumerate() {
+                let value = e.field_value_at(i, &app.hosts);
+                let marker = if i == e.field { "▶ " } else { "  " };
+                let style = if i == e.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let disabled_hint =
+                    if e.draft.kind == crate::forward::ForwardKind::Dynamic && matches!(i, 5 | 6) {
+                        Style::default().fg(Color::DarkGray)
+                    } else {
+                        style
+                    };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{name:<10}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(value, disabled_hint),
+                ]));
+            }
+            if e.draft.kind == crate::forward::ForwardKind::Dynamic {
+                lines.push(Line::from(Span::styled(
+                    "动态 SOCKS5 仅支持无认证，不需要目标地址/端口",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &e.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            let hint = if e.editing {
+                "编辑中：Enter/Esc 结束编辑（保留输入）  Ctrl+S 保存"
+            } else {
+                "↑/↓ 选字段  Enter 编辑/选择/切换  Ctrl+S 保存  Esc 返回（可点击字段/按钮）"
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))));
+            buttons.push(("保存", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            let title = if e.is_new { " 新建转发规则 " } else { " 编辑转发规则 " };
+            (title.to_string(), lines)
+        }
+        Modal::ForwardHostChooser(c) => {
+            let mut lines = Vec::new();
+            for (i, host) in app.hosts.iter().enumerate() {
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                let style = if i == c.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(format!("{marker}{}", host.display_name()), style)));
+            }
+            if app.hosts.is_empty() {
+                lines.push(Line::from("（暂无主机，请先创建主机）"));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 或单击行确认  Esc/取消 返回编辑",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 选择主机 ".to_string(), lines)
+        }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
@@ -1249,6 +1367,30 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                     if y < inner.y + content_height {
                         rows.push((Rect::new(inner.x, y, inner.width, 1), i as usize));
                     }
+                }
+            }
+            Modal::PortForward(_) => {
+                for i in 0..app.forwards.rules.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::PortForwardEditor(_) => {
+                for i in 0..crate::app::FORWARD_FIELDS.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::ForwardHostChooser(_) => {
+                for i in 0..app.hosts.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
                 }
             }
             _ => {}

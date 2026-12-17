@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zeroize::Zeroizing;
 
 use crate::config::{AuthKind, HostConfig};
+use crate::forward::ForwardRegistry;
 use crate::proxy::{self, ProxyAuth, ProxyError};
 use crate::session::SessionId;
 
@@ -350,6 +351,8 @@ impl AttemptTerminator {
 #[allow(dead_code)] // session_id/attempt 供后续转发注册表（R4/R1）使用
 pub struct ClientHandler {
     shared: Arc<StdMutex<HostKeyState>>,
+    /// 远程端口转发注册表（目标连接共享主注册表；跳板/独立连接使用空注册表）。
+    forward_registry: Arc<StdMutex<ForwardRegistry>>,
     session_id: SessionId,
     attempt: u32,
     role: Role,
@@ -365,6 +368,7 @@ impl ClientHandler {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         shared: Arc<StdMutex<HostKeyState>>,
+        forward_registry: Arc<StdMutex<ForwardRegistry>>,
         session_id: SessionId,
         attempt: u32,
         role: Role,
@@ -373,7 +377,7 @@ impl ClientHandler {
         terminator: AttemptTerminator,
         armed: Arc<AtomicBool>,
     ) -> Self {
-        Self { shared, session_id, attempt, role, host, port, terminator, armed }
+        Self { shared, forward_registry, session_id, attempt, role, host, port, terminator, armed }
     }
 
     fn classify_disconnect(&self, reason: &DisconnectReason<russh::Error>) -> SshFailure {
@@ -453,6 +457,56 @@ impl client::Handler for ClientHandler {
             DisconnectReason::ReceivedDisconnect(_) => Ok(()),
             DisconnectReason::Error(e) => Err(e),
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        // 锁内只做 clone 查找，立即释放锁（不跨 await 持锁）。
+        let target = {
+            let reg = self.forward_registry.lock().unwrap();
+            reg.lookup(self.session_id, connected_address, connected_port)
+        };
+        match target {
+            Some(target) => {
+                reply.accept().await;
+                let stream = channel.into_stream();
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    match TcpStream::connect((target.host.as_str(), target.port)).await {
+                        Ok(mut tcp) => {
+                            if let Err(e) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await {
+                                if let Some(stats) = &target.stats {
+                                    stats.record_error(format!(
+                                        "转发到 {}:{} 失败：{e}",
+                                        target.host, target.port
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(stats) = &target.stats {
+                                stats.record_error(format!(
+                                    "连接转发目标 {}:{} 失败：{e}",
+                                    target.host, target.port
+                                ));
+                            }
+                        }
+                    }
+                });
+            }
+            None => {
+                reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1448,10 +1502,25 @@ fn classify_connect_timeout(shared: &StdMutex<HostKeyState>, role: Role, host: &
 }
 
 /// 按显式选项连接远端并返回传输层会话；失败时保证发送一次 `Disconnected`。
+///
+/// 使用独立的空转发注册表（测试/CLI 简化入口）。
 pub async fn connect_with_options(
     req: ConnectRequest,
     opts: ConnectOptions,
 ) -> Result<SshSession, SshFailure> {
+    connect_with_options_in_registry(req, opts, None).await
+}
+
+/// 与 [`connect_with_options`] 相同，但由调用方注入目标连接的远程转发注册表。
+///
+/// 跳板机连接始终注入独立空注册表；`None` 时使用新的空注册表（CLI/独立连接）。
+pub async fn connect_with_options_in_registry(
+    req: ConnectRequest,
+    opts: ConnectOptions,
+    target_registry: Option<Arc<StdMutex<ForwardRegistry>>>,
+) -> Result<SshSession, SshFailure> {
+    let target_registry = target_registry.unwrap_or_else(|| Arc::new(StdMutex::new(ForwardRegistry::new())));
+    let jump_registry = Arc::new(StdMutex::new(ForwardRegistry::new()));
     let host = req.host.clone();
     let shared = Arc::new(StdMutex::new(HostKeyState {
         expected: opts.known_fingerprint.clone(),
@@ -1496,6 +1565,7 @@ pub async fn connect_with_options(
             }));
             let jump_handler = ClientHandler::new(
                 jump_shared.clone(),
+                jump_registry.clone(),
                 opts.session_id,
                 opts.attempt,
                 Role::Jump,
@@ -1527,6 +1597,7 @@ pub async fn connect_with_options(
 
             let handler = ClientHandler::new(
                 shared.clone(),
+                target_registry.clone(),
                 opts.session_id,
                 opts.attempt,
                 Role::Target,
@@ -1547,6 +1618,7 @@ pub async fn connect_with_options(
             let tcp = dial_tcp_hop(&ctx, &host, req.proxy.as_ref()).await?;
             let handler = ClientHandler::new(
                 shared.clone(),
+                target_registry.clone(),
                 opts.session_id,
                 opts.attempt,
                 Role::Target,
@@ -1932,8 +2004,9 @@ mod tests {
             let shared = Arc::new(StdMutex::new(HostKeyState::default()));
             let terminator = AttemptTerminator::new(7, 2, tx);
             let armed = Arc::new(AtomicBool::new(true));
+            let registry = Arc::new(StdMutex::new(ForwardRegistry::new()));
             let mut handler =
-                ClientHandler::new(shared, 7, 2, Role::Target, "h".into(), 22, terminator, armed);
+                ClientHandler::new(shared, registry, 7, 2, Role::Target, "h".into(), 22, terminator, armed);
             let res = client::Handler::disconnected(&mut handler, DisconnectReason::Error(err)).await;
             assert!(res.is_err());
             match rx.try_recv() {

@@ -15,6 +15,8 @@ pub enum MenuKind {
     View,
     /// 顶部菜单条：帮助。
     Help,
+    /// 顶部菜单条：端口转发（R4）。
+    Forward,
     /// 主机列表项的右键上下文菜单。
     HostContext,
     /// SFTP 文件列表项的右键上下文菜单。
@@ -48,6 +50,10 @@ pub enum MenuCommand {
     // 帮助
     ShowHelp,
     ShowAbout,
+    // 转发
+    ManageForwards,
+    StartAllForwards,
+    StopAllForwards,
     // SFTP
     SftpDownload,
     SftpUpload,
@@ -66,7 +72,8 @@ pub struct MenuItemDef {
 }
 
 /// 顶部菜单条里的菜单顺序。
-pub const BAR_MENUS: [MenuKind; 4] = [MenuKind::Session, MenuKind::Host, MenuKind::View, MenuKind::Help];
+pub const BAR_MENUS: [MenuKind; 5] =
+    [MenuKind::Session, MenuKind::Host, MenuKind::View, MenuKind::Help, MenuKind::Forward];
 
 const SESSION_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "重连", command: MenuCommand::Reconnect },
@@ -99,6 +106,12 @@ const HELP_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "关于", command: MenuCommand::ShowAbout },
 ];
 
+const FORWARD_ITEMS: &[MenuItemDef] = &[
+    MenuItemDef { label: "端口转发管理…", command: MenuCommand::ManageForwards },
+    MenuItemDef { label: "全部启动", command: MenuCommand::StartAllForwards },
+    MenuItemDef { label: "全部停止", command: MenuCommand::StopAllForwards },
+];
+
 const HOST_CONTEXT_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "连接", command: MenuCommand::ConnectHost },
     MenuItemDef { label: "编辑", command: MenuCommand::EditHost },
@@ -125,6 +138,7 @@ pub fn menu_label(kind: MenuKind) -> &'static str {
         MenuKind::Host => "主机",
         MenuKind::View => "视图",
         MenuKind::Help => "帮助",
+        MenuKind::Forward => "转发",
         MenuKind::HostContext => "主机",
         MenuKind::SftpContext => "SFTP",
         MenuKind::SessionContext => "会话",
@@ -139,6 +153,7 @@ pub fn menu_items(kind: MenuKind) -> &'static [MenuItemDef] {
         MenuKind::HostContext => HOST_CONTEXT_ITEMS,
         MenuKind::View => VIEW_ITEMS,
         MenuKind::Help => HELP_ITEMS,
+        MenuKind::Forward => FORWARD_ITEMS,
         MenuKind::SftpContext => SFTP_CONTEXT_ITEMS,
         MenuKind::SessionContext => SESSION_CONTEXT_ITEMS,
     }
@@ -160,6 +175,7 @@ mod tests {
             MenuKind::Host,
             MenuKind::View,
             MenuKind::Help,
+            MenuKind::Forward,
             MenuKind::HostContext,
             MenuKind::SftpContext,
             MenuKind::SessionContext,
@@ -183,6 +199,9 @@ mod tests {
         assert!(menu_item_index(MenuKind::View, MenuCommand::ToggleSftp).is_some());
         assert!(menu_item_index(MenuKind::View, MenuCommand::CycleFocus).is_some());
         assert!(menu_item_index(MenuKind::Help, MenuCommand::ShowHelp).is_some());
+        assert!(menu_item_index(MenuKind::Forward, MenuCommand::ManageForwards).is_some());
+        assert!(menu_item_index(MenuKind::Forward, MenuCommand::StartAllForwards).is_some());
+        assert!(menu_item_index(MenuKind::Forward, MenuCommand::StopAllForwards).is_some());
     }
 
     #[test]

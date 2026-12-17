@@ -20,6 +20,7 @@ use windterm_tui::app::{
     SftpEvent, SftpPanel, StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::config::AppConfig;
+use windterm_tui::forward::ForwardsFile;
 use windterm_tui::prompt;
 use windterm_tui::session::{SessionCreds, SessionId, SessionState};
 use windterm_tui::sftp::SftpClient;
@@ -65,9 +66,16 @@ fn main() -> Result<()> {
 
     let config = AppConfig::load(&cfg_path)?;
     let vault = unlock_vault(&vault_file, cli.no_vault)?;
+    let forwards = match ForwardsFile::load(&paths.forwards) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            ForwardsFile::default()
+        }
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(run(config, vault, cfg_path))
+    runtime.block_on(run(config, vault, cfg_path, paths.forwards, forwards))
 }
 
 /// 解锁（或创建）凭据库。
@@ -100,9 +108,16 @@ fn unlock_vault(path: &std::path::Path, no_vault: bool) -> Result<Option<Vault>>
 }
 
 /// 主循环。
-async fn run(config: AppConfig, vault: Option<Vault>, cfg_path: PathBuf) -> Result<()> {
+async fn run(
+    config: AppConfig,
+    vault: Option<Vault>,
+    cfg_path: PathBuf,
+    forwards_path: PathBuf,
+    forwards: ForwardsFile,
+) -> Result<()> {
     let mut app = App::new(config, vault);
     app.set_config_path(cfg_path.clone());
+    app.set_forwards(forwards, Some(forwards_path));
 
     let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
     let (ssh_tx, mut ssh_rx) = mpsc::unbounded_channel::<SshEvent>();
@@ -144,6 +159,8 @@ async fn run(config: AppConfig, vault: Option<Vault>, cfg_path: PathBuf) -> Resu
     }
 
     let result = event_loop(&mut terminal, &mut app, &mut app_rx, &ssh_tx, &app_tx, &cfg_path).await;
+    // 退出程序：停止全部转发监听并 best-effort 取消远端转发。
+    app.stop_all_forwards().await;
 
     // 恢复终端。
     disable_raw_mode()?;
@@ -228,6 +245,7 @@ async fn handle_ssh_event(
             let ready = app.on_ssh_ready(session_id, attempt, session);
             if ready {
                 on_session_reconnected_hooks(app);
+                app.restart_forwards_after_connect(session_id).await;
                 let reload_sftp = app.take_reload_sftp_request(session_id);
                 if reload_sftp && app.active_session().is_some_and(|r| r.id == session_id) {
                     open_sftp_for_active(app).await;
@@ -262,7 +280,10 @@ async fn handle_ssh_event(
             Vec::new()
         }
         SshEvent::Disconnected { session_id, attempt, reason } => {
-            if let Some(plan) = app.on_ssh_disconnected(session_id, attempt, reason) {
+            let plan = app.on_ssh_disconnected(session_id, attempt, reason);
+            // 会话断开：停止关联转发；重连前在运行的规则保留待恢复标记。
+            app.stop_forwards_for_session(session_id, true).await;
+            if let Some(plan) = plan {
                 let handle = spawn_reconnect_timer(plan.delay, plan.session_id, plan.attempt, app_tx);
                 if let Some(rec) = app.record_by_id_mut(plan.session_id) {
                     rec.cancel = Some(handle.abort_handle());
@@ -627,6 +648,68 @@ async fn exec_action(
                 action: ConfirmAction::DeleteRemote { session, path },
             }));
         }
+        Action::ForwardStart { rule_id } => {
+            app.start_forward_rule(&rule_id, None).await;
+        }
+        Action::ForwardStop { rule_id } => {
+            app.stop_forward_rule(&rule_id, true).await;
+            app.set_status("端口转发已停止", StatusKind::Info);
+        }
+        Action::ForwardToggle { rule_id } => {
+            let active = app.forward_running.contains_key(&rule_id)
+                || app.forward_runtime_status(&rule_id).is_active();
+            if active {
+                app.stop_forward_rule(&rule_id, true).await;
+                app.set_status("端口转发已停止", StatusKind::Info);
+            } else {
+                app.start_forward_rule(&rule_id, None).await;
+            }
+        }
+        Action::ForwardStartAll => {
+            let ids: Vec<String> = app.forwards.rules.iter().map(|r| r.id.clone()).collect();
+            for id in ids {
+                if !app.forward_running.contains_key(&id) {
+                    app.start_forward_rule(&id, None).await;
+                }
+            }
+        }
+        Action::ForwardStopAll => {
+            app.stop_all_running_forwards(true).await;
+            app.set_status("已停止全部端口转发", StatusKind::Info);
+        }
+        Action::SaveForwardRule { rule, is_new } => {
+            if app.forward_running.contains_key(&rule.id) {
+                app.stop_forward_rule(&rule.id, true).await;
+            }
+            match app.apply_forward_rule(rule, is_new) {
+                Ok(()) => {
+                    app.set_status("转发规则已保存", StatusKind::Success);
+                    app.open_forward_manager();
+                }
+                Err(e) => {
+                    app.set_status(e, StatusKind::Error);
+                }
+            }
+        }
+        Action::DeleteForwardRule { rule_id } => {
+            if app.forward_running.contains_key(&rule_id) {
+                app.stop_forward_rule(&rule_id, true).await;
+            }
+            match app.remove_forward_rule(&rule_id) {
+                Ok(()) => {
+                    app.set_status("转发规则已删除", StatusKind::Success);
+                    if let Some(modal) = app.modal.as_mut() {
+                        if let Some(m) = match modal {
+                            Modal::PortForward(m) => Some(m),
+                            _ => None,
+                        } {
+                            m.selected = m.selected.min(app.forwards.rules.len().saturating_sub(1));
+                        }
+                    }
+                }
+                Err(e) => app.set_status(e, StatusKind::Error),
+            }
+        }
         Action::CopySelection => match app.copy_selection() {
             Ok(text) => {
                 let n = text.chars().count();
@@ -839,8 +922,9 @@ fn spawn_connect_task(
         cancel: Some(cancel),
     };
     let tx = ssh_tx.clone();
+    let registry = app.forward_registry.clone();
     let task = tokio::spawn(async move {
-        match ssh::connect_with_options(req, opts).await {
+        match ssh::connect_with_options_in_registry(req, opts, Some(registry)).await {
             Ok(session) => {
                 let _ = tx.send(SshEvent::Ready { session_id, attempt, session: Box::new(session) });
             }
@@ -886,6 +970,7 @@ async fn disconnect_active(app: &mut App) {
     }
     app.drop_credential_requests_for(id);
     app.clear_sftp_for_session(id);
+    app.stop_forwards_for_session(id, true).await;
     app.force_redraw = true;
     app.set_status("已断开连接", StatusKind::Info);
 }
@@ -907,6 +992,7 @@ async fn close_session_by_id(app: &mut App, id: SessionId) {
             live.cancel_transport();
         }
     }
+    app.stop_forwards_for_session(id, false).await;
     app.remove_session_record(id);
     app.set_status("会话已关闭", StatusKind::Info);
 }
@@ -950,6 +1036,7 @@ async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent
     let had_sftp = app.sftp.as_ref().is_some_and(|p| p.session == id) && app.sftp_visible;
     app.drop_credential_requests_for(id);
     app.clear_sftp_for_session(id);
+    app.stop_forwards_for_session(id, true).await;
     let (cols, rows) = app.term_size;
     let (host, jump_host, creds, attempt) = {
         let rec = &mut app.sessions[idx];

@@ -1029,3 +1029,43 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 6. **R3 SFTP 单例**：阶段 1 未实现 §7.2 的每会话 `SftpRuntime`（属 R5）；切换会话清理旧面板，返回 Live 且此前开启时重载（回 home 重新列目录），非 Live 时 SFTP 隐藏/禁用并收回焦点；关闭会话清理面板与客户端。
 7. **会话栏**：`Layout.session_bar` 为 `Option<Rect>`，`Layout.session_chips: Vec<SessionChipHit>`（`session_id/index/rect/close_rect`）；宽度不足时活动 chip 始终保留（可能重排到最左），其余按顺序截断/省略，行尾有空余列时绘制 `…`。
 8. **主程序状态**：`close_session_by_id` / `switch_active_session` 帮助函数在 `main.rs`（含真实 SFTP 重载异步流程）；`ConfirmAction::CloseSession(SessionId)` 与 `Action::CloseSession { session }` 统一走有界关闭 + 清理流程。
+
+---
+
+## 16. 阶段 2 R4 端口转发变更与测试
+
+实现日期：2026-12-18。按 `docs/ROADMAP.md` §2.4/§3 R4/§7.5 实现 Local / Remote / Dynamic SOCKS5（无认证）端口转发；不含 R5 及阶段 3+。
+
+### 16.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| 规则配置 `forwards.toml` | `src/forward.rs`：`PortForwardRule` / `ForwardsFile`（`src::lib::forwards_path_for` 已存在路径），缺文件返回空；原子保存（写 `forwards.toml.tmp` + 0600 + rename）；校验 id 非空唯一、host_id 存在、bind_addr/target_host 非空、端口 1..=65535（local/remote 目标端口；dynamic 忽略目标） |
+| Local 引擎 | `start_local`：`TcpListener::bind`，accept 循环每连接独立 `tokio::spawn` + `watch` 取消；`channel_open_direct_tcpip(target_host, target_port, "127.0.0.1", 0).await?.into_stream()` 后 `copy_bidirectional`；停止时取消 accept 并等待 task 退出、连接任务经 watch 取消；`ForwardStats` 错误计数/最后错误/1s 限流日志 |
+| Dynamic SOCKS5 | 同一监听 + SOCKS5 无认证服务端：纯函数 `parse_greeting` / `select_socks_method` / `parse_socks_request` / `encode_socks_reply` 与 `SocksState` 状态机；仅 0x00（未含回 0xFF 并关闭）；CONNECT IPv4/域名/IPv6；BIND/UDP 回 0x07；未知 atyp 回 0x08；direct-tcpip 失败映射为正确应答码（0x00/0x01..0x08）；成功后双向复制 |
+| Remote 引擎 / handler | `start_remote`：`tcpip_forward(bind_addr, bind_port)`（固定端口 0 返回按请求端口；端口 0 使用远端返回的分配端口）；`ForwardRegistry` 按 `session_id + bind_addr/bind_port → target` 注册（锁内 clone 查找，不跨 await 持锁）；`ClientHandler` 注入 `Arc<StdMutex<ForwardRegistry>>`（目标连接注入主 registry，跳板连接独立空 registry，`connect_with_options` 默认空 registry，新增 `connect_with_options_in_registry`）；实现 russh 0.66.1 实际签名 `server_channel_open_forwarded_tcpip`：匹配 `reply.accept().await` 后 spawn 连接 target 双向复制，无匹配 `reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await`；地址匹配 connected_port 相等且空/`0.0.0.0`/`::` 通配、其余精确比较；`stop` 移除注册并 best-effort `cancel_tcpip_forward` |
+| 生命周期 / 绑定 | 启动规则优先“活动且 Connected 且匹配 host_id”，否则该 host 第一条 Connected 会话，无则状态栏“请先连接主机（…）”；同规则不重复实例；会话断开/`X`/`w`/`R` 重连前/退出自动停止；重连（自动或手动 `R`）Connected 后重启 `auto_start` 或重连前运行的规则（失败置错误态并中文提示）；启动失败（端口占用/远端拒绝）置 `Error(原因)` 非运行态并状态栏中文错误 |
+| UI / 键位 / 菜单 | 顶部新增「转发」菜单（端口转发管理…、全部启动、全部停止，追加在帮助之后以保持既有菜单点击坐标）；`Modal::PortForward` 列表（名称/类型/绑定→目标/主机/状态）、`PortForwardEditor` 表单（8 字段含主机选择列表、类型循环、自动启动开关、中文校验错误）、`ForwardHostChooser`；a/e/d/↑↓/j/k/Enter/Space/Esc/q 与鼠标按钮/行点击；新增 keymap 上下文 `ModalForward/ModalForwardEditor/ModalForwardHost`，进入提示栏与 `?` 帮助 |
+| 主循环 | 启动加载 `forwards.toml`；事件循环处理转发动作并在退出后停止全部监听；`close_session_by_id` / `disconnect_active` / `reconnect_active` / `SshEvent::Disconnected` / `Ready` 接入停止与恢复；`spawn_connect_task` 注入主 `forward_registry` |
+
+### 16.2 新增测试明细
+
+* `src/forward.rs`（9）：`forwards_file_roundtrip_and_0600`、`rule_validation_rejects_bad_fields`、`rule_display_and_id_generation`、`registry_matches_session_port_and_address`、`socks5_greeting_accepts_no_auth_and_rejects_others`、`socks5_connect_ipv4_domain_ipv6`、`socks5_rejects_bind_udp_and_unknown_atyp`、`socks5_reply_codes_and_errors`、`stats_record_errors_and_rate_limit_last_error`。
+* `tests/forward_integration.rs`（6）：`local_forward_forwards_concurrent_connections_and_stops`、`dynamic_forward_socks5_no_auth_and_error_replies`、`remote_forward_allocates_port_and_rejects_unmatched_channel`、`local_forward_reports_port_in_use_in_chinese`、`app_forward_auto_start_close_and_reconnect_restores_rules`、`app_forward_start_requires_connected_host`。
+* `tests/forward_ui.rs`（8）：`forward_menu_exists_with_labeled_items_and_actions`、`forward_modal_lists_rules_statuses_and_keyboard_toggle`、`forward_modal_mouse_buttons_and_rows`、`forward_editor_fields_validation_type_cycle_and_host_chooser`、`forward_editor_validation_errors_are_chinese_and_dynamic_skips_target`、`forward_editor_mouse_click_selects_opens_host_chooser_and_save_button`、`forward_editor_saves_to_forwards_toml_and_manager_shows_it`、`forward_modal_keys_are_in_keymap_keybar_and_help`。
+* `src/keymap.rs`：新上下文加入重复键冲突检查列表。
+
+### 16.3 阶段 2-R4 验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **372 passed / 0 failed**（239 lib + 14 bin + 6 forward_integration + 8 forward_ui + 3 jump + 4 keepalive + 37 mouse + 6 password + 6 proxy + 2 sftp + 8 ssh + 39 ui + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+
+### 16.4 与方案的差异 / 遗留
+
+1. 规则文件校验按方案要求端口 1..=65535，因此 `forwards.toml` 不能声明 Remote `bind_port=0`；引擎 `forward::start_forward` 支持 Remote 端口 0（远端分配并记录 `actual_port`），供后续 CLI/测试使用。
+2. Remote 注册表在 `tcpip_forward` 成功后写入；理论上远端在回复与注册之间有极短竞态窗口，正常 sshd 在回复后立即接受连接，测试未触发。
+3. 启动失败状态保存在 `ForwardStatus::Error(reason)`（非运行态，可再次启停）；用户手动停止清空错误并清除重连恢复标记。
+4. 顶部“转发”菜单追加在“帮助”之后（保持既有鼠标菜单坐标与 pty_smoke 点击位置不变）。
