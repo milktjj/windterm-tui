@@ -1628,3 +1628,17 @@ fn search_no_match_shows_hint_in_bar_and_status() {
         assert_ne!(buf[(x, area.y)].bg, Color::Yellow);
     }
 }
+
+// ---- 阶段 3 R12：响铃状态栏 ------------------------------------------------
+
+#[test]
+fn bell_status_is_rendered_in_status_bar() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"hello\r\n"), None);
+    app.sessions[0].term.feed(b"\x07");
+    let now = std::time::Instant::now();
+    assert!(app.poll_bell(now));
+    let buf = render(&mut app, 100, 24);
+    let status = status_line(&buf);
+    assert!(status.contains("🔔 响铃"), "状态栏应显示响铃提示：{status}");
+}

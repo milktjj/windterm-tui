@@ -199,7 +199,11 @@ async fn event_loop(
         }
 
         // 1.5 清理过期的临时状态消息（无需输入也会自动消失并重绘）。
-        app.expire_status(Instant::now());
+        let now = Instant::now();
+        app.expire_status(now);
+        // R12：静默窗口到点后应用累计滚轮批次；每帧消费响铃标志。
+        app.poll_wheel(now);
+        app.poll_bell(now);
         app.show_next_credential_request();
 
         // 2. 检测远端 shell 里的密码提示。

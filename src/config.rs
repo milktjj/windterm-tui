@@ -142,6 +142,20 @@ fn default_auto_reconnect_max_attempts() -> u32 {
 fn is_default_auto_reconnect_max_attempts(v: &u32) -> bool {
     *v == default_auto_reconnect_max_attempts()
 }
+/// 滚轮每步滚动行数默认值。
+pub fn default_wheel_scroll_lines() -> usize {
+    3
+}
+fn is_default_wheel_scroll_lines(v: &usize) -> bool {
+    *v == default_wheel_scroll_lines()
+}
+/// 滚轮手势静默合并窗口默认值（毫秒）。
+pub fn default_wheel_gesture_quiet_ms() -> u64 {
+    145
+}
+fn is_default_wheel_gesture_quiet_ms(v: &u64) -> bool {
+    *v == default_wheel_gesture_quiet_ms()
+}
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -299,6 +313,18 @@ pub struct GeneralConfig {
     /// 是否显示顶部会话栏（默认 true；高度不足时仍会自动隐藏）。
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub session_bar: bool,
+    /// 滚轮每步滚动行数（1..=50，默认 3）。
+    #[serde(default = "default_wheel_scroll_lines", skip_serializing_if = "is_default_wheel_scroll_lines")]
+    pub wheel_scroll_lines: usize,
+    /// 滚轮手势静默合并窗口（毫秒，0..=1000，默认 145）。
+    #[serde(
+        default = "default_wheel_gesture_quiet_ms",
+        skip_serializing_if = "is_default_wheel_gesture_quiet_ms"
+    )]
+    pub wheel_gesture_quiet_ms: u64,
+    /// 是否在状态栏显示响铃提示（默认 true；不发出声音）。
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub bell_enabled: bool,
 }
 
 impl GeneralConfig {
@@ -309,6 +335,12 @@ impl GeneralConfig {
         }
         if self.connect_timeout_secs < 1 {
             return Err("connect_timeout_secs 必须 ≥ 1".to_string());
+        }
+        if self.wheel_scroll_lines < 1 || self.wheel_scroll_lines > 50 {
+            return Err("wheel_scroll_lines 必须在 1..=50 之间".to_string());
+        }
+        if self.wheel_gesture_quiet_ms > 1000 {
+            return Err("wheel_gesture_quiet_ms 必须在 0..=1000 之间".to_string());
         }
         Ok(())
     }
@@ -334,6 +366,9 @@ impl Default for GeneralConfig {
             auto_reconnect: false,
             auto_reconnect_max_attempts: default_auto_reconnect_max_attempts(),
             session_bar: true,
+            wheel_scroll_lines: default_wheel_scroll_lines(),
+            wheel_gesture_quiet_ms: default_wheel_gesture_quiet_ms(),
+            bell_enabled: true,
         }
     }
 }
@@ -628,5 +663,48 @@ mod tests {
         assert!(out.contains("session_bar = false"), "{out}");
         let parsed: GeneralConfig = toml::from_str(&out).unwrap();
         assert!(!parsed.session_bar);
+    }
+
+    #[test]
+    fn wheel_and_bell_config_defaults_roundtrip_and_validation() {
+        let g = GeneralConfig::default();
+        assert_eq!(g.wheel_scroll_lines, 3);
+        assert_eq!(g.wheel_gesture_quiet_ms, 145);
+        assert!(g.bell_enabled);
+        let text = toml::to_string_pretty(&g).unwrap();
+        assert!(!text.contains("wheel_scroll_lines"), "默认值不写出：{text}");
+        assert!(!text.contains("wheel_gesture_quiet_ms"), "默认值不写出：{text}");
+        assert!(!text.contains("bell_enabled"), "默认 true 不写出：{text}");
+        let back: GeneralConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, g);
+        assert!(g.validate().is_ok());
+
+        // 自定义值往返。
+        let custom: GeneralConfig =
+            toml::from_str("wheel_scroll_lines = 5\nwheel_gesture_quiet_ms = 0\nbell_enabled = false\n")
+                .unwrap();
+        assert_eq!(custom.wheel_scroll_lines, 5);
+        assert_eq!(custom.wheel_gesture_quiet_ms, 0);
+        assert!(!custom.bell_enabled);
+        assert!(custom.validate().is_ok());
+        let out = toml::to_string(&custom).unwrap();
+        assert!(out.contains("wheel_scroll_lines = 5"), "{out}");
+        assert!(out.contains("wheel_gesture_quiet_ms = 0"), "{out}");
+        assert!(out.contains("bell_enabled = false"), "{out}");
+        let reparsed: GeneralConfig = toml::from_str(&out).unwrap();
+        assert_eq!(reparsed, custom);
+        // 边界值合法。
+        assert!(GeneralConfig { wheel_scroll_lines: 1, ..Default::default() }.validate().is_ok());
+        assert!(GeneralConfig { wheel_scroll_lines: 50, ..Default::default() }.validate().is_ok());
+        assert!(GeneralConfig { wheel_gesture_quiet_ms: 1000, ..Default::default() }.validate().is_ok());
+
+        // 非法值中文错误。
+        let err = GeneralConfig { wheel_scroll_lines: 0, ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("wheel_scroll_lines") && err.contains("1..=50"), "{err}");
+        let err = GeneralConfig { wheel_scroll_lines: 51, ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("wheel_scroll_lines"), "{err}");
+        let err =
+            GeneralConfig { wheel_gesture_quiet_ms: 1001, ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("wheel_gesture_quiet_ms") && err.contains("0..=1000"), "{err}");
     }
 }

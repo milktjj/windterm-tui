@@ -22,6 +22,7 @@ use crate::config::{validate_proxy_jump, AppConfig, AuthKind, HostConfig};
 use crate::forward::{
     ForwardKind, ForwardRegistry, ForwardStats, ForwardsFile, PortForwardRule, RunningForward,
 };
+use crate::input::{WheelBatch, WheelDirection, WheelReducer};
 use crate::keybind::{parse_specs, KeySpec};
 use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
@@ -144,6 +145,16 @@ pub enum Focus {
     Terminal,
     Sidebar,
     Sftp,
+}
+
+/// 当前滚轮手势作用的区域（R12）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelTarget {
+    Terminal,
+    Modal,
+    Sidebar,
+    Sftp,
+    Ignore,
 }
 
 /// 键盘模式（Vim 风格）。
@@ -1337,6 +1348,18 @@ pub struct App {
     pub forward_registry: std::sync::Arc<std::sync::Mutex<ForwardRegistry>>,
     /// 因会话断开而停止、等待重连恢复的规则 id。
     pub forward_pending_restart: HashSet<String>,
+    /// 滚轮手势合并状态机（R12）。
+    pub wheel_reducer: WheelReducer,
+    /// 滚轮手势开始时命中的目标区域（批处理应用时使用）。
+    pub wheel_target: Option<WheelTarget>,
+    /// 滚轮每步滚动行数（1..=50，默认 3；非法配置回退默认值）。
+    pub wheel_scroll_lines: usize,
+    /// 滚轮手势静默合并窗口（毫秒，0..=1000，默认 145）。
+    pub wheel_gesture_quiet_ms: u64,
+    /// 是否在状态栏显示响铃提示（默认 true；始终不发声）。
+    pub bell_enabled: bool,
+    /// 上次显示“🔔 响铃”的时间（1 秒节流合并）。
+    pub bell_last_shown: Option<Instant>,
 }
 
 impl App {
@@ -1352,6 +1375,31 @@ impl App {
         let (scrollback_keys, sb_errors) = parse_specs(&config.general.scrollback_keys);
         let (scroll_line_keys, sl_errors) = parse_specs(&config.general.scroll_line_keys);
         let send_scrollback_to_remote = config.general.send_scrollback_to_remote;
+
+        // R12：滚轮 / 响铃配置校验与回退默认。
+        let mut wheel_scroll_lines = config.general.wheel_scroll_lines;
+        let mut wheel_gesture_quiet_ms = config.general.wheel_gesture_quiet_ms;
+        let bell_enabled = config.general.bell_enabled;
+        let mut config_errors: Vec<String> = Vec::new();
+        if !(1..=50).contains(&wheel_scroll_lines) {
+            config_errors.push(format!(
+                "配置无效：wheel_scroll_lines 必须在 1..=50 之间（已回退默认值 {}）",
+                crate::config::default_wheel_scroll_lines()
+            ));
+            wheel_scroll_lines = crate::config::default_wheel_scroll_lines();
+        }
+        if wheel_gesture_quiet_ms > 1000 {
+            config_errors.push(format!(
+                "配置无效：wheel_gesture_quiet_ms 必须在 0..=1000 之间（已回退默认值 {}）",
+                crate::config::default_wheel_gesture_quiet_ms()
+            ));
+            wheel_gesture_quiet_ms = crate::config::default_wheel_gesture_quiet_ms();
+        }
+        if let Err(e) = config.general.validate() {
+            if !e.contains("wheel_scroll_lines") && !e.contains("wheel_gesture_quiet_ms") {
+                config_errors.push(format!("配置无效：{e}"));
+            }
+        }
 
         let mut app = Self {
             config,
@@ -1400,13 +1448,16 @@ impl App {
             forward_running: HashMap::new(),
             forward_registry: std::sync::Arc::new(std::sync::Mutex::new(ForwardRegistry::new())),
             forward_pending_restart: HashSet::new(),
+            wheel_reducer: WheelReducer::new(wheel_gesture_quiet_ms),
+            wheel_target: None,
+            wheel_scroll_lines,
+            wheel_gesture_quiet_ms,
+            bell_enabled,
+            bell_last_shown: None,
         };
 
         // 配置错误在启动时就提示给用户。
-        let mut errors = Vec::new();
-        if let Err(e) = app.config.general.validate() {
-            errors.push(format!("配置无效：{e}"));
-        }
+        let mut errors = config_errors;
         errors.extend(sb_errors);
         errors.extend(sl_errors);
         if !errors.is_empty() {
@@ -3210,6 +3261,18 @@ impl App {
 
     /// 处理鼠标事件。
     pub fn handle_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
+        self.handle_mouse_at(m, Instant::now())
+    }
+
+    /// 处理鼠标事件（可注入当前时间，供滚轮手势合并测试使用）。
+    pub fn handle_mouse_at(&mut self, m: MouseEvent, now: Instant) -> Vec<Action> {
+        // 滚轮事件走手势合并状态机（终端 / 弹窗列表 / 侧栏 / SFTP）。
+        if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            return self.handle_wheel_scroll(m, now);
+        }
+        // 任意非滚轮鼠标事件结束当前滚轮手势并应用累计批次。
+        self.interrupt_wheel();
+
         // 模态框打开时，鼠标只作用于模态框（不穿透到底层界面）。
         if self.modal.is_some() {
             return self.handle_modal_mouse(m);
@@ -3318,26 +3381,202 @@ impl App {
                 }
                 self.force_redraw = true;
             }
-            MouseEventKind::ScrollUp => {
-                if self.layout.terminal.contains(Position::new(m.column, m.row)) {
-                    if let Some(s) = self.active_session_mut() {
-                        s.term.scroll_display(3);
-                    }
-                    actions.push(Action::None);
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                if self.layout.terminal.contains(Position::new(m.column, m.row)) {
-                    if let Some(s) = self.active_session_mut() {
-                        s.term.scroll_display(-3);
-                    }
-                    actions.push(Action::None);
-                }
-            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {}
             _ => {}
         }
         actions
+    }
+
+    /// 滚轮事件当前命中的目标区域。
+    fn wheel_target_for(&self, m: &MouseEvent) -> WheelTarget {
+        if self.modal.is_some() {
+            return WheelTarget::Modal;
+        }
+        if self.menu.is_some() {
+            return WheelTarget::Ignore;
+        }
+        let pos = Position::new(m.column, m.row);
+        if self.layout.terminal.contains(pos) {
+            WheelTarget::Terminal
+        } else if self.layout.sidebar.is_some_and(|r| r.contains(pos)) {
+            WheelTarget::Sidebar
+        } else if self.layout.sftp.is_some_and(|r| r.contains(pos)) {
+            WheelTarget::Sftp
+        } else {
+            WheelTarget::Ignore
+        }
+    }
+
+    /// 处理单个滚轮事件：累计到手势合并器，并在方向翻转 / 手势结束时应用批次。
+    fn handle_wheel_scroll(&mut self, m: MouseEvent, now: Instant) -> Vec<Action> {
+        let target = self.wheel_target_for(&m);
+        if target == WheelTarget::Ignore {
+            // 滚到无效区域：结束旧手势并应用累计批次。
+            self.interrupt_wheel();
+            return Vec::new();
+        }
+        // 鼠标从一个区域滚到另一个区域：旧手势立即结束，新区域开启新手势。
+        if self.wheel_reducer.is_pending() && self.wheel_target != Some(target) {
+            self.interrupt_wheel();
+        }
+        let direction = if matches!(m.kind, MouseEventKind::ScrollUp) {
+            WheelDirection::Up
+        } else {
+            WheelDirection::Down
+        };
+        let batches = self.wheel_reducer.push(direction, now);
+        for batch in batches {
+            let old_target = self.wheel_target.take();
+            self.apply_wheel_batch(batch, old_target);
+        }
+        if self.wheel_reducer.is_pending() {
+            self.wheel_target = Some(target);
+        }
+        if target == WheelTarget::Terminal {
+            vec![Action::None]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 结束当前滚轮手势并立即应用累计批次（按键 / 非滚轮鼠标事件）。
+    fn interrupt_wheel(&mut self) {
+        let target = self.wheel_target.take();
+        if let Some(batch) = self.wheel_reducer.interrupt() {
+            self.apply_wheel_batch(batch, target);
+        }
+    }
+
+    /// 主循环 tick 调用：静默窗口到点则应用累计滚轮批次；返回是否发生了滚动。
+    pub fn poll_wheel(&mut self, now: Instant) -> bool {
+        if let Some(batch) = self.wheel_reducer.flush_due(now) {
+            let target = self.wheel_target.take();
+            self.apply_wheel_batch(batch, target);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把一批滚轮步数应用到对应区域。
+    fn apply_wheel_batch(&mut self, batch: WheelBatch, target: Option<WheelTarget>) {
+        let target = target.unwrap_or(WheelTarget::Terminal);
+        let lines = batch.lines(self.wheel_scroll_lines.max(1));
+        match target {
+            WheelTarget::Terminal => {
+                if lines != 0 {
+                    if let Some(rec) = self.active_session_mut() {
+                        rec.term.scroll_display(lines);
+                        self.force_redraw = true;
+                    }
+                }
+            }
+            WheelTarget::Modal => {
+                if self.apply_modal_wheel(batch.direction, batch.steps) {
+                    self.force_redraw = true;
+                }
+            }
+            WheelTarget::Sidebar => {
+                let delta = match batch.direction {
+                    WheelDirection::Up => -(batch.steps as isize),
+                    WheelDirection::Down => batch.steps as isize,
+                };
+                self.sidebar_move_selection(delta);
+            }
+            WheelTarget::Sftp => {
+                let delta = match batch.direction {
+                    WheelDirection::Up => -(batch.steps as isize),
+                    WheelDirection::Down => batch.steps as isize,
+                };
+                self.sftp_move_selection(delta);
+            }
+            WheelTarget::Ignore => {}
+        }
+    }
+
+    /// 弹窗列表 / 帮助的滚轮滚动：移动选中项或滚动帮助内容。
+    fn apply_modal_wheel(&mut self, direction: WheelDirection, steps: u32) -> bool {
+        let delta = match direction {
+            WheelDirection::Up => -(steps as isize),
+            WheelDirection::Down => steps as isize,
+        };
+        let move_sel = |selected: &mut usize, len: usize, delta: isize| -> bool {
+            if len == 0 {
+                *selected = 0;
+                return false;
+            }
+            let cur = (*selected).min(len - 1) as isize;
+            let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+            if next != *selected {
+                *selected = next;
+                true
+            } else {
+                false
+            }
+        };
+        match self.modal.as_mut() {
+            Some(Modal::Credentials(c)) => move_sel(&mut c.selected, c.items.len(), delta),
+            Some(Modal::CredentialManager(m)) => move_sel(&mut m.selected, m.entries.len(), delta),
+            Some(Modal::CredentialChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
+            Some(Modal::JumpChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
+            Some(Modal::PortForward(m)) => move_sel(&mut m.selected, self.forwards.rules.len(), delta),
+            Some(Modal::ForwardHostChooser(c)) => move_sel(&mut c.selected, self.hosts.len(), delta),
+            Some(Modal::LocalBrowser(lb)) => {
+                let visible = lb.filtered_indices();
+                if visible.is_empty() {
+                    return false;
+                }
+                let cur_pos = visible.iter().position(|&i| i == lb.selected).unwrap_or(0) as isize;
+                let next_pos = (cur_pos + delta).clamp(0, visible.len() as isize - 1) as usize;
+                let next = visible[next_pos];
+                if next != lb.selected {
+                    lb.selected = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(Modal::Help) => {
+                let before = self.help_scroll;
+                let max = self.help_max_scroll;
+                if delta < 0 {
+                    self.help_scroll = self.help_scroll.saturating_sub((-delta) as usize);
+                } else {
+                    self.help_scroll = self.help_scroll.saturating_add(delta as usize).min(max);
+                }
+                self.help_scroll != before
+            }
+            _ => false,
+        }
+    }
+
+    // ---- R12 响铃 --------------------------------------------------------
+
+    /// 每帧 / tick 消费所有会话的响铃标志。
+    ///
+    /// `bell_enabled=true` 时状态栏以 Info 显示“🔔 响铃”，1 秒内节流合并；
+    /// `bell_enabled=false` 时只消费不显示；始终不发声。返回本 tick 是否显示了提示。
+    pub fn poll_bell(&mut self, now: Instant) -> bool {
+        let mut rang = false;
+        for rec in &mut self.sessions {
+            if rec.term.take_bell() {
+                rang = true;
+            }
+        }
+        if !rang || !self.bell_enabled {
+            return false;
+        }
+        let show = match self.bell_last_shown {
+            Some(last) => now.saturating_duration_since(last) >= Duration::from_secs(1),
+            None => true,
+        };
+        if show {
+            self.bell_last_shown = Some(now);
+            self.set_status("🔔 响铃", StatusKind::Info);
+            self.force_redraw = true;
+        }
+        show
     }
 
     /// 菜单打开时的鼠标处理。
@@ -3910,6 +4149,8 @@ impl App {
 
     /// 处理按键。
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        // 任意按键结束当前滚轮手势并应用累计批次（R12）。
+        self.interrupt_wheel();
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
@@ -11031,5 +11272,167 @@ mod tests {
         let actions = a.activate_menu_item(MenuKind::View, idx);
         assert!(actions.is_empty());
         assert!(a.search.active && a.search.editing);
+    }
+
+    // ---- R12 滚轮手势合并与响铃 -------------------------------------------
+
+    fn scroll_event(kind: MouseEventKind, col: u16, row: u16) -> MouseEvent {
+        MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE }
+    }
+
+    fn app_with_many_lines(count: usize) -> App {
+        let lines: Vec<String> = (0..count).map(|i| format!("line{i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let mut a = app_with_searchable_term(&refs);
+        a.layout.terminal = Rect::new(0, 0, 80, 20);
+        a
+    }
+
+    #[test]
+    fn wheel_gesture_merges_applies_lines_and_quiet_flush() {
+        let mut a = app_with_many_lines(200);
+        let t = Instant::now();
+        let up = scroll_event(MouseEventKind::ScrollUp, 5, 5);
+        for i in 0..3 {
+            let actions = a.handle_mouse_at(up, t + Duration::from_millis(i * 20));
+            assert!(matches!(actions.as_slice(), [Action::None]), "{actions:?}");
+        }
+        assert_eq!(a.sessions[0].term.display_offset(), 0, "静默窗口结束前不应应用");
+        assert!(!a.poll_wheel(t + Duration::from_millis(40 + 144)), "144ms 未到静默窗口");
+        assert_eq!(a.sessions[0].term.display_offset(), 0);
+        assert!(a.poll_wheel(t + Duration::from_millis(40 + 145)), "145ms 应应用累计批次");
+        assert_eq!(a.sessions[0].term.display_offset(), 9, "3 步 × 默认 3 行 = 9 行");
+
+        // 反向滚轮：立即结束旧手势并开启新手势，旧批次立即应用。
+        let t2 = t + Duration::from_millis(500);
+        let down = scroll_event(MouseEventKind::ScrollDown, 5, 5);
+        let actions = a.handle_mouse_at(down, t2);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(a.handle_mouse_at(up, t2 + Duration::from_millis(10)).len() == 1);
+        assert_eq!(a.sessions[0].term.display_offset(), 6, "反向立即应用旧的 1 步向下（-3 行）");
+        // 新手势（Up）在静默后应用。
+        assert!(a.poll_wheel(t2 + Duration::from_millis(10 + 145)));
+        assert_eq!(a.sessions[0].term.display_offset(), 9);
+    }
+
+    #[test]
+    fn wheel_keyboard_interrupt_and_batch_cap() {
+        let mut a = app_with_many_lines(200);
+        let t = Instant::now();
+        let up = scroll_event(MouseEventKind::ScrollUp, 5, 5);
+        a.handle_mouse_at(up, t);
+        a.handle_mouse_at(up, t + Duration::from_millis(10));
+        assert_eq!(a.sessions[0].term.display_offset(), 0);
+        // 任意按键立即结束手势并应用累计 2 步 × 3 行 = 6 行；随后 k 自身向上回滚 1 行。
+        a.handle_key(ch('k'));
+        assert_eq!(a.sessions[0].term.display_offset(), 7, "按键打断应先应用 6 行，再执行 k 的 1 行");
+        // 再向下滚回底部。
+        a.sessions[0].term.scroll_to_bottom();
+        assert_eq!(a.sessions[0].term.display_offset(), 0);
+
+        // 20 个滚轮事件合并后单批上限 12 步 → 12 × 3 = 36 行。
+        for i in 0..20 {
+            a.handle_mouse_at(up, t + Duration::from_millis(1000 + i));
+        }
+        assert!(a.poll_wheel(t + Duration::from_millis(1000 + 20 + 145)));
+        assert_eq!(a.sessions[0].term.display_offset(), 36, "单批上限 12 步");
+    }
+
+    #[test]
+    fn wheel_uses_configured_speed_and_invalid_values_fallback() {
+        let mut cfg = AppConfig::default();
+        cfg.general.wheel_scroll_lines = 5;
+        cfg.general.wheel_gesture_quiet_ms = 0;
+        let mut a = App::new(cfg, None);
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "127.0.0.1"));
+        let mut data = String::new();
+        for i in 0..100 {
+            data.push_str(&format!("l{i}\r\n"));
+        }
+        a.record_by_id_mut(id).unwrap().term.feed(data.as_bytes());
+        a.layout.terminal = Rect::new(0, 0, 80, 20);
+        let t = Instant::now();
+        a.handle_mouse_at(scroll_event(MouseEventKind::ScrollUp, 5, 5), t);
+        assert!(a.poll_wheel(t), "quiet=0 应立即输出");
+        assert_eq!(a.sessions[0].term.display_offset(), 5, "每步 5 行");
+
+        let mut bad = AppConfig::default();
+        bad.general.wheel_scroll_lines = 0;
+        bad.general.wheel_gesture_quiet_ms = 2000;
+        let a = App::new(bad, None);
+        assert_eq!(a.wheel_scroll_lines, 3, "非法值回退默认 3");
+        assert_eq!(a.wheel_gesture_quiet_ms, 145, "非法值回退默认 145");
+        let msg = a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(msg.contains("wheel_scroll_lines") && msg.contains("wheel_gesture_quiet_ms"), "{msg}");
+    }
+
+    #[test]
+    fn wheel_in_modal_moves_list_selection_and_sidebar_moves_selection() {
+        let mut a = app_with_many_lines(5);
+        a.modal = Some(Modal::Credentials(CredentialsModal {
+            title: "选择".into(),
+            items: vec![
+                CredentialItem { id: "a".into(), label: "A".into(), source: CredentialSource::Manual },
+                CredentialItem { id: "b".into(), label: "B".into(), source: CredentialSource::Manual },
+                CredentialItem { id: "c".into(), label: "C".into(), source: CredentialSource::Manual },
+            ],
+            selected: 0,
+            target: CredentialTarget::ShellPrompt { session: 1 },
+        }));
+        let t = Instant::now();
+        let down = scroll_event(MouseEventKind::ScrollDown, 30, 10);
+        a.handle_mouse_at(down, t);
+        a.handle_mouse_at(down, t + Duration::from_millis(10));
+        assert!(a.poll_wheel(t + Duration::from_millis(10 + 145)));
+        match a.modal.as_ref() {
+            Some(Modal::Credentials(c)) => assert_eq!(c.selected, 2, "滚轮向下移动弹窗列表选中项"),
+            other => panic!("{other:?}"),
+        }
+        a.modal = None;
+
+        // 侧栏滚轮：向下 2 步移动选中主机（与终端区域不重叠）。
+        a.layout.terminal = Rect::new(0, 0, 58, 20);
+        a.layout.sidebar = Some(Rect::new(60, 2, 20, 15));
+        let sb_down = scroll_event(MouseEventKind::ScrollDown, 70, 5);
+        let t2 = t + Duration::from_millis(500);
+        a.handle_mouse_at(sb_down, t2);
+        a.handle_mouse_at(sb_down, t2 + Duration::from_millis(10));
+        assert!(a.poll_wheel(t2 + Duration::from_millis(10 + 145)));
+        assert_eq!(a.selected_host, 1, "侧栏选中项应随滚轮下移");
+    }
+
+    #[test]
+    fn bell_poll_status_throttle_and_disabled_consumes_only() {
+        let t = Instant::now();
+        let mut a = app();
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "127.0.0.1"));
+        a.record_by_id_mut(id).unwrap().term.feed(b"hi\x07");
+        assert!(a.poll_bell(t), "首次响铃应显示提示");
+        let status = a.status.as_ref().expect("status");
+        assert_eq!(status.text, "🔔 响铃");
+        assert_eq!(status.kind, StatusKind::Info);
+        assert!(!a.record_by_id(id).unwrap().term.bell_pending(), "消费后应清除");
+
+        // 1 秒窗内再次响铃：只消费不重复显示，不覆盖其它状态。
+        a.set_status("其它消息", StatusKind::Success);
+        a.record_by_id_mut(id).unwrap().term.feed(b"\x07");
+        assert!(!a.poll_bell(t + Duration::from_millis(500)), "1 秒内节流合并");
+        assert_eq!(a.status.as_ref().unwrap().text, "其它消息", "节流期间不应覆盖状态");
+        assert!(!a.record_by_id(id).unwrap().term.bell_pending());
+
+        // 超过 1 秒后再次响铃可显示。
+        a.record_by_id_mut(id).unwrap().term.feed(b"\x07");
+        assert!(a.poll_bell(t + Duration::from_secs(1)));
+        assert_eq!(a.status.as_ref().unwrap().text, "🔔 响铃");
+
+        // bell_enabled=false：只消费不显示。
+        let mut cfg = AppConfig::default();
+        cfg.general.bell_enabled = false;
+        let mut b = App::new(cfg, None);
+        let bid = b.create_session_record(HostConfig::new("h1", "alpha", "127.0.0.1"));
+        b.record_by_id_mut(bid).unwrap().term.feed(b"\x07");
+        assert!(!b.poll_bell(t));
+        assert!(b.status.is_none(), "禁用响铃提示时不应写入状态栏");
+        assert!(!b.record_by_id(bid).unwrap().term.bell_pending(), "仍应消费清除 flag");
     }
 }

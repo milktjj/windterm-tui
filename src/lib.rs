@@ -2,6 +2,7 @@ pub mod app;
 pub mod clipboard;
 pub mod config;
 pub mod forward;
+pub mod input;
 pub mod keybind;
 pub mod keymap;
 pub mod keys;

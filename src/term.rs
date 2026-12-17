@@ -5,17 +5,60 @@
 //!
 //! 渲染使用 `Term::damage()` 做脏行优化：只有被标记为损坏的行才会重绘。
 
-use alacritty_terminal::event::VoidListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
-
-use crate::search::{SearchHighlight, SearchState};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+
+use crate::search::{SearchHighlight, SearchState};
+
+/// 终端响铃监听器（R12）。
+///
+/// 在 `alacritty_terminal::event::EventListener` 的 `send_event(Event::Bell)` 中置位
+/// 每会话独立的 `Arc<AtomicBool>`；不发声，由 App 每帧消费并更新状态栏。
+#[derive(Debug, Clone)]
+pub struct BellListener {
+    pub flag: Arc<AtomicBool>,
+}
+
+impl BellListener {
+    /// 使用给定共享标志创建监听器。
+    pub fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag }
+    }
+
+    /// 创建一对（监听器，标志）。
+    pub fn new_flag() -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Self { flag: flag.clone() }, flag)
+    }
+
+    /// 共享标志。
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+
+    /// 读取并清除置位（消费）。
+    pub fn take(&self) -> bool {
+        self.flag.swap(false, Ordering::SeqCst)
+    }
+}
+
+impl EventListener for BellListener {
+    fn send_event(&self, event: Event) {
+        if matches!(event, Event::Bell) {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 /// 简单的尺寸实现。
 #[derive(Debug, Clone, Copy)]
@@ -66,10 +109,12 @@ impl std::fmt::Debug for TerminalState {
 
 /// 终端状态。
 pub struct TerminalState {
-    term: Term<VoidListener>,
+    term: Term<BellListener>,
     processor: vte::ansi::Processor,
     cols: u16,
     rows: u16,
+    /// 每会话独立的响铃标志（由 [`BellListener`] 置位，App 消费）。
+    bell_flag: Arc<AtomicBool>,
     /// 鼠标拖选的起点（网格坐标）。
     selection_anchor: Option<Point>,
     /// 是否已经收到过远端输出（用于空终端时显示状态占位文字）。
@@ -82,19 +127,38 @@ impl TerminalState {
         let cols = cols.max(2);
         let rows = rows.max(1);
         let config = Config { scrolling_history: 10000, ..Config::default() };
-        let term = Term::new(
-            config,
-            &TermSize { columns: cols as usize, screen_lines: rows as usize },
-            VoidListener,
-        );
+        let (listener, bell_flag) = BellListener::new_flag();
+        let term =
+            Term::new(config, &TermSize { columns: cols as usize, screen_lines: rows as usize }, listener);
         Self {
             term,
             processor: vte::ansi::Processor::new(),
             cols,
             rows,
+            bell_flag,
             selection_anchor: None,
             received_output: false,
         }
+    }
+
+    /// 共享响铃标志（每会话独立）。
+    pub fn bell_flag(&self) -> Arc<AtomicBool> {
+        self.bell_flag.clone()
+    }
+
+    /// 响铃标志当前是否置位（不清除）。
+    pub fn bell_pending(&self) -> bool {
+        self.bell_flag.load(Ordering::SeqCst)
+    }
+
+    /// 消费并清除响铃标志（返回本次是否响过铃）。
+    pub fn take_bell(&self) -> bool {
+        self.bell_flag.swap(false, Ordering::SeqCst)
+    }
+
+    /// [`Self::take_bell`] 的别名。
+    pub fn consume_bell(&self) -> bool {
+        self.take_bell()
     }
 
     /// 当前终端模式。
@@ -715,5 +779,53 @@ mod tests {
         assert!(!t.mode().contains(TermMode::BRACKETED_PASTE));
         t.feed(b"\x1b[?2004h");
         assert!(t.mode().contains(TermMode::BRACKETED_PASTE));
+    }
+
+    // ---- R12 响铃 -------------------------------------------------------
+
+    #[test]
+    fn bell_listener_sets_flag_only_for_bell_event() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let listener = BellListener::new(flag.clone());
+        // 其它事件不置位。
+        listener.send_event(Event::Wakeup);
+        listener.send_event(Event::Title("x".into()));
+        assert!(!flag.load(Ordering::SeqCst));
+        listener.send_event(Event::Bell);
+        assert!(flag.load(Ordering::SeqCst), "Event::Bell 应置位");
+        assert!(listener.take(), "take 应返回并清除");
+        assert!(!flag.load(Ordering::SeqCst));
+        // 再次置位可重复消费。
+        listener.send_event(Event::Bell);
+        assert!(listener.take());
+        assert!(!listener.take());
+    }
+
+    #[test]
+    fn terminal_bell_flag_is_set_by_bel_byte_and_consumed() {
+        let mut t = TerminalState::new(20, 3);
+        assert!(!t.bell_pending());
+        t.feed(b"hello\x07world");
+        assert!(t.bell_pending(), "收到 BEL 字节后应置位");
+        assert!(t.take_bell(), "消费应返回 true");
+        assert!(!t.bell_pending(), "消费后应清除");
+        assert!(!t.consume_bell(), "已清除时再次消费返回 false");
+        // 多次 BEL 合并为一次置位，消费一次清除。
+        t.feed(b"\x07\x07");
+        assert!(t.consume_bell());
+        assert!(!t.consume_bell());
+    }
+
+    #[test]
+    fn bell_flags_are_independent_per_terminal() {
+        let mut a = TerminalState::new(10, 2);
+        let mut b = TerminalState::new(10, 2);
+        a.feed(b"\x07");
+        assert!(a.bell_pending());
+        assert!(!b.bell_pending(), "每会话铃标志相互独立");
+        b.feed(b"\x07");
+        assert!(a.take_bell());
+        assert!(b.bell_pending(), "消费 a 不应清除 b");
+        assert!(b.take_bell());
     }
 }
