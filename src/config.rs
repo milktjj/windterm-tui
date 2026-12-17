@@ -85,6 +85,12 @@ pub struct HostConfig {
     /// 跳板机主机 id（引用同一配置中的另一台主机；跳板机自身不得再配置跳板机）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_jump: Option<String>,
+    /// HTTP / SOCKS5 代理 URL（`http://host[:port]` / `socks5://host[:port]`，禁止 userinfo）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_url: String,
+    /// 代理认证在凭据库中的命名凭证 id（用户名/密码）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_auth_ref: Option<String>,
     /// 最近一次成功建立连接的 Unix 时间戳（秒）；0 表示从未连接。
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub last_connected_at: u64,
@@ -103,6 +109,8 @@ impl PartialEq for HostConfig {
             && self.credential_ref == other.credential_ref
             && self.note == other.note
             && self.proxy_jump == other.proxy_jump
+            && self.proxy_url == other.proxy_url
+            && self.proxy_auth_ref == other.proxy_auth_ref
     }
 }
 
@@ -143,6 +151,8 @@ impl HostConfig {
             credential_ref: None,
             note: None,
             proxy_jump: None,
+            proxy_url: String::new(),
+            proxy_auth_ref: None,
             last_connected_at: 0,
         }
     }
@@ -254,6 +264,12 @@ pub struct GeneralConfig {
         skip_serializing_if = "is_default_connect_timeout_secs"
     )]
     pub connect_timeout_secs: u64,
+    /// 全局默认代理 URL（主机未配置 `proxy_url` 时使用）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_proxy: String,
+    /// 全局默认代理认证凭证 id（主机 `proxy_auth_ref` 优先）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_proxy_auth_ref: Option<String>,
 }
 
 impl Default for GeneralConfig {
@@ -271,6 +287,8 @@ impl Default for GeneralConfig {
             keepalive_interval_secs: default_keepalive_interval_secs(),
             keepalive_max_misses: default_keepalive_max_misses(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            ssh_proxy: String::new(),
+            ssh_proxy_auth_ref: None,
         }
     }
 }
@@ -492,6 +510,36 @@ mod tests {
         assert_eq!(back, h);
         let other = HostConfig::new("h", "n", "host");
         assert_ne!(back, other);
+    }
+
+    #[test]
+    fn proxy_config_fields_roundtrip_and_equality() {
+        let mut h = HostConfig::new("h", "n", "host");
+        h.proxy_url = "http://127.0.0.1:8080".into();
+        h.proxy_auth_ref = Some("cred-proxy".into());
+        let text = toml::to_string_pretty(&h).unwrap();
+        assert!(text.contains("proxy_url = \"http://127.0.0.1:8080\""), "{text}");
+        assert!(text.contains("proxy_auth_ref = \"cred-proxy\""), "{text}");
+        let back: HostConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, h);
+        let other = HostConfig::new("h", "n", "host");
+        assert_ne!(back, other);
+        // 旧配置没有新字段时默认为空。
+        let old: HostConfig = toml::from_str("id=\"h\"\nport=22\nusername=\"u\"\n").unwrap();
+        assert!(old.proxy_url.is_empty());
+        assert!(old.proxy_auth_ref.is_none());
+
+        let g = GeneralConfig::default();
+        assert!(g.ssh_proxy.is_empty());
+        assert!(g.ssh_proxy_auth_ref.is_none());
+        let custom: GeneralConfig =
+            toml::from_str("ssh_proxy = \"socks5://proxy.local:1080\"\nssh_proxy_auth_ref = \"cred-g\"\n")
+                .unwrap();
+        assert_eq!(custom.ssh_proxy, "socks5://proxy.local:1080");
+        assert_eq!(custom.ssh_proxy_auth_ref.as_deref(), Some("cred-g"));
+        // 默认值不写出。
+        let default_text = toml::to_string_pretty(&GeneralConfig::default()).unwrap();
+        assert!(!default_text.contains("ssh_proxy"));
     }
 
     #[test]

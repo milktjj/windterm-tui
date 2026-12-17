@@ -488,6 +488,14 @@ async fn exec_action(
             }
             app.set_status("已取消凭据选择", StatusKind::Info);
         }
+        Action::SubmitProxyAuth { request, username, password } => {
+            // 代理认证仅保存在 SessionCreds 内存（不写配置），供本次会话/重试使用。
+            let answer = CredentialAnswer {
+                username: Some(username).filter(|u| !u.trim().is_empty()),
+                secret: Zeroizing::new(password),
+            };
+            app.apply_credential(CredentialTarget::ProtocolAuth { request }, Some(answer)).await;
+        }
         Action::SubmitTextInput { input, target } => {
             submit_text_input(app, input, target, app_tx, cfg_path).await;
         }
@@ -681,6 +689,11 @@ fn do_connect(
             return;
         }
     };
+    // 有跳板机时忽略目标 proxy_url，并在状态栏警告。
+    let ignored_target_proxy = jump_cfg.is_some() && !host_cfg.proxy_url.trim().is_empty();
+    if ignored_target_proxy {
+        log::warn!("使用跳板机时忽略目标主机的 proxy_url 设置");
+    }
     // 绑定凭证的用户名（非空时）优先于 host.username；私钥口令优先取绑定凭证里的。
     let host = app.prepare_host_for_connect(&host_cfg);
     let key_passphrase = app.key_passphrase_for_host(&host_cfg);
@@ -700,6 +713,9 @@ fn do_connect(
         }
     }
     let via = match app.record_by_id(session_id).and_then(|r| r.jump_host.as_ref()) {
+        Some(j) if ignored_target_proxy => {
+            format!("{}（经跳板机 {}；已忽略目标代理设置）", host.target(), j.display_name())
+        }
         Some(j) => format!("{}（经跳板机 {}）", host.target(), j.display_name()),
         None => host.target(),
     };
@@ -720,13 +736,18 @@ fn spawn_connect_task(
     ssh_tx: &mpsc::UnboundedSender<SshEvent>,
 ) {
     let known = app.config.known_hosts.get(&host.known_hosts_key()).cloned();
+    // 代理按跳选择：有 ProxyJump 时仅跳板机使用代理（跳板 host proxy_url > general.ssh_proxy），
+    // 目标 proxy_url 被忽略；无跳板机时目标 host proxy_url > general.ssh_proxy。
+    let target_proxy = if jump_host.is_some() { None } else { app.proxy_connect_plan(&host, &creds) };
     let jump = jump_host.map(|j| {
         let known_fingerprint = app.config.known_hosts.get(&j.known_hosts_key()).cloned();
+        let proxy = app.proxy_connect_plan(&j, &creds);
         ssh::JumpConnect {
             host: j,
             password: creds.jump_password.clone(),
             key_passphrase: creds.jump_key_passphrase.clone(),
             known_fingerprint,
+            proxy,
         }
     });
     let timeout_secs = app.config.general.connect_timeout_secs.max(1);
@@ -743,6 +764,7 @@ fn spawn_connect_task(
         password: creds.password.clone(),
         key_passphrase: creds.key_passphrase.clone(),
         jump,
+        proxy: target_proxy,
         cols: cols.max(20),
         rows: rows.max(5),
     };
@@ -1223,5 +1245,29 @@ mod tests {
         let saved = AppConfig::load(&cfg_path).unwrap();
         assert_eq!(saved.hosts.len(), app.hosts.len());
         assert!(saved.hosts.iter().any(|h| h.proxy_jump.as_deref() == Some(jump_id)));
+    }
+
+    #[tokio::test]
+    async fn do_connect_warns_when_target_proxy_url_is_ignored_with_jump() {
+        let mut cfg = AppConfig::default();
+        let mut jump = HostConfig::new("jump", "jumphost", "127.0.0.1");
+        jump.port = 1;
+        jump.username = "root".into();
+        let mut target = HostConfig::new("target", "target", "127.0.0.1");
+        target.port = 1;
+        target.username = "root".into();
+        target.proxy_jump = Some("jump".into());
+        target.proxy_url = "http://127.0.0.1:9999".into();
+        cfg.hosts.push(target);
+        cfg.hosts.push(jump);
+        let mut app = App::new(cfg, None);
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        do_connect(&mut app, "target", None, &tx);
+        let status = app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(status.contains("忽略") && status.contains("代理"), "{status}");
+        let rec = app.sessions.first().expect("应创建会话记录");
+        assert!(rec.jump_host.is_some(), "应保存跳板机快照");
+        let id = rec.id;
+        app.remove_session_record(id);
     }
 }

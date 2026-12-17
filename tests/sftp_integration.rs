@@ -30,6 +30,7 @@ async fn sftp_upload_download_mkdir_rename_remove() {
         password: None,
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };
@@ -104,6 +105,7 @@ async fn sftp_hidden_files_toggle() {
         password: None,
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };

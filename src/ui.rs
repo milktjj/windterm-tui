@@ -875,6 +875,52 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             (" 选择跳板机 ".to_string(), lines)
         }
+        Modal::ProxyAuth(p) => {
+            let mut lines = vec![
+                Line::from(Span::styled(p.request.host_label.clone(), Style::default().fg(Color::Cyan))),
+                Line::from(""),
+            ];
+            for (i, (label, value)) in [
+                ("用户名", p.username.clone()),
+                (
+                    "密码",
+                    if p.password.is_empty() {
+                        "（空）".to_string()
+                    } else {
+                        "*".repeat(p.password.chars().count())
+                    },
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let marker = if i == p.field { "▶ " } else { "  " };
+                let style = if i == p.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{label:<8}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(value.clone(), style),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &p.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Tab/↑/↓ 切换字段  Enter 提交  Esc 取消（仅本次会话使用，不保存）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 代理认证 ".to_string(), lines)
+        }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
@@ -1024,6 +1070,14 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                         break;
                     }
                     rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::ProxyAuth(_) => {
+                for i in 0..2u16 {
+                    let y = inner.y + 2 + i;
+                    if y < inner.y + content_height {
+                        rows.push((Rect::new(inner.x, y, inner.width, 1), i as usize));
+                    }
                 }
             }
             _ => {}

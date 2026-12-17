@@ -47,7 +47,9 @@ fn req_via_jump(target: HostConfig, jump: HostConfig, known_jump: Option<String>
             password: None,
             key_passphrase: None,
             known_fingerprint: known_jump,
+            proxy: None,
         }),
+        proxy: None,
         cols: 80,
         rows: 24,
     }

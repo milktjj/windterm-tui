@@ -6,6 +6,7 @@ pub mod keymap;
 pub mod keys;
 pub mod menu;
 pub mod prompt;
+pub mod proxy;
 pub mod session;
 pub mod sftp;
 pub mod ssh;

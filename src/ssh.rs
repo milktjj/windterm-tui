@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zeroize::Zeroizing;
 
 use crate::config::{AuthKind, HostConfig};
+use crate::proxy::{self, ProxyAuth, ProxyError};
 use crate::session::SessionId;
 
 /// 连接跳/角色。
@@ -703,6 +704,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
 
 // ---- 连接请求与会话 --------------------------------------------------------
 
+/// 某一跳的代理连接计划（App 侧已按 host proxy_url > general.ssh_proxy 选好 URL 并解析凭证引用）。
+#[derive(Clone)]
+pub struct ProxyConnect {
+    /// 代理 URL（`http://` / `socks5://` / `socks5h://`；含 userinfo 时连接阶段报配置错误）。
+    pub url: String,
+    /// 是否配置了 `proxy_auth_ref`（配置后只使用命名凭证，不再交互提示）。
+    pub auth_ref_configured: bool,
+    /// 从 `proxy_auth_ref` 解析出的凭据。
+    pub vault_auth: Option<ProxyAuth>,
+    /// 本次会话（SessionCreds）中已有的交互代理凭据。
+    pub session_auth: Option<ProxyAuth>,
+    /// `proxy_auth_ref` 校验失败时的中文错误（不含秘密）。
+    pub auth_error: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConnect")
+            .field("url", &"<redacted>")
+            .field("auth_ref_configured", &self.auth_ref_configured)
+            .field("vault_auth", &self.vault_auth)
+            .field("session_auth", &self.session_auth)
+            .field("auth_error", &self.auth_error)
+            .finish()
+    }
+}
+
 /// 跳板机连接参数（阶段 1：单跳）。
 #[derive(Clone)]
 pub struct JumpConnect {
@@ -710,6 +738,8 @@ pub struct JumpConnect {
     pub password: Option<Zeroizing<String>>,
     pub key_passphrase: Option<Zeroizing<String>>,
     pub known_fingerprint: Option<String>,
+    /// 跳板机这一跳使用的代理（R14）。
+    pub proxy: Option<ProxyConnect>,
 }
 
 impl std::fmt::Debug for JumpConnect {
@@ -719,6 +749,7 @@ impl std::fmt::Debug for JumpConnect {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("key_passphrase", &self.key_passphrase.as_ref().map(|_| "***"))
             .field("known_fingerprint", &self.known_fingerprint)
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -733,6 +764,8 @@ pub struct ConnectRequest {
     pub key_passphrase: Option<Zeroizing<String>>,
     /// 跳板机（可选）。
     pub jump: Option<JumpConnect>,
+    /// 直连目标这一跳使用的代理（有跳板机时忽略为 None）。
+    pub proxy: Option<ProxyConnect>,
     /// 初始终端尺寸。
     pub cols: u16,
     pub rows: u16,
@@ -745,6 +778,7 @@ impl std::fmt::Debug for ConnectRequest {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("key_passphrase", &self.key_passphrase.as_ref().map(|_| "***"))
             .field("jump", &self.jump)
+            .field("proxy", &self.proxy)
             .field("cols", &self.cols)
             .field("rows", &self.rows)
             .finish()
@@ -960,9 +994,10 @@ fn credential_host_label(role: Role, host: &HostConfig) -> String {
     }
 }
 
-async fn request_credential(
+async fn request_credential_raw(
     ctx: &StreamConnectCtx,
-    host: &HostConfig,
+    role: Role,
+    host_label: String,
     kind: CredentialKind,
     username_hint: Option<String>,
 ) -> Result<Option<CredentialAnswer>, SshFailure> {
@@ -971,8 +1006,8 @@ async fn request_credential(
         request_id: next_credential_request_id(),
         session_id: ctx.session_id,
         attempt: ctx.attempt,
-        role: ctx.role,
-        host_label: credential_host_label(ctx.role, host),
+        role,
+        host_label,
         kind,
         username_hint,
         reply: tx,
@@ -986,6 +1021,79 @@ async fn request_credential(
         res = rx => match res {
             Ok(answer) => Ok(answer),
             Err(_) => Err(SshFailure::Cancelled),
+        }
+    }
+}
+
+async fn request_credential(
+    ctx: &StreamConnectCtx,
+    host: &HostConfig,
+    kind: CredentialKind,
+    username_hint: Option<String>,
+) -> Result<Option<CredentialAnswer>, SshFailure> {
+    request_credential_raw(ctx, ctx.role, credential_host_label(ctx.role, host), kind, username_hint).await
+}
+
+/// 建立某一跳的 TCP 流：直连，或经 HTTP / SOCKS5 代理握手（含最多 1 次交互代理认证重试）。
+async fn dial_tcp_hop(
+    ctx: &StreamConnectCtx,
+    host: &HostConfig,
+    proxy: Option<&ProxyConnect>,
+) -> Result<TcpStream, SshFailure> {
+    let Some(proxy) = proxy else {
+        return connect_direct(host, ctx.connect_timeout, &ctx.cancel).await;
+    };
+    let parsed = proxy::parse_proxy_url(&proxy.url).map_err(|e| SshFailure::Proxy(e.to_string()))?;
+    if proxy.auth_ref_configured {
+        if let Some(err) = proxy.auth_error.as_ref() {
+            return Err(SshFailure::Proxy(err.clone()));
+        }
+        if proxy.vault_auth.is_none() {
+            return Err(SshFailure::Proxy("代理凭证无效或不含密码".to_string()));
+        }
+    }
+    let mut auth =
+        if proxy.auth_ref_configured { proxy.vault_auth.clone() } else { proxy.session_auth.clone() };
+    let mut retried = false;
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(SshFailure::Cancelled),
+            res = tokio::time::timeout(
+                ctx.connect_timeout,
+                proxy::connect_via_proxy(&parsed, &host.host, host.port, auth.as_ref()),
+            ) => res,
+        };
+        match result {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(ProxyError::AuthRequired(msg))) => {
+                if proxy.auth_ref_configured || retried {
+                    return Err(SshFailure::Proxy(msg));
+                }
+                let hint = auth
+                    .as_ref()
+                    .map(|a| a.username.clone())
+                    .or_else(|| (!host.username.trim().is_empty()).then(|| host.username.clone()));
+                let label = format!("代理 {}", parsed.display_addr());
+                let answer =
+                    request_credential_raw(ctx, Role::Proxy, label, CredentialKind::ProxyPassword, hint)
+                        .await?;
+                let Some(answer) = answer else {
+                    return Err(SshFailure::Proxy("代理认证已取消".to_string()));
+                };
+                if answer.secret.is_empty() {
+                    return Err(SshFailure::Proxy("代理认证未提供密码".to_string()));
+                }
+                let username = answer
+                    .username
+                    .filter(|u| !u.trim().is_empty())
+                    .or_else(|| auth.as_ref().map(|a| a.username.clone()))
+                    .unwrap_or_default();
+                auth = Some(ProxyAuth { username, password: answer.secret });
+                retried = true;
+            }
+            Ok(Err(ProxyError::Config(msg) | ProxyError::Failed(msg))) => return Err(SshFailure::Proxy(msg)),
+            Err(_) => return Err(SshFailure::Timeout { phase: "代理连接/握手".into() }),
         }
     }
 }
@@ -1347,8 +1455,7 @@ pub async fn connect_with_options(
             if jump.host.proxy_jump.as_deref().is_some_and(|p| !p.trim().is_empty()) {
                 return Err(SshFailure::Other("跳板机自身不能再配置跳板机（不支持多跳）".into()));
             }
-            // 先连接跳板机（同一连接核心，认证提示 role=Jump）。
-            let jump_stream = connect_direct(&jump.host, opts.connect_timeout, &cancel).await?;
+            // 先连接跳板机（同一连接核心，认证提示 role=Jump；支持 R14 代理）。
             let jump_shared = Arc::new(StdMutex::new(HostKeyState {
                 expected: jump.known_fingerprint.clone(),
                 presented: None,
@@ -1378,6 +1485,7 @@ pub async fn connect_with_options(
                 key_passphrase: jump.key_passphrase.clone(),
                 connect_timeout: opts.connect_timeout,
             };
+            let jump_stream = dial_tcp_hop(&jump_ctx, &jump.host, jump.proxy.as_ref()).await?;
             let jump_inner =
                 establish_handle(jump_stream, &jump.host, jump_handler, config.clone(), &jump_ctx).await?;
             let jump_handle = Arc::new(Mutex::new(jump_inner));
@@ -1401,8 +1509,9 @@ pub async fn connect_with_options(
             armed.store(true, Ordering::SeqCst);
             Ok::<SshSession, SshFailure>(session)
         } else {
-            // TCP 直连（带连接超时与取消）。
-            let tcp = connect_direct(&host, opts.connect_timeout, &cancel).await?;
+            // TCP 直连或经代理（带连接超时与取消；有跳板机时忽略目标代理设置）。
+            let ctx = make_target_ctx(shared.clone());
+            let tcp = dial_tcp_hop(&ctx, &host, req.proxy.as_ref()).await?;
             let handler = ClientHandler::new(
                 shared.clone(),
                 opts.session_id,
@@ -1413,7 +1522,6 @@ pub async fn connect_with_options(
                 terminator.clone(),
                 armed.clone(),
             );
-            let ctx = make_target_ctx(shared.clone());
             let session = connect_over_stream(tcp, &host, handler, config, ctx).await?;
             armed.store(true, Ordering::SeqCst);
             Ok::<SshSession, SshFailure>(session)
@@ -1567,6 +1675,7 @@ mod tests {
             password: None,
             key_passphrase: None,
             jump: None,
+            proxy: None,
             cols: 80,
             rows: 24,
         }

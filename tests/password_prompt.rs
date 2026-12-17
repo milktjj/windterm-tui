@@ -41,6 +41,7 @@ async fn password_authentication_succeeds_with_correct_password() {
         password: Some(Zeroizing::new(user.password.clone())),
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };
@@ -65,6 +66,7 @@ async fn password_authentication_fails_with_wrong_password() {
         password: Some(Zeroizing::new("definitely-wrong".to_string())),
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };
@@ -87,6 +89,7 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
         password: None,
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };
@@ -225,6 +228,7 @@ async fn bound_named_credential_authenticates_with_credential_username_and_passw
         password: None,
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };
@@ -327,6 +331,7 @@ async fn legacy_host_id_credential_still_authenticates_with_host_username() {
         password: None,
         key_passphrase: None,
         jump: None,
+        proxy: None,
         cols: 80,
         rows: 24,
     };

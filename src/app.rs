@@ -21,10 +21,11 @@ use crate::keybind::{parse_specs, KeySpec};
 use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
+use crate::proxy::ProxyAuth;
 use crate::session::{SessionId, SessionRecord, SessionState};
 use crate::sftp::{SftpClient, SftpEntry, SftpResult};
 use crate::ssh::{
-    CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, Role, SshFailure,
+    CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, ProxyConnect, Role, SshFailure,
 };
 use crate::vault::{Credential, Vault};
 
@@ -196,6 +197,8 @@ pub struct HostEditorModal {
     pub credential_name: Option<String>,
     /// 当前选择的跳板机显示名（仅用于展示，不影响保存）。
     pub jump_name: Option<String>,
+    /// 当前选择的代理凭证显示名（仅用于展示，不影响保存）。
+    pub proxy_credential_name: Option<String>,
 }
 
 impl HostEditorModal {
@@ -214,6 +217,8 @@ impl HostEditorModal {
                 key_passphrase_ref: None,
                 credential_ref: None,
                 proxy_jump: None,
+                proxy_url: String::new(),
+                proxy_auth_ref: None,
                 last_connected_at: 0,
             },
             field: 0,
@@ -222,6 +227,7 @@ impl HostEditorModal {
             error: None,
             credential_name: None,
             jump_name: None,
+            proxy_credential_name: None,
         }
     }
 
@@ -235,6 +241,7 @@ impl HostEditorModal {
             error: None,
             credential_name,
             jump_name: None,
+            proxy_credential_name: None,
         }
     }
 
@@ -252,6 +259,14 @@ impl HostEditorModal {
         match self.draft.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => "（无）".to_string(),
             Some(id) => self.jump_name.clone().unwrap_or_else(|| id.to_string()),
+        }
+    }
+
+    /// 代理凭证字段的展示值：未设置显示「（无 / 需要时交互输入）」。
+    pub fn proxy_credential_display(&self) -> String {
+        match self.draft.proxy_auth_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => "（无 / 需要时交互输入）".to_string(),
+            Some(id) => self.proxy_credential_name.clone().unwrap_or_else(|| id.to_string()),
         }
     }
 }
@@ -404,6 +419,8 @@ pub struct CredentialChooserModal {
     pub host_editor: Box<HostEditorModal>,
     pub items: Vec<CredentialChooserItem>,
     pub selected: usize,
+    /// 是否用于选择代理认证凭证（写入 draft.proxy_auth_ref 而非 credential_ref）。
+    pub proxy_mode: bool,
 }
 
 /// 主机编辑器里的跳板机选择项。
@@ -439,6 +456,10 @@ pub struct HostDraft {
     pub credential_ref: Option<String>,
     /// 跳板机主机 id（同配置内引用）。
     pub proxy_jump: Option<String>,
+    /// 代理 URL（http:// / socks5://，禁止 userinfo）。
+    pub proxy_url: String,
+    /// 代理认证凭证 id。
+    pub proxy_auth_ref: Option<String>,
     /// 最近成功连接时间（编辑保存时保留）。
     pub last_connected_at: u64,
 }
@@ -458,6 +479,8 @@ impl HostDraft {
             key_passphrase_ref: h.key_passphrase_ref.clone(),
             credential_ref: h.credential_ref.clone(),
             proxy_jump: h.proxy_jump.clone(),
+            proxy_url: h.proxy_url.clone(),
+            proxy_auth_ref: h.proxy_auth_ref.clone(),
             last_connected_at: h.last_connected_at,
         }
     }
@@ -480,6 +503,9 @@ impl HostDraft {
             if !self.id.trim().is_empty() && jump_id == self.id {
                 return Err("跳板机不能引用自身（循环）".to_string());
             }
+        }
+        if !self.proxy_url.trim().is_empty() {
+            crate::proxy::parse_proxy_url(&self.proxy_url).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -510,18 +536,40 @@ impl HostDraft {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            proxy_url: self.proxy_url.trim().to_string(),
+            proxy_auth_ref: self
+                .proxy_auth_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             last_connected_at: self.last_connected_at,
         }
     }
 }
 
 /// 字段名列表（用于渲染与导航）。
-pub const HOST_FIELDS: [&str; 9] =
-    ["名称", "主机", "端口", "用户名", "认证方式", "私钥路径", "备注", "凭证", "跳板机"];
+pub const HOST_FIELDS: [&str; 11] = [
+    "名称",
+    "主机",
+    "端口",
+    "用户名",
+    "认证方式",
+    "私钥路径",
+    "备注",
+    "凭证",
+    "跳板机",
+    "代理 URL",
+    "代理凭证",
+];
 /// 主机编辑器「凭证」字段下标。
 pub const HOST_CREDENTIAL_FIELD: usize = 7;
 /// 主机编辑器「跳板机」字段下标。
 pub const HOST_JUMP_FIELD: usize = 8;
+/// 主机编辑器「代理 URL」字段下标。
+pub const HOST_PROXY_URL_FIELD: usize = 9;
+/// 主机编辑器「代理凭证」字段下标。
+pub const HOST_PROXY_CRED_FIELD: usize = 10;
 
 /// 文本输入框的目标。
 #[derive(Debug)]
@@ -570,8 +618,20 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
+/// 代理认证输入框（同时输入用户名 + 密码；只用于本次会话/重试，不保存配置）。
+#[derive(Debug)]
+pub struct ProxyAuthModal {
+    pub request: CredentialRequest,
+    pub username: String,
+    pub password: String,
+    /// 当前字段：0 用户名、1 密码。
+    pub field: usize,
+    pub error: Option<String>,
+}
+
 /// 模态框。
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Modal {
     MasterPassword(MasterPasswordModal),
     Credentials(CredentialsModal),
@@ -580,6 +640,7 @@ pub enum Modal {
     CredentialEditor(CredentialEditorModal),
     CredentialChooser(CredentialChooserModal),
     JumpChooser(JumpChooserModal),
+    ProxyAuth(ProxyAuthModal),
     Confirm(ConfirmModal),
     TextInput(TextInputModal),
     Help,
@@ -972,6 +1033,7 @@ impl App {
                 },
                 _ => None,
             },
+            Some(Modal::ProxyAuth(p)) => Some(p.request.session_id),
             _ => None,
         };
         if target_session == Some(session_id) {
@@ -1338,10 +1400,13 @@ impl App {
         if host.name.trim().is_empty() {
             host.name = host.host.clone();
         }
-        // 校验跳板机引用（不存在 / 自引用 / 多跳 / 循环）。
-        validate_proxy_jump(&self.hosts, &host).inspect_err(|msg| {
+        // 校验跳板机引用（不存在 / 自引用 / 多跳 / 循环）与代理凭证引用。
+        if let Err(msg) =
+            validate_proxy_jump(&self.hosts, &host).and_then(|()| self.validate_proxy_auth_ref(&host))
+        {
             self.set_status(msg.clone(), StatusKind::Error);
-        })?;
+            return Err(msg);
+        }
         let idx = if is_new {
             host.id = generate_host_id(&self.hosts);
             self.hosts.push(host);
@@ -1416,14 +1481,91 @@ impl App {
         out
     }
 
-    /// 引用某凭证的主机数量（`credential_ref` 或旧式 `key_passphrase_ref`）。
-    pub fn credential_ref_count(&self, id: &str) -> usize {
+    /// 引用某凭证的主机数量（`credential_ref` / `key_passphrase_ref` / `proxy_auth_ref`）。
+    pub fn credential_host_ref_count(&self, id: &str) -> usize {
         self.hosts
             .iter()
             .filter(|h| {
-                h.credential_ref.as_deref() == Some(id) || h.key_passphrase_ref.as_deref() == Some(id)
+                h.credential_ref.as_deref() == Some(id)
+                    || h.key_passphrase_ref.as_deref() == Some(id)
+                    || h.proxy_auth_ref.as_deref() == Some(id)
             })
             .count()
+    }
+
+    /// 通用配置引用某凭证的次数（`general.ssh_proxy_auth_ref`）。
+    pub fn credential_general_ref_count(&self, id: &str) -> usize {
+        usize::from(self.config.general.ssh_proxy_auth_ref.as_deref() == Some(id))
+    }
+
+    /// 引用某凭证的总数（主机 + 通用代理）。
+    pub fn credential_ref_count(&self, id: &str) -> usize {
+        self.credential_host_ref_count(id) + self.credential_general_ref_count(id)
+    }
+
+    /// 删除被引用凭证时的中文阻止提示。
+    pub fn credential_delete_blocked_message(&self, id: &str) -> Option<String> {
+        let host_refs = self.credential_host_ref_count(id);
+        let general_refs = self.credential_general_ref_count(id);
+        let total = host_refs + general_refs;
+        if total == 0 {
+            return None;
+        }
+        if general_refs == 0 {
+            Some(format!("该凭证被 {host_refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）"))
+        } else {
+            Some(format!(
+                "该凭证被引用 {total} 处（主机 {host_refs}、通用代理 {general_refs}），无法删除（请先解除主机/通用代理凭证绑定）"
+            ))
+        }
+    }
+
+    /// 为某一跳构造代理连接计划：该跳 `proxy_url` 优先，其次 `general.ssh_proxy`；
+    /// 凭证引用该跳 `proxy_auth_ref` 优先，其次 `general.ssh_proxy_auth_ref`；都没有时使用
+    /// SessionCreds 中的交互缓存。没有任何代理 URL 时返回 `None`。
+    pub fn proxy_connect_plan(
+        &self,
+        hop_host: &HostConfig,
+        creds: &crate::session::SessionCreds,
+    ) -> Option<ProxyConnect> {
+        let url = if !hop_host.proxy_url.trim().is_empty() {
+            hop_host.proxy_url.trim()
+        } else {
+            self.config.general.ssh_proxy.trim()
+        };
+        if url.is_empty() {
+            return None;
+        }
+        let auth_ref =
+            hop_host.proxy_auth_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+                self.config.general.ssh_proxy_auth_ref.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            });
+        let mut auth_ref_configured = false;
+        let mut vault_auth = None;
+        let mut auth_error = None;
+        if let Some(rid) = auth_ref {
+            auth_ref_configured = true;
+            match &self.vault {
+                None => auth_error = Some("未启用凭据库，无法读取代理认证凭证".to_string()),
+                Some(vault) => match vault.get(rid) {
+                    None => auth_error = Some(format!("代理认证凭证 “{rid}” 不存在")),
+                    Some(cred) => match cred.password.as_deref().filter(|p| !p.is_empty()) {
+                        None => auth_error = Some(format!("代理认证凭证 “{}” 没有密码", cred.name)),
+                        Some(pw) => {
+                            vault_auth = Some(ProxyAuth {
+                                username: cred.username.trim().to_string(),
+                                password: zeroize::Zeroizing::new(pw.to_string()),
+                            });
+                        }
+                    },
+                },
+            }
+        }
+        let session_auth = creds.proxy_password.as_ref().filter(|p| !p.is_empty()).map(|pw| ProxyAuth {
+            username: creds.proxy_user.clone().unwrap_or_default(),
+            password: pw.clone(),
+        });
+        Some(ProxyConnect { url: url.to_string(), auth_ref_configured, vault_auth, session_auth, auth_error })
     }
 
     /// 凭证管理列表行（从凭据库与主机引用实时计算）。
@@ -1664,9 +1806,7 @@ impl App {
 
     /// 删除凭证（被主机引用时阻止并返回中文错误）。
     pub fn delete_credential(&mut self, id: &str) -> Result<(), String> {
-        let refs = self.credential_ref_count(id);
-        if refs > 0 {
-            let msg = format!("该凭证被 {refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）");
+        if let Some(msg) = self.credential_delete_blocked_message(id) {
             if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
                 m.error = Some(msg.clone());
                 m.delete_target = None;
@@ -1771,7 +1911,24 @@ impl App {
             // 新主机尚未分配 id；跳板机引用不可能指向自己。
             host.id = "\u{0}new-host".to_string();
         }
-        validate_proxy_jump(&self.hosts, &host)
+        validate_proxy_jump(&self.hosts, &host)?;
+        self.validate_proxy_auth_ref(&host)
+    }
+
+    /// 校验主机 `proxy_auth_ref` 在已启用凭据库时存在且密码非空。
+    fn validate_proxy_auth_ref(&self, host: &HostConfig) -> Result<(), String> {
+        if let Some(rid) = host.proxy_auth_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(vault) = &self.vault {
+                match vault.get(rid) {
+                    None => return Err(format!("代理认证凭证 “{rid}” 不存在")),
+                    Some(cred) if cred.password.as_deref().is_none_or(|p| p.is_empty()) => {
+                        return Err(format!("代理认证凭证 “{}” 没有密码", cred.name));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 打开主机编辑器的跳板机选择列表（“无” + 已有主机）。
@@ -1865,6 +2022,7 @@ impl App {
             host_editor: Box::new(editor),
             items,
             selected,
+            proxy_mode: false,
         }));
         self.force_redraw = true;
     }
@@ -1876,6 +2034,29 @@ impl App {
             return;
         };
         let mut editor = *chooser.host_editor;
+        if chooser.proxy_mode {
+            match item.choice {
+                CredentialChoice::Use(id) => {
+                    let cred = self.vault.as_ref().and_then(|v| v.get(&id)).cloned();
+                    editor.draft.proxy_auth_ref = Some(id);
+                    editor.proxy_credential_name = cred.map(|c| c.name);
+                    editor.error = None;
+                    self.modal = Some(Modal::HostEditor(editor));
+                }
+                CredentialChoice::None => {
+                    editor.draft.proxy_auth_ref = None;
+                    editor.proxy_credential_name = None;
+                    editor.error = None;
+                    self.modal = Some(Modal::HostEditor(editor));
+                }
+                CredentialChoice::New => {
+                    editor.error = Some("请先在凭证管理中新建代理凭证".to_string());
+                    self.modal = Some(Modal::HostEditor(editor));
+                }
+            }
+            self.force_redraw = true;
+            return;
+        }
         match item.choice {
             CredentialChoice::Use(id) => {
                 let cred = self.vault.as_ref().and_then(|v| v.get(&id)).cloned();
@@ -1918,6 +2099,47 @@ impl App {
                 self.modal = Some(Modal::HostEditor(editor));
             }
         }
+        self.force_redraw = true;
+    }
+
+    /// 打开主机编辑器的代理认证凭证选择列表（仅有密码的凭证 + 不使用）。
+    pub fn open_proxy_credential_chooser(&mut self, mut editor: HostEditorModal) {
+        let mut items = Vec::new();
+        let mut selected = 0usize;
+        if let Some(vault) = &self.vault {
+            let bound = editor.draft.proxy_auth_ref.clone();
+            for (idx, (id, cred)) in vault.list().into_iter().enumerate() {
+                if cred.password.as_deref().is_none_or(|p| p.is_empty()) {
+                    continue;
+                }
+                if bound.as_deref() == Some(id.as_str()) {
+                    selected = items.len();
+                    let _ = idx;
+                }
+                items.push(CredentialChooserItem {
+                    label: format!("{}（代理认证）", cred.display_label()),
+                    choice: CredentialChoice::Use(id),
+                });
+            }
+        }
+        let none_idx = items.len();
+        items.push(CredentialChooserItem {
+            label: "不使用（需要时交互输入用户名+密码）".to_string(),
+            choice: CredentialChoice::None,
+        });
+        if editor.draft.proxy_auth_ref.is_none() || selected == 0 {
+            // 未绑定或未找到绑定时默认选中“不使用”。
+            if editor.draft.proxy_auth_ref.as_deref().is_none() {
+                selected = none_idx;
+            }
+        }
+        editor.editing = false;
+        self.modal = Some(Modal::CredentialChooser(CredentialChooserModal {
+            host_editor: Box::new(editor),
+            items,
+            selected,
+            proxy_mode: true,
+        }));
         self.force_redraw = true;
     }
 
@@ -2392,6 +2614,11 @@ impl App {
                         h.field = idx;
                         h.editing = false;
                         self.open_jump_chooser(h);
+                    } else if idx == HOST_PROXY_CRED_FIELD {
+                        // 点击「代理凭证」字段：直接打开代理凭证选择列表。
+                        h.field = idx;
+                        h.editing = false;
+                        self.open_proxy_credential_chooser(h);
                     } else if idx < HOST_FIELDS.len() {
                         // 单击字段行：切换选中字段并结束文本编辑（按 Enter 再进入编辑）。
                         h.field = idx;
@@ -2419,11 +2646,8 @@ impl App {
                         }
                         ModalButton::Delete => {
                             if let Some(row) = m.entries.get(m.selected).cloned() {
-                                let refs = self.credential_ref_count(&row.id);
-                                if refs > 0 {
-                                    m.error = Some(format!(
-                                        "该凭证被 {refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）"
-                                    ));
+                                if let Some(msg) = self.credential_delete_blocked_message(&row.id) {
+                                    m.error = Some(msg);
                                 } else {
                                     m.error = None;
                                     m.delete_target = Some(row.id);
@@ -2521,6 +2745,38 @@ impl App {
                     self.activate_jump_chooser_item(c, idx);
                 } else {
                     self.modal = Some(Modal::JumpChooser(c));
+                }
+            }
+            Modal::ProxyAuth(mut p) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            if p.username.trim().is_empty() || p.password.is_empty() {
+                                p.error = Some("请输入代理用户名和密码".to_string());
+                                self.modal = Some(Modal::ProxyAuth(p));
+                            } else {
+                                actions.push(Action::SubmitProxyAuth {
+                                    request: p.request,
+                                    username: p.username.trim().to_string(),
+                                    password: p.password,
+                                });
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {
+                            actions.push(Action::CancelCredential {
+                                target: CredentialTarget::ProtocolAuth { request: p.request },
+                            });
+                        }
+                        _ => {
+                            self.modal = Some(Modal::ProxyAuth(p));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    p.field = idx.min(1);
+                    p.error = None;
+                    self.modal = Some(Modal::ProxyAuth(p));
+                } else {
+                    self.modal = Some(Modal::ProxyAuth(p));
                 }
             }
             Modal::TextInput(t) => match button {
@@ -3306,6 +3562,9 @@ impl App {
                             } else if h.field == HOST_JUMP_FIELD {
                                 // 跳板机字段：打开跳板机选择列表（已有主机 / 无）。
                                 self.open_jump_chooser(h);
+                            } else if h.field == HOST_PROXY_CRED_FIELD {
+                                // 代理凭证字段：打开代理凭证选择列表。
+                                self.open_proxy_credential_chooser(h);
                             } else {
                                 h.editing = true;
                                 h.error = None;
@@ -3392,11 +3651,8 @@ impl App {
                         }
                         KeyCode::Char('d') => {
                             if let Some(row) = m.entries.get(m.selected).cloned() {
-                                let refs = self.credential_ref_count(&row.id);
-                                if refs > 0 {
-                                    m.error = Some(format!(
-                                        "该凭证被 {refs} 台主机引用，无法删除（请先修改这些主机的凭证绑定）"
-                                    ));
+                                if let Some(msg) = self.credential_delete_blocked_message(&row.id) {
+                                    m.error = Some(msg);
                                 } else {
                                     m.error = None;
                                     m.delete_target = Some(row.id);
@@ -3537,6 +3793,59 @@ impl App {
                     self.modal = Some(Modal::JumpChooser(c));
                 }
             },
+            Modal::ProxyAuth(mut p) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                match key.code {
+                    KeyCode::Esc => {
+                        actions.push(Action::CancelCredential {
+                            target: CredentialTarget::ProtocolAuth { request: p.request },
+                        });
+                    }
+                    KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                        p.field = (p.field + 1) % 2;
+                        p.error = None;
+                        self.modal = Some(Modal::ProxyAuth(p));
+                    }
+                    KeyCode::Backspace => {
+                        if p.field == 0 {
+                            p.username.pop();
+                        } else {
+                            p.password.pop();
+                        }
+                        p.error = None;
+                        self.modal = Some(Modal::ProxyAuth(p));
+                    }
+                    KeyCode::Enter => {
+                        if p.field == 0 {
+                            p.field = 1;
+                            p.error = None;
+                            self.modal = Some(Modal::ProxyAuth(p));
+                        } else if p.username.trim().is_empty() || p.password.is_empty() {
+                            p.error = Some("请输入代理用户名和密码".to_string());
+                            self.modal = Some(Modal::ProxyAuth(p));
+                        } else {
+                            actions.push(Action::SubmitProxyAuth {
+                                request: p.request,
+                                username: p.username.trim().to_string(),
+                                password: p.password,
+                            });
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !blocked => {
+                        if p.field == 0 {
+                            p.username.push(c);
+                        } else {
+                            p.password.push(c);
+                        }
+                        p.error = None;
+                        self.modal = Some(Modal::ProxyAuth(p));
+                    }
+                    _ => {
+                        self.modal = Some(Modal::ProxyAuth(p));
+                    }
+                }
+            }
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
@@ -3741,6 +4050,10 @@ impl App {
             request.answer(None);
             return;
         }
+        if request.role == Role::Proxy {
+            self.open_proxy_auth_modal(request);
+            return;
+        }
         let title = if request.role == Role::Jump {
             match request.kind {
                 CredentialKind::KeyPassphrase => format!("选择私钥口令（{}）", request.host_label),
@@ -3754,6 +4067,23 @@ impl App {
             }
         };
         self.open_credential_picker(CredentialTarget::ProtocolAuth { request }, &title);
+    }
+
+    /// 打开代理认证输入框（用户名 + 密码；不保存配置，仅用于本次会话/重试）。
+    pub fn open_proxy_auth_modal(&mut self, request: CredentialRequest) {
+        let username = request.username_hint.clone().unwrap_or_default();
+        let field = if username.trim().is_empty() { 0 } else { 1 };
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::ProxyAuth(ProxyAuthModal {
+            request,
+            username,
+            password: String::new(),
+            field,
+            error: None,
+        }));
+        self.force_redraw = true;
     }
 
     /// 打开凭据选择弹窗。
@@ -4031,6 +4361,7 @@ impl HostEditorModal {
             3 => &mut self.draft.username,
             5 => &mut self.draft.private_key_path,
             6 => &mut self.draft.note,
+            HOST_PROXY_URL_FIELD => &mut self.draft.proxy_url,
             _ => &mut self.draft.name,
         }
     }
@@ -4047,6 +4378,8 @@ impl HostEditorModal {
             6 => self.draft.note.clone(),
             HOST_CREDENTIAL_FIELD => self.credential_display(),
             HOST_JUMP_FIELD => self.jump_display(),
+            HOST_PROXY_URL_FIELD => self.draft.proxy_url.clone(),
+            HOST_PROXY_CRED_FIELD => self.proxy_credential_display(),
             _ => String::new(),
         }
     }
@@ -4063,6 +4396,8 @@ impl HostEditorModal {
             6 => self.draft.note.clone(),
             HOST_CREDENTIAL_FIELD => self.credential_display(),
             HOST_JUMP_FIELD => self.jump_display(),
+            HOST_PROXY_URL_FIELD => self.draft.proxy_url.clone(),
+            HOST_PROXY_CRED_FIELD => self.proxy_credential_display(),
             _ => String::new(),
         }
     }
@@ -4140,6 +4475,12 @@ pub enum Action {
     /// 取消凭据选择。
     CancelCredential {
         target: CredentialTarget,
+    },
+    /// 提交代理用户名 + 密码（内存保存到 SessionCreds，不写配置）。
+    SubmitProxyAuth {
+        request: CredentialRequest,
+        username: String,
+        password: String,
     },
     /// 提交文本输入。
     SubmitTextInput {
@@ -4720,6 +5061,7 @@ mod tests {
             error: None,
             credential_name: None,
             jump_name: None,
+            proxy_credential_name: None,
         };
         // 字段 5 = 私钥路径，字段 6 = 备注。
         m.field = 5;
@@ -5702,6 +6044,8 @@ mod tests {
             key_passphrase_ref: None,
             credential_ref: None,
             proxy_jump: None,
+            proxy_url: String::new(),
+            proxy_auth_ref: None,
             last_connected_at: 0,
         };
         assert!(d.validate().unwrap_err().contains("用户名"));
@@ -6709,5 +7053,291 @@ mod tests {
         let rec = a.record_by_id(id).unwrap();
         assert_eq!(rec.creds.jump_password.as_ref().map(|s| s.as_str()), Some("jump-pw"));
         assert!(rec.creds.password.is_none(), "跳板密码不应写入目标密码字段");
+    }
+
+    #[test]
+    fn host_draft_roundtrip_and_userinfo_validation_for_proxy() {
+        let mut h = HostConfig::new("id", "name", "host");
+        h.username = "u".into();
+        h.proxy_url = "socks5://127.0.0.1:1080".into();
+        h.proxy_auth_ref = Some("cred-p".into());
+        let draft = HostDraft::from_host(&h);
+        assert_eq!(draft.proxy_url, "socks5://127.0.0.1:1080");
+        assert_eq!(draft.proxy_auth_ref.as_deref(), Some("cred-p"));
+        assert_eq!(draft.to_host(), h);
+
+        let mut bad = draft.clone();
+        bad.proxy_url = "http://user:TOPSECRET@proxy.local:8080".into();
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("userinfo") || err.contains("用户名"), "{err}");
+        assert!(!err.contains("TOPSECRET"), "校验错误不得回显敏感原文：{err}");
+    }
+
+    #[test]
+    fn proxy_auth_modal_enters_username_password_and_stores_only_in_session_creds() {
+        let mut a = app();
+        a.hosts[0].username = "root".into();
+        let id = a.create_session_record(a.hosts[0].clone());
+        // 无用户名提示 → 从字段 0 开始输入用户名，再切到密码字段。
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.enqueue_credential_request(CredentialRequest {
+            request_id: 1,
+            session_id: id,
+            attempt: 1,
+            role: Role::Proxy,
+            host_label: "代理 127.0.0.1:8080".into(),
+            kind: CredentialKind::ProxyPassword,
+            username_hint: None,
+            reply: tx,
+        });
+        match a.modal.as_ref() {
+            Some(Modal::ProxyAuth(p)) => {
+                assert_eq!(p.field, 0);
+                assert!(p.request.host_label.contains("代理"));
+            }
+            other => panic!("应弹出代理认证输入框：{other:?}"),
+        }
+        for c in "pxuser".chars() {
+            a.handle_key(ch(c));
+        }
+        // Tab 切到密码字段。
+        a.handle_key(key(KeyCode::Tab));
+        match a.modal.as_ref() {
+            Some(Modal::ProxyAuth(p)) => assert_eq!(p.field, 1),
+            other => panic!("{other:?}"),
+        }
+        for c in "pxpass".chars() {
+            a.handle_key(ch(c));
+        }
+        // 密码字段按 Enter 提交（表单校验：空用户名/密码拒绝）。
+        let actions = a.handle_key(key(KeyCode::Enter));
+        let (request, user, pass) = match actions.as_slice() {
+            [Action::SubmitProxyAuth { request, username, password }] => {
+                let user = username.clone();
+                let pass = password.clone();
+                let target = CredentialTarget::ProtocolAuth {
+                    request: CredentialRequest {
+                        request_id: request.request_id,
+                        session_id: request.session_id,
+                        attempt: request.attempt,
+                        role: request.role,
+                        host_label: request.host_label.clone(),
+                        kind: request.kind,
+                        username_hint: request.username_hint.clone(),
+                        reply: tokio::sync::oneshot::channel().0,
+                    },
+                };
+                drop(target);
+                (request.request_id, user, pass)
+            }
+            other => panic!("期望 SubmitProxyAuth：{other:?}"),
+        };
+        assert_eq!((request, user.as_str(), pass.as_str()), (1, "pxuser", "pxpass"));
+    }
+
+    #[tokio::test]
+    async fn proxy_auth_modal_cancel_replies_none_and_submit_stores_session_creds() {
+        let mut a = app();
+        let id = a.create_session_record(a.hosts[0].clone());
+        // 取消：Esc 产生 CancelCredential，请求收到 None。
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.enqueue_credential_request(CredentialRequest {
+            request_id: 2,
+            session_id: id,
+            attempt: 1,
+            role: Role::Proxy,
+            host_label: "代理 p:80".into(),
+            kind: CredentialKind::ProxyPassword,
+            username_hint: Some("hint".into()),
+            reply: tx,
+        });
+        let actions = a.handle_key(key(KeyCode::Esc));
+        match actions.into_iter().next() {
+            Some(Action::CancelCredential { target: CredentialTarget::ProtocolAuth { request } }) => {
+                request.answer(None);
+            }
+            other => panic!("期望 CancelCredential：{other:?}"),
+        }
+        assert!(matches!(rx.try_recv(), Ok(None)), "取消后连接任务应收到 None");
+
+        // 提交：apply_credential 写入 SessionCreds（不写 password 字段，也不保存到配置）。
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.enqueue_credential_request(CredentialRequest {
+            request_id: 3,
+            session_id: id,
+            attempt: 1,
+            role: Role::Proxy,
+            host_label: "代理 p:80".into(),
+            kind: CredentialKind::ProxyPassword,
+            username_hint: Some("hint".into()),
+            reply: tx,
+        });
+        let target = match a.modal.take() {
+            Some(Modal::ProxyAuth(p)) => CredentialTarget::ProtocolAuth { request: p.request },
+            other => panic!("{other:?}"),
+        };
+        a.apply_credential(
+            target,
+            Some(CredentialAnswer {
+                username: Some("px".into()),
+                secret: zeroize::Zeroizing::new("pw".into()),
+            }),
+        )
+        .await;
+        let rec = a.record_by_id(id).unwrap();
+        assert_eq!(rec.creds.proxy_user.as_deref(), Some("px"));
+        assert_eq!(rec.creds.proxy_password.as_ref().map(|s| s.as_str()), Some("pw"));
+        assert!(rec.creds.password.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Some(_))));
+        let dbg = format!("{rec:?}");
+        assert!(!dbg.contains("pw"), "Debug 不得泄露代理密码：{dbg}");
+    }
+
+    #[test]
+    fn proxy_plan_priority_auth_ref_and_session_creds() {
+        use crate::vault::{Credential, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut v = Vault::create(&vpath, "master").unwrap();
+        v.set("cred-g", Credential::with_password("通用代理", "gu", "gpw"));
+        v.set("cred-h", Credential::with_password("主机代理", "hu", "hpw"));
+        v.set("cred-nopw", Credential::named("无密码", "nu"));
+        v.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.general.ssh_proxy = "socks5://global.proxy:1080".into();
+        cfg.general.ssh_proxy_auth_ref = Some("cred-g".into());
+        let mut host = HostConfig::new("h1", "alpha", "10.0.0.1");
+        host.username = "root".into();
+        cfg.hosts.push(host.clone());
+        let mut a = App::new(cfg, Some(vault));
+
+        let creds = crate::session::SessionCreds::default();
+        // 1) 主机未配 proxy_url → 用 general.ssh_proxy；auth_ref 回退到 general。
+        let plan = a.proxy_connect_plan(&host, &creds).expect("应生成代理计划");
+        assert_eq!(plan.url, "socks5://global.proxy:1080");
+        assert!(plan.auth_ref_configured);
+        let va = plan.vault_auth.as_ref().expect("应解析通用代理凭证");
+        assert_eq!(va.username, "gu");
+        assert_eq!(va.password.as_str(), "gpw");
+        assert!(plan.auth_error.is_none());
+
+        // 2) 主机 proxy_url 与 proxy_auth_ref 优先于通用配置。
+        host.proxy_url = "http://host.proxy:8080".into();
+        host.proxy_auth_ref = Some("cred-h".into());
+        let plan = a.proxy_connect_plan(&host, &creds).unwrap();
+        assert_eq!(plan.url, "http://host.proxy:8080");
+        let va = plan.vault_auth.as_ref().unwrap();
+        assert_eq!((va.username.as_str(), va.password.as_str()), ("hu", "hpw"));
+
+        // 3) 引用缺失 / 无密码 → 结构化 auth_error（中文，不泄露秘密）。
+        host.proxy_auth_ref = Some("missing".into());
+        let plan = a.proxy_connect_plan(&host, &creds).unwrap();
+        assert!(plan.auth_error.as_deref().unwrap_or("").contains("不存在"));
+        assert!(plan.vault_auth.is_none());
+        host.proxy_auth_ref = Some("cred-nopw".into());
+        let plan = a.proxy_connect_plan(&host, &creds).unwrap();
+        assert!(plan.auth_error.as_deref().unwrap_or("").contains("没有密码"));
+
+        // 4) 未配置 ref 时使用 SessionCreds 中已交互保存的凭据，不标记 auth_ref。
+        host.proxy_auth_ref = None;
+        a.config.general.ssh_proxy_auth_ref = None;
+        let creds2 = crate::session::SessionCreds {
+            proxy_user: Some("su".into()),
+            proxy_password: Some(zeroize::Zeroizing::new("spw".into())),
+            ..Default::default()
+        };
+        let plan = a.proxy_connect_plan(&host, &creds2).unwrap();
+        assert!(!plan.auth_ref_configured);
+        let sa = plan.session_auth.as_ref().unwrap();
+        assert_eq!((sa.username.as_str(), sa.password.as_str()), ("su", "spw"));
+
+        // 5) 没有任何代理 URL → None。
+        a.config.general.ssh_proxy.clear();
+        host.proxy_url.clear();
+        assert!(a.proxy_connect_plan(&host, &creds).is_none());
+    }
+
+    #[test]
+    fn proxy_auth_ref_counts_toward_ref_count_and_blocks_delete() {
+        use crate::vault::{Credential, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut v = Vault::create(&vpath, "master").unwrap();
+        v.set("cred-p", Credential::with_password("代理", "pu", "ppw"));
+        v.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.general.ssh_proxy_auth_ref = Some("cred-p".into());
+        let mut h1 = HostConfig::new("h1", "a", "1.1.1.1");
+        h1.credential_ref = Some("cred-p".into());
+        let mut h2 = HostConfig::new("h2", "b", "2.2.2.2");
+        h2.proxy_auth_ref = Some("cred-p".into());
+        cfg.hosts.push(h1);
+        cfg.hosts.push(h2);
+        let mut a = App::new(cfg, Some(vault));
+        assert_eq!(a.credential_host_ref_count("cred-p"), 2);
+        assert_eq!(a.credential_general_ref_count("cred-p"), 1);
+        assert_eq!(a.credential_ref_count("cred-p"), 3);
+        a.open_credential_manager();
+        match a.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert_eq!(m.entries[0].ref_count, 3, "凭证管理应展示含代理引用的总数");
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = a.delete_credential("cred-p").unwrap_err();
+        assert!(err.contains("3 处") && err.contains("通用代理"), "{err}");
+        a.config.general.ssh_proxy_auth_ref = None;
+        assert_eq!(a.credential_ref_count("cred-p"), 2);
+        let err = a.delete_credential("cred-p").unwrap_err();
+        assert!(err.contains("2 台主机引用"), "{err}");
+        a.hosts[1].proxy_auth_ref = None;
+        assert_eq!(a.credential_ref_count("cred-p"), 1);
+        a.hosts[0].credential_ref = None;
+        assert_eq!(a.credential_ref_count("cred-p"), 0);
+        a.delete_credential("cred-p").unwrap();
+    }
+
+    #[test]
+    fn host_editor_proxy_credential_chooser_sets_proxy_auth_ref() {
+        use crate::vault::{Credential, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut v = Vault::create(&vpath, "master").unwrap();
+        v.set("cred-p", Credential::with_password("代理", "pu", "ppw"));
+        v.set("cred-nopw", Credential::named("无密码", "nu"));
+        v.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let mut a = App::new(cfg, Some(vault));
+        let host = HostConfig::new("new", "web", "10.0.0.9");
+        let mut m = HostEditorModal::for_existing(&host, None);
+        m.field = HOST_PROXY_CRED_FIELD;
+        a.modal = Some(Modal::HostEditor(m));
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::CredentialChooser(c)) => {
+                assert!(c.proxy_mode);
+                assert_eq!(c.items.len(), 2, "只列出有密码的凭证 + 不使用");
+                assert!(c.items[0].label.contains("代理"));
+            }
+            other => panic!("期望代理凭证选择框：{other:?}"),
+        }
+        // 默认选中“不使用”，向上移动到第一条有密码凭证。
+        let _ = a.handle_key(key(KeyCode::Up));
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert_eq!(h.draft.proxy_auth_ref.as_deref(), Some("cred-p"));
+                assert_eq!(h.proxy_credential_name.as_deref(), Some("代理"));
+                assert_eq!(h.field_value_at(HOST_PROXY_CRED_FIELD), "代理");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -11,8 +11,8 @@ use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use windterm_tui::app::{
     Action, App, ConfirmAction, ConfirmModal, CredentialItem, CredentialSource, CredentialTarget,
-    CredentialsModal, Focus, HostDraft, HostEditorModal, Modal, ModalButton, SftpPanel, StatusKind,
-    TextInputModal, TextTarget,
+    CredentialsModal, Focus, HostDraft, HostEditorModal, Modal, ModalButton, ProxyAuthModal, SftpPanel,
+    StatusKind, TextInputModal, TextTarget,
 };
 use windterm_tui::clipboard::{ClipboardBackend, ClipboardError};
 use windterm_tui::config::{AppConfig, HostConfig};
@@ -648,9 +648,10 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         error: None,
         credential_name: None,
         jump_name: None,
+        proxy_credential_name: None,
     }));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 9, "9 个字段行都应可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 11, "11 个字段行都应可点");
     let field_user = row_rect(&app, 3);
     let actions = click_rect(&mut app, field_user);
     assert!(actions.is_empty());
@@ -684,6 +685,7 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         error: None,
         credential_name: None,
         jump_name: None,
+        proxy_credential_name: None,
     }));
     let _ = render(&mut app, 100, 24);
     let cancel = button_rect(&app, ModalButton::Cancel);
@@ -1069,7 +1071,7 @@ fn host_editor_credential_row_click_opens_chooser_and_mouse_selects() {
     let host = HostConfig::new("new", "web", "10.0.0.9");
     app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&host, None)));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 9, "9 个字段行可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 11, "11 个字段行可点");
     let cred_row = row_rect(&app, 7);
     let actions = click_rect(&mut app, cred_row);
     assert!(actions.is_empty());
@@ -1310,4 +1312,83 @@ fn host_editor_jump_row_click_opens_chooser_and_mouse_selects() {
         }
         other => panic!("点击跳板机行应回到主机编辑器：{other:?}"),
     }
+}
+
+#[test]
+fn proxy_auth_modal_masks_password_and_buttons_work() {
+    let mut app = app_with_hosts();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    app.modal = Some(Modal::ProxyAuth(ProxyAuthModal {
+        request: CredentialRequest {
+            request_id: 1,
+            session_id: 1,
+            attempt: 1,
+            role: Role::Proxy,
+            host_label: "代理 127.0.0.1:8080".into(),
+            kind: CredentialKind::ProxyPassword,
+            username_hint: Some("pxuser".into()),
+            reply: tx,
+        },
+        username: "pxuser".into(),
+        password: "pxpass".into(),
+        field: 1,
+        error: None,
+    }));
+    let buf = render(&mut app, 100, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("代理认证"), "{text}");
+    assert!(text.contains("127.0.0.1:8080"), "{text}");
+    assert!(text.contains("pxuser"), "{text}");
+    assert!(text.contains("******"), "密码应掩码显示：{text}");
+    assert!(!text.contains("pxpass"), "不得显示明文密码：{text}");
+    // 点击用户名字段行选中字段 0。
+    let user_row = row_rect(&app, 0);
+    let actions = click_rect(&mut app, user_row);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::ProxyAuth(p)) => assert_eq!(p.field, 0),
+        other => panic!("{other:?}"),
+    }
+    // 点击确定提交。
+    let _ = render(&mut app, 100, 24);
+    let ok = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, ok);
+    match actions.as_slice() {
+        [Action::SubmitProxyAuth { username, password, .. }] => {
+            assert_eq!(username, "pxuser");
+            assert_eq!(password, "pxpass");
+        }
+        other => panic!("期望 SubmitProxyAuth：{other:?}"),
+    }
+    assert!(app.modal.is_none());
+
+    // 取消按钮应答 None。
+    let (tx, mut rx2) = tokio::sync::oneshot::channel();
+    app.modal = Some(Modal::ProxyAuth(ProxyAuthModal {
+        request: CredentialRequest {
+            request_id: 2,
+            session_id: 1,
+            attempt: 1,
+            role: Role::Proxy,
+            host_label: "代理 p:80".into(),
+            kind: CredentialKind::ProxyPassword,
+            username_hint: None,
+            reply: tx,
+        },
+        username: String::new(),
+        password: String::new(),
+        field: 0,
+        error: None,
+    }));
+    let _ = render(&mut app, 100, 24);
+    let cancel = button_rect(&app, ModalButton::Cancel);
+    let actions = click_rect(&mut app, cancel);
+    match actions.into_iter().next() {
+        Some(Action::CancelCredential { target: CredentialTarget::ProtocolAuth { request } }) => {
+            request.answer(None);
+        }
+        other => panic!("期望 CancelCredential：{other:?}"),
+    }
+    assert!(matches!(rx2.try_recv(), Ok(None)));
+    let _ = rx.try_recv();
 }
