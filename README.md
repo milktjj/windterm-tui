@@ -10,7 +10,9 @@
 * **主机组织（R13）**：分组、标签、收藏置顶、`manual/name/recent` 排序与 `group:` / `tag:` / `is:fav` 过滤语法；
 * **自定义按键与快捷命令片段（R8）**：`config.toml` 的 `[keybindings]` 覆盖命令模式 intent，`[[snippets]]` 一键发送常用命令；
 * **凭据与配置维护（R7）**：主机密钥变更确认并信任重连、修改主密码、空闲自动锁定、WTEX1 加密导出/导入与多文件原子回滚；
-* **WindTerm 会话导入逻辑（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，绝不导入/解密密码或口令（CLI 子命令在阶段 5 R9 接入）。
+* **WindTerm 导入（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，绝不导入/解密密码或口令；`wtui import windterm <dir-or-file> [--dry-run]` 只写主机、按 host+port+user 去重并输出摘要（含「请绑定 wtui 凭证」提示）。
+* **CLI 非交互模式（R9）**：`wtui hosts list / exec / cp / forward / import windterm`，全局选项 `--config / --vault / --no-vault / --verbose / --password-stdin / --proxy <url>` 可置于子命令前后；明确退出码契约与延迟解锁凭据库。
+* **macOS 手工验证清单（R15）**：见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（macOS 真机待验证，不阻塞 Linux 自动验收）。
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -94,6 +96,12 @@ cargo build                 # 调试版：target/debug/wtui
 | `--vault <PATH>` | 指定凭据库；默认 `<配置根目录>/vault.bin` |
 | `--no-vault` | 不使用凭据库，也不提示主密码（只能私钥认证或手动输入密码） |
 | `--verbose` | 打开日志（输出到 stderr） |
+| `--password-stdin` | 仅 CLI 子命令：从标准输入第一行读取主密码（仅用于解锁凭据库；不接受 argv 明文密码） |
+| `--proxy <URL>` | 仅 CLI 子命令：直接拨号那一跳使用的代理 URL（`http://` / `socks5://` / `socks5h://`；含 `@`/userinfo 直接报错 125） |
+
+以上 `--config --vault --no-vault --verbose --password-stdin --proxy` 均为全局选项，在 CLI 子命令前后均可使用
+（如 `wtui --config x hosts list` 与 `wtui hosts list --config x`）。不带子命令时运行 TUI（见后续章节）；
+带子命令时运行非交互 CLI（见 §2.5）。
 
 ---
 
@@ -261,7 +269,7 @@ send_newline = true          # 默认 true；远端开启 bracketed paste 时 pa
   再失败报代理错误不循环。代理认证来源优先级：主机 `proxy_auth_ref` > `general.ssh_proxy_auth_ref`；
   配置了 ref 但凭证缺失/无密码时直接报中文错误，不会弹出交互框。代理 URL 与认证秘密不进入日志/错误/状态栏/配置。
 * **代理与跳板组合**：仅跳板机那一跳可按“主机 proxy_url > general.ssh_proxy > 直连”使用代理；目标经跳板机的
-  direct-tcpip 通道连接，不使用目标的 `proxy_url`，若目标配置了代理会在状态栏提示已忽略。`--proxy` CLI 选项留到 R9。
+  direct-tcpip 通道连接，不使用目标的 `proxy_url`，若目标配置了代理会在状态栏提示已忽略。CLI 的 `--proxy <url>` 选项覆盖直接拨号的那一跳（优先级 `--proxy` > 该跳主机 `proxy_url` > `general.ssh_proxy` > 直连），详见 §2.5。
 
 #### 端口转发规则（`forwards.toml`）
 
@@ -288,7 +296,7 @@ auto_start = false      # 该主机会话 Connected 时自动启动
 
 * **Local（`-L`）**：监听 `bind_addr:bind_port`，每个本地连接通过 `direct-tcpip` 通道连 `target_host:target_port` 并双向复制；每连接独立任务，停止时立即取消监听并断开连接。
 * **Dynamic（`-D`）**：同上 + 内置 **SOCKS5 服务端，仅支持无认证方法 `0x00`**。greeting 未包含 `0x00` 时回 `0xFF` 并关闭；`CONNECT` 支持 IPv4 / 域名 / IPv6，经 `direct-tcpip` 转发；`BIND` / `UDP ASSOCIATE` 等回 `0x07`（不支持的命令），不支持的地址类型回 `0x08`，连接失败按原因回 `0x01`–`0x05` 等失败码。
-* **Remote（`-R`）**：向远端请求 `tcpip-forward(bind_addr, bind_port)`；固定端口成功返回 0，端口 0 由远端分配并记录实际端口（规则文件校验仍要求 `1..=65535`，端口 0 仅引擎/后续 CLI 使用）。`ClientHandler` 在 `server_channel_open_forwarded_tcpip` 中按当前 `session_id + 监听端口 + 地址` 查注册表：匹配则接受通道并连接到客户端侧 `target_host:target_port`，无匹配则拒绝（`AdministrativelyProhibited`）。停止时 `cancel_tcpip_forward` 并移除注册项。
+* **Remote（`-R`）**：向远端请求 `tcpip-forward(bind_addr, bind_port)`；固定端口成功返回 0，端口 0 由远端分配并记录实际端口（规则文件校验仍要求 `1..=65535`，端口 0 由引擎与 CLI `forward -R` 支持、由远端分配）。`ClientHandler` 在 `server_channel_open_forwarded_tcpip` 中按当前 `session_id + 监听端口 + 地址` 查注册表：匹配则接受通道并连接到客户端侧 `target_host:target_port`，无匹配则拒绝（`AdministrativelyProhibited`）。停止时 `cancel_tcpip_forward` 并移除注册项。
   * 地址匹配：`connected_port` 必须等于监听端口；`connected_address` 为空串、`0.0.0.0` 或 `::` 视为通配，其余进行**精确字符串比较**（`127.0.0.1` 与 `localhost` **不互认**）。
 * **规则绑定会话**：启动时选择“当前活动且 Connected 且匹配 `host_id` 的会话”，否则该 `host_id` 的第一条 Connected 会话；没有已连接会话时状态栏提示“请先连接主机（…）”。
 * **生命周期**：同一规则同一时刻只允许一个实例；会话断开（`X`/网络断开/重连带延迟）、关闭（`w`）或退出程序时自动停止关联规则（退出时 best-effort `cancel_tcpip_forward`）；重连（自动重连或手动 `R`）后新会话 Connected 时，自动重启 `auto_start` 规则或重连前正在运行的规则，端口占用/启动失败时规则置错误态并显示中文原因。启动失败（端口占用、远端拒绝）保持非运行态并显示错误原因。
@@ -439,6 +447,104 @@ auto_start = false      # 该主机会话 Connected 时自动启动
     主机按 id 新增或覆盖并清理悬空的 `credential_ref`/`key_passphrase_ref`/`proxy_auth_ref`；无效/循环/缺失的 `proxy_jump` 清理并报告；
     `proxy_url` 重新校验（含 userinfo 直接拒绝导入该主机）；转发按规则 id 合并，引用不存在 `host_id` 的规则跳过并报告；
     `known_hosts` 冲突以导入值覆盖并计数；`[keybindings]` 与 `[[snippets]]` 整体替换；general 逐字段覆盖并报告安全相关字段变化。
+
+---
+
+## 2.5 CLI 非交互模式（R9）
+
+不给出子命令时 `wtui` 保持现有 TUI 行为不变；给出以下子命令之一时进入非交互模式（不启动 crossterm / 事件循环，无 TTY 不会挂起等待秘密输入）。
+全局选项 `--config --vault --no-vault --verbose --password-stdin --proxy <url>` 可置于子命令前后。
+
+### 2.5.1 子命令
+
+#### `wtui hosts list`
+
+每行一台主机，制表符分隔：`id<TAB>name<TAB>host:port<TAB>user<TAB>认证方式`（认证方式为 `密码` / `私钥` / `私钥/密码`）。
+**不解锁凭据库**（无需主密码，`WTUI_MASTER_PASSWORD` 设置错误也不影响），不输出任何秘密；成功退出码 0，配置读取/校验错误 125。
+
+#### `wtui exec <host> [--timeout <secs>] [--request-pty] [--identity <path>] [--] <command...>`
+
+* `<host>` 依次匹配主机 `id`、唯一 `name` 或 `host` 地址；找不到或匹配到多台时报错 125。
+* `command...` 各参数以**单个空格**拼接为一条远端命令字符串。**引号不会自动保留**：需要 shell 语法或引号时，
+  请把整条命令作为单个参数传入，例如 `wtui exec web -- "bash -lc 'cd /tmp && ls -l'"`。
+* 默认**不申请 PTY**：远端 `Data` 写 stdout，`ExtendedData`（`ext=1` 为 stderr；其他 `ext` 同样写入 stderr 并注明）写 stderr；
+  远端 `ExitStatus` 原样作为退出码透传（0..=255）。
+* `--request-pty`：申请 PTY（80×24），远端把 stderr 合并到 stdout 输出。
+* 收到远端 `ExitSignal` 时映射为 `128+signal`（已知信号名：HUP=1、INT=2、QUIT=3、ILL=4、ABRT=6、FPE=8、KILL=9、USR1=10、
+  SEGV=11、PIPE=13、ALRM=14、TERM=15，以及 USR2/CHLD/CONT/STOP/TSTP/WINCH/SYS 等常见 `Custom` 名称）；
+  未知信号名或通道关闭时没有任何退出状态 → 255。
+* `--timeout <secs>`：覆盖连接与远端执行的总超时，超时退出码 124（本地错误 stderr 以 `wtui: ` 开头）。
+* `--identity <path>`：覆盖目标主机私钥路径并优先尝试密钥认证（原认证为密码时仍可在密钥失败后回退绑定密码）。
+* 连接 / 认证 / 用法 / 配置错误退出码 125；stderr 本地错误统一前缀 `wtui: `（中文说明）。
+
+#### `wtui cp [--force] <host>:<remote> <local>` / `wtui cp [--force] <local> <host>:<remote>`
+
+* 复用 SFTP/传输引擎：临时文件原子替换（远端 `posix_rename` 优先/备份回退；本地同目录临时文件 + rename）、
+  目录递归（不跟随符号链接、深度上限 32）、32 KiB 分块。
+* 文件目标为精确路径；若远端/本地目标是已存在目录或以 `/` 结尾则放入该目录（按源 basename）。
+  目录源复制到不存在的目标目录时，目标目录成为复制根；复制到已存在目录时在其下创建源目录名（与 `scp -r`/`cp -r` 习惯一致）。
+* 进度（`wtui: 上传/下载 文件 ...%`）与完成/错误信息都写 **stderr**；stdout 不输出内容。
+* 目标已存在且未指定 `--force` → 退出码 125 且不改动目标；`--force` 时通过原子临时文件覆盖，不残留 `.wtui-*` 临时/备份文件。
+* 相对远端路径相对远端家目录解析；连接/认证/SFTP 错误退出码 125。
+
+#### `wtui forward <host> -L [bind:]port:target_host:target_port` / `-D [bind:]port` / `-R [bind:]port:target_host:target_port`
+
+* 复用 `forward.rs` 引擎；前台运行，stderr 打印监听状态（本地/动态 SOCKS5/远端，含实际绑定端口）。
+* `bind` 省略时默认 `127.0.0.1`；`-L`/`-D` 绑定端口需为 1–65535；`-R` 允许 `port=0` 由远端分配并打印实际端口。
+* 收到 Ctrl+C（`tokio::signal::ctrl_c`）后停止本地监听并 best-effort 调用 `cancel_tcpip_forward`，
+  等待任务有界（3 秒超时）退出，退出码 0。
+* 连接/认证/启动/绑定/参数错误退出码 125；绑定失败时错误信息含占用/绑定原因。
+
+#### `wtui import windterm <dir-or-file> [--dry-run]`
+
+* 接受 WindTerm 会话目录（解析 `<dir>/profiles/*/terminal/user.sessions`，也支持 `<dir>/user.sessions`）或直接文件路径；
+  容错解析与 16 MiB 输入上限复用 `src/windterm.rs`。
+* **只导入主机**（name/host/port/user/认证方式/私钥路径），**不导入或解密任何密码/口令/加密字段**；
+  检测到敏感字段仅计数并输出「请绑定 wtui 凭证」提示，警告/摘要/配置中不含敏感原文。
+* 按 host+port+user 去重（不覆盖已有主机，新主机 id 形如 `windterm-<纳秒>-<序号>`）；`--dry-run` 只打印摘要不写盘；
+  非 dry-run 且有新增时原子保存配置（0600）；配置读取/校验错误 125。
+* 不需要解锁凭据库。
+
+### 2.5.2 凭据与解锁契约（§7.6）
+
+* **延迟解锁**：只有真正需要主机绑定凭据（`credential_ref` / `key_passphrase_ref` / 代理 `proxy_auth_ref` 或 `general.ssh_proxy_auth_ref`）的
+  `exec` / `cp` / `forward` 才解锁 `vault.bin`；`hosts list` 与 `import windterm` 完全不解锁。
+* **主密码来源优先级**：
+  1. 环境变量 `WTUI_MASTER_PASSWORD`；
+  2. `--password-stdin`：从标准输入读取**第一行**（仅用于主密码，后续行忽略）；
+  3. TTY 关闭回显交互提示（提示写 stderr）；
+  4. 均不可用（无 TTY 且未设置前两者）→ 错误退出码 125，不挂起。
+  绝不接受 argv 明文密码。`--no-vault` 下需要凭据时直接报错 125。
+* **代理密码独立来源**：主机/全局 `proxy_auth_ref` 优先；否则读取 `WTUI_PROXY_USER` / `WTUI_PROXY_PASSWORD` 环境变量，
+  或（TTY 下）同时提示输入代理用户名与密码；均缺失且代理要求认证 → 退出码 125。代理凭据不写入配置/日志/stdout/stderr。
+* **`--proxy <url>`**：仅作用于直接拨号的那一跳，优先级 `--proxy` > 该跳主机 `proxy_url` > `general.ssh_proxy` > 直连；
+  有 ProxyJump 时 `--proxy` 覆盖**跳板机**代理，目标 `proxy_url` 不使用（目标经跳板机直连）；
+  任何含 `@`/userinfo 的代理 URL 在连接前报错 125 且不回显原文/秘密。
+* **认证来源**：仅使用主机绑定凭证（`credential_ref` 提供密码，`key_passphrase_ref` 提供私钥口令，绑定凭证的 `username` 非空时优先）
+  或私钥（`--identity <path>` 覆盖私钥路径并优先 key）。
+  * `KeyOrPassword`：先尝试密钥（含已绑定口令），失败后再尝试绑定密码（若有）；
+  * 密码认证缺少含密码的 `credential_ref` → 125 并提示在 wtui 中为主机绑定凭证（**不提供 `--ask-pass`**）；
+  * 私钥带口令但没有 `key_passphrase_ref` 口令来源（且无法取得口令）→ 125 中文错误，不挂起；
+  * CLI 不会交互提示 SSH 密码/私钥口令，也不会读取未绑定到主机的凭据。
+* **秘密不落日志/stderr/测试快照**：所有 CLI 错误/摘要/进度文本均不含密码、口令、主密码、代理认证或含 userinfo 的 URL；
+  测试使用一次性随机密码与临时目录，不写真实 `~/.config`。
+
+### 2.5.3 退出码契约
+
+| 退出码 | 含义 | 说明 |
+| --- | --- | --- |
+| `0..=255` | 远端命令退出码 / 成功 | `exec` 将远端 `ExitStatus` 原样透传；`cp`/`forward`/`import`/`hosts list` 成功为 0 |
+| `125` | 本地错误 | 用法/参数解析、配置读写与校验、认证、连接前/连接失败、主机匹配不唯一、代理配置、目标已存在（无 `--force`）、转发启动/绑定失败；stderr 以 `wtui: ` 开头 |
+| `124` | 本地超时 | `exec --timeout` 到期；stderr 以 `wtui: ` 开头（若远端恰好返回 124，则无 `wtui: ` 前缀，含义按 stderr 区分） |
+| `128+signal` | 远端被信号终止 | 已知信号名（HUP=1、INT=2、QUIT=3、ILL=4、ABRT=6、FPE=8、KILL=9、USR1=10、SEGV=11、PIPE=13、ALRM=14、TERM=15 及常见 `Custom` 名称） |
+| `255` | 远端未知信号 / 无退出状态 | 例如通道关闭前既无 `ExitStatus` 也无已知 `ExitSignal` |
+
+> 远端恰好返回 124 或 125 时与本地退出码同值；stderr 是否带 `wtui: ` 本地错误前缀是区分依据（README 与实现一致）。
+> `--help` / `-V` 正常退出 0；参数解析错误映射为 125 并以 `wtui: ` 开头。
+
+> CLI 限制：`exec`/`cp`/`forward` 会使用 `[known_hosts]` 中已有指纹校验主机密钥（不一致拒绝并返回 125）；
+> 首次连接 TOFU 接受指纹但 CLI 不写回 `config.toml`（仅 `import windterm` 保存配置），如需持久化指纹请先通过 TUI 连接一次或手动编辑；
+> `exec` 不转发 stdin、不提供 `--ask-pass`；`cp` 不支持断点续传/并行传输；`forward` 仅前台运行，Dynamic SOCKS5 仅无认证。
 
 ---
 
@@ -717,6 +823,7 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 | **Ctrl+空格** | 在装了中文输入法的 macOS 上 `Ctrl+空格` 通常被系统拿去**切换输入法**；本程序不再把它当作特殊前缀键，命令模式忽略组合键，终端模式下由外层终端决定是否转发 |
 | **鼠标拖选** | 终端区域按住左键拖动即可选中文字（选区高亮），然后 `Cmd+C` 或 `Ctrl+Shift+C` 复制 |
 | **鼠标右键** | Terminal.app 等可能截走右键事件：此时用顶部菜单条里的对应命令，或 **Ctrl+左键**打开上下文菜单（见 4.8） |
+| **手工验证清单** | macOS 真机逐项验证步骤与预期结果见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（Homebrew 安装、剪贴板、右键/Ctrl+左键、拖选、resize、中文输入、快捷键覆盖、SFTP/转发/代理/CLI 冒烟、`brew test wtui`） |
 
 ### 4.8 鼠标菜单、右键上下文菜单与弹窗点击
 
@@ -958,7 +1065,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] **修改主密码（R7）**：旧/新/确认三字段掩码，校验后 Argon2id 新 salt 重加密、0600 临时文件 + `.bak` + 原子 rename、失败清理、内存旧密钥清零
 - [x] **空闲自动锁定（R7）**：`vault_auto_lock_secs`（0..=86400）任意输入刷新计时，超时清空 vault 与 SessionCreds、关闭敏感模态框并重排队凭据请求、活跃 SSH 保持连接、锁定模态框输入主密码解锁（错误提示、不绕过）；锁定期间凭据管理/导出/导入/改密被阻止
 - [x] **加密导出 / 导入（R7）**：`src/export.rs` WTEX1（Argon2id + ChaCha20-Poly1305，16 MiB / 参数上限）；凭据明文仅在 AEAD 内；导出覆盖确认与 0600 原子写；导入需解锁 vault（含凭据包）、合并计划确认（凭据改名/主机覆盖/转发跳过/known_hosts/悬空引用清理/general 安全字段报告/keybindings/snippets 替换）；多文件原子提交与失败回滚
-- [x] **WindTerm 会话导入逻辑模块（R10）**：`src/windterm.rs` `parse_windterm_sessions` / `parse_windterm_file` / `import_into_config`；容错解析 `profiles/*/terminal/user.sessions` 等结构，缺失/类型异常/未知字段中文警告，16 MiB 上限，按 host+port+user 去重，新 id 不覆盖已有主机；**绝不导入或解密密码/口令/加密字段**（计数并提示「请绑定 wtui 凭证」）；CLI 子命令在阶段 5 R9 接入
+- [x] **WindTerm 会话导入（R10）**：`src/windterm.rs` `parse_windterm_sessions` / `parse_windterm_file` / `import_into_config`；容错解析 `profiles/*/terminal/user.sessions` 等结构，缺失/类型异常/未知字段中文警告，16 MiB 上限，按 host+port+user 去重，新 id 不覆盖已有主机；**绝不导入或解密密码/口令/加密字段**（计数并提示「请绑定 wtui 凭证」）；`wtui import windterm <dir-or-file> [--dry-run]` CLI 子命令接入（仅导入主机、dry-run 不写盘、原子保存配置）
+- [x] **CLI 非交互模式（R9）**：`hosts list`（不解锁 vault）、`exec`（stdout/stderr 分流、退出码/信号/超时契约、`--request-pty`、`--identity`、`--timeout`）、`cp`（SFTP 原子临时文件、目录递归、`--force`、进度 stderr）、`forward`（Local/Dynamic/Remote 前台运行、Ctrl+C 清理）、`import windterm`；全局选项可前后置；延迟解锁、主密码/代理认证来源优先级、`--proxy` userinfo 拒绝与优先级、不引入 `--ask-pass`；README 单列退出码契约
+- [x] **macOS 真机验证清单（R15）**：`docs/MACOS_TEST_CHECKLIST.md` 覆盖 Homebrew 安装/默认路径、Cmd+C/V 与 Ctrl+Shift+C/V、pbcopy/pbpaste、Terminal.app/iTerm2 右键与 Ctrl+左键、拖选、resize、菜单/会话栏点击、中文输入、快捷键覆盖、SFTP/转发/代理/CLI 冒烟与 `brew test wtui`；macOS 真机待验证，不阻塞 Linux 自动验收
 
 ---
 
@@ -999,6 +1108,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 ## 9. 已知限制
 
 * 只支持 SSH-2（本项目未实现 SSH-1）。
+* **macOS 真机待验证**：Linux 自动化验收已完成，macOS 真机上的 Homebrew 安装、`Cmd+C/V`、右键/Ctrl+左键、中文输入、窗口 resize、SFTP/转发/代理/CLI 冒烟与 `brew test wtui` 需按 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md) 手工确认（不阻塞 Linux 自动验收）。
+* **R10 样本待校准**：WindTerm 导入基于公开已知 JSON 结构与合成夹具，真实 WindTerm 导出样本仍待提供后校准（`wtui import windterm` 只导入主机，不支持凭据解密）。
+* **CLI 限制**：`wtui exec` 不转发 stdin、不提供 `--ask-pass`，参数按单空格拼接（引号请作为单参数传入）；`exec/cp/forward` 首次 TOFU 接受指纹但不写回 `config.toml`（仅使用 `[known_hosts]` 已有记录拒绝对不匹配指纹，`import windterm` 才保存配置）；`forward` 仅前台运行，Dynamic SOCKS5 仅无认证；`cp` 无断点续传/并行。
 * 主机密钥首次连接自动写入指纹，之后不一致时拒绝连接并弹出确认框；信任需人工核对旧/新指纹后显式确认（每个会话最多信任重连一次，再次不匹配报错失败），也可手动编辑 `config.toml` 的 `[known_hosts]`。
 * SFTP 上传使用内置**本地文件浏览器**（`u`），路径栏可输入绝对路径或 `~` 路径；下载默认落到 `download_dir`（默认 `~/Downloads`；目录不存在时回退 `$HOME` 并提示）。本地/远端符号链接均不跟随。
 * 剪贴板**读取**没有 OSC 52 这样的兜底：在没有 `pbcopy`/`pbpaste`、`wl-paste`、`xclip`、`xsel` 的
@@ -1013,7 +1125,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 被主机引用的凭证不能删除，需要先编辑这些主机并解除绑定（或在主机编辑器里换绑/选择“不使用凭证”）。
 * 旧 `vault.bin` 条目不会在启动时自动批量改写：读取时兼容为 `name` + 空 `username`，首次编辑保存后写成新格式。
 * 不支持串口 / 串口转发 / 密钥代理（ssh-agent）。
-* 端口转发的 Dynamic SOCKS5 **仅支持无认证方法 0x00**（不在 `forwards.toml` 保存认证信息）；不支持 UDP ASSOCIATE / BIND。Remote 转发地址匹配为精确字符串比较（`127.0.0.1` 与 `localhost` 不互认；`0.0.0.0`/`::`/空串按通配处理）；`forwards.toml` 规则校验要求绑定端口 1–65535（引擎/后续 CLI 支持 Remote 端口 0 由远端分配）；同一条规则的本地/远端监听同一时刻仅一个实例。
+* 端口转发的 Dynamic SOCKS5 **仅支持无认证方法 0x00**（不在 `forwards.toml` 保存认证信息）；不支持 UDP ASSOCIATE / BIND。Remote 转发地址匹配为精确字符串比较（`127.0.0.1` 与 `localhost` 不互认；`0.0.0.0`/`::`/空串按通配处理）；`forwards.toml` 规则校验要求绑定端口 1–65535（引擎与 CLI `forward -R ...:0:...` 支持 Remote 端口 0 由远端分配）；同一条规则的本地/远端监听同一时刻仅一个实例。
 * 窗口尺寸变化后需要一帧才同步到远端（最多 60 ms）。
 * 状态栏临时消息会自动过期（Info/Success 约 4 秒、Error 约 8 秒），过期后只保留固定字段与快捷键提示，不保留消息历史；需要复查的长错误请留意或重新触发。
 * `PgUp`/`PgDn`/`Home` 在终端模式下默认被本地回滚占用（见 4.2、4.6）；命令模式终端焦点下 `PgUp`/`PgDn` 会直接发给远端，也可用配置改键或让它们同时发给远端。
@@ -1022,10 +1134,10 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 主机侧栏排序仅支持 `manual` / `name` / `recent` 且只能通过 `config.toml` 的 `general.host_sort` 设置（无菜单/快捷键切换）；收藏始终置顶，分组不折叠也不作为排序键；标签按逗号分隔、精确去重（区分大小写）；过滤前缀为精确匹配（`group:`/`tag:`）或仅 `is:fav`，非前缀整串子串匹配使用有效用户名（绑定凭证用户名优先，否则 `host.username`）与名称/地址/备注/分组/标签。
 * 空闲自动锁定按主循环 tick 检查（约 60ms 粒度），只在本地清空凭据库内存与 `SessionCreds`，不主动断开已建立的 SSH 会话；锁定模态框不可用 `Esc` 绕过；`--no-vault` 或未启用凭据库时不启用自动锁定；配置值超范围启动报错并回退 0。
 * 导出/导入包仅包含配置、凭据库条目与端口转发规则（不含 `forwards.toml` 之外的运行状态，也不含主机密钥之外的文件）；导入合并时 `[keybindings]`/`[[snippets]]` 整体替换，转发规则仅按 id 合并、无效 host_id 跳过；导入提交需要显式配置路径（无路径时报错），旧文件备份 `.bak` 会被后续操作覆盖；未启用凭据库时不能导出凭据；导入含凭据的包要求本地凭据库已启用且解锁。
-* WindTerm 导入基于公开已知结构的假设（`profiles/*/terminal/user.sessions` 等 JSON 变体、合成夹具验证），尚未用真实 WindTerm 导出样本校准；本阶段只提供解析/合并纯函数与单测，**`wtui import windterm` CLI 子命令留待阶段 5（R9）接入**，TUI 未添加菜单入口；不支持 WindTerm 的加密/凭据数据（一律跳过并计数提示）；同一 host+port+user 去重，新主机 id 形如 `windterm-<纳秒>-<序号>`，不覆盖已有主机。
+* WindTerm 导入基于公开已知结构的假设（`profiles/*/terminal/user.sessions` 等 JSON 变体、合成夹具验证），**真实 WindTerm 导出样本仍待提供后校准**；已提供 `wtui import windterm <dir-or-file> [--dry-run]` CLI 子命令（仅导入主机，不导入/解密凭据），TUI 未添加菜单入口；不支持 WindTerm 的加密/凭据数据（一律跳过并计数提示）；同一 host+port+user 去重，新主机 id 形如 `windterm-<纳秒>-<序号>`，不覆盖已有主机。
 * 阶段 1 的跳板机仅支持**单跳**：不支持多跳链式跳板（编辑器/导入校验会拒绝并给出中文错误）；`~/.ssh/config` 导入遇到多跳、嵌套跳板或 `ProxyCommand` 会跳过并报告。
 * 代理仅支持 HTTP CONNECT（Basic 认证）与 SOCKS5（无认证 / 用户名密码）；不支持 HTTPS 代理、SOCKS4 或代理链；HTTP CONNECT 响应头上限 16 KiB，超时/格式错误报中文代理错误。
-* `--proxy` 命令行覆盖选项留到阶段 R9（CLI 非交互模式）；当前代理仅通过主机 `proxy_url` / `general.ssh_proxy` 配置。
+* CLI `--proxy <url>` 仅作用于直接拨号那一跳（优先于该跳 `proxy_url` 与 `general.ssh_proxy`；含 userinfo 拒绝），并与主机/全局代理配置共享认证来源规则（见 §2.5.2）；不支持 HTTPS 代理、SOCKS4、代理链或 TLS 代理。
 * 交互式代理认证来源（无 `proxy_auth_ref`）每个连接尝试最多提示 1 次，再失败直接报代理错误；代理凭据不持久化到配置或凭据库。
 * 自动重连只复用当前会话内存 `SessionCreds`；缺失凭据时重新弹窗，不会自动尝试凭据库中未选择的密码；重试间隔固定 2 秒，不提供指数退避。
 * SFTP 传输为每会话串行队列（一次一个任务），不支持并行传输、断点续传、限速或覆盖策略的逐文件差异化选择（只有“全部覆盖/全部跳过”批次级记忆）；取消后通过重建 SFTP 会话恢复，旧 generation 的迟到事件会被丢弃。
@@ -1049,8 +1161,8 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（535 个：单元 372 + 集成 163；doc 0）
-cargo test --lib              # 库单元测试（356 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm 等）
+cargo test                    # 全部测试（553 个：单元 384 + 集成 169；doc 0）
+cargo test --lib              # 库单元测试（368 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
 cargo test --bin wtui         # 主程序单元测试（16 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作与生命周期）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
 cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
@@ -1066,6 +1178,7 @@ cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭�
 cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认 + 搜索/响铃/URL + R13/R8/R7 界面（51 个）
 cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认 + 片段/主机密钥/导出导入点击（40 个）
 cargo test --test r7_integration      # R7 真实 sshd：主机密钥变更确认→信任→known_hosts→重连成功；自动锁定保持活 SSH 会话（2 个）
+cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm/exec/cp/forward 与退出码契约（6 个）
 cargo test --test jump_integration    # 跳板机（3 个） / proxy_integration（6 个） / keepalive_integration（4 个）
 cargo test --test ssh_integration     # SSH 连接/认证/resize/主机密钥/事件模型（8 个） / password_prompt（6 个）
 cargo clippy --all-targets -- -D warnings   # 静态检查（0 warning）
@@ -1098,6 +1211,7 @@ src/
   export.rs      R7 加密配置导出/导入（WTEX1 容器、合并计划、多文件原子提交与回滚）
   snippet.rs     R8 快捷命令片段模型、校验与 bracketed paste 编码
   windterm.rs    R10 WindTerm 会话 JSON 容错解析与导入合并（不含任何密码/口令解密）
+  cli.rs         R9 CLI 非交互子命令（hosts list / exec / cp / forward / import windterm）、延迟解锁与凭据来源、退出码契约
   ssh.rs         SSH 连接核心（GuardedStream / connect_over_stream / 直连 / 跳板 direct-tcpip / 代理拨号 / 保活映射）、认证、主机密钥 TOFU 与结构化事件
   proxy.rs       HTTP CONNECT / SOCKS5 代理 URL 解析、握手、认证与中文错误（脱敏）
   forward.rs     端口转发引擎（Local / Dynamic SOCKS5 / Remote 注册表与 handler 桥接）、规则配置与校验、错误限流
@@ -1115,7 +1229,8 @@ src/
   ssh_config.rs  ~/.ssh/config 解析与增强导入（多模式/通配符/跳板机创建复用/跳过报告）
   prompt.rs      终端外的主密码输入（不回显）
 docs/
-  ROADMAP.md     功能路线图与实现方案（v3.1 草案 + 阶段 0 实现状态）
+  ROADMAP.md     功能路线图与最终实现状态（v3.1 + R1–R15 实现总览与差异汇总）
+  MACOS_TEST_CHECKLIST.md  R15 macOS 真机手工验证清单（待真机验证，不阻塞 Linux 自动验收）
   TEST_REPORT.md 功能点测试报告
 tests/
   common/mod.rs  临时 sshd / TestUser（随机用户+一次性密码）/ echo 服务夹具
@@ -1128,6 +1243,7 @@ tests/
   mouse_menu.rs  菜单条 / 右键上下文菜单 / 弹窗可点击控件 / 凭证管理·编辑·选择鼠标测试 / resize 命中测试
   r7_integration.rs  R7 真实 sshd 主机密钥变更信任重连与自动锁定集成测试
   stage 4（R13 / R8 / R7 / R10）测试位于 src/{config,app,keymap,ui,export,vault,snippet,windterm}.rs、tests/{ui_tests,mouse_menu,r7_integration}.rs
+  cli_integration.rs  R9 CLI（真实二进制 + 临时 sshd）：help/参数解析、hosts list 不解锁、import windterm、exec（输出/退出码/PTY/超时/信号/凭据/identity/KeyOrPassword/口令缺失）、cp（文件/目录/--force/临时替换）、forward（-L/-D/-R/Ctrl+C/绑定失败）
 scripts/
   pty_smoke.py   真实二进制的 PTY 冒烟测试（含 SGR 鼠标点击菜单条、SFTP 面板与本地浏览器基本流程）
 ```

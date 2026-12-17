@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui` |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-18（阶段 1 最新一轮） |
+| 测试时间 | 2026-12-18（阶段 5 最终验收；历史阶段记录保留于 §9–§19） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（349 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（553 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；最终验收见 §20）**；macOS 真机手工验证待做，不阻塞 Linux 自动验收 |
 
 ---
 
@@ -1249,3 +1249,59 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 3. **R7**：主机密钥信任每次 SessionId 最多重连一次，第二次不匹配直接失败不弹框；取消信任会以 `HostKeyMismatch` 标 Failed 并保留错误；`known_hosts` 过期（当前值不等于展示旧值）或保存失败拒绝更新并回滚内存；修改主密码只支持已解锁且启用的 vault，`.bak` 为同目录 `<文件名>.bak` 并覆盖旧备份；自动锁定检查在主循环 tick（约 60ms）执行，锁定后活跃 SSH 连接不打断、仅清内存凭据并排队凭据请求，`--no-vault`/未启用 vault 不启用；导出/导入的 WTEX1 容器包含 `config`（含 hosts/known_hosts/keybindings/snippets）、凭据条目与转发规则，不含运行期状态；未启用 vault 导出仅配置/转发；含凭据导入要求本地 vault 已启用且解锁；导入需要显式配置路径（无路径报错），多文件原子提交失败回滚并清理临时文件；合并时 `proxy_url` 含 userinfo 拒绝该主机、转发无效 `host_id` 跳过并报告、`known_hosts` 冲突导入覆盖计数、keybindings/snippets 整体替换；`general` 安全相关字段变化仅在确认框列出并随合并覆盖。
 4. **R10**：基于公开已知 WindTerm 会话 JSON 结构的假设（支持数组、`sessions` 数组/对象映射、嵌套 `profiles/*/terminal/user.sessions`、字符串内嵌 JSON 等变体），未用真实 WindTerm 导出样本校准，全部为合成夹具测试；本阶段只提供 `src/windterm.rs` 解析/合并纯函数与单元测试，**`wtui import windterm` CLI 子命令留待阶段 5（R9）接入**，TUI 未加菜单入口（按任务为可选项）；认证方式映射识别 password/publickey/privatekey/key/key_or_password（含对象 `type/method`），未知/非字符串按密码处理并警告；敏感字段（含中文键名与 `pass`/`pw`/`pwd`）只计数并跳过，值不读入候选/警告/摘要/配置；去重键为小写 host + port + 去空白 username；导入生成 `windterm-<纳秒>-<序号>` 唯一 id 不覆盖已有主机，候选内/已存在重复分别计数；超大输入（>16 MiB）直接拒绝并警告。
 5. **文档与清理**：README 已更新 R7/R8/R13/R10 功能、配置示例（`host_sort`/`vault_auto_lock_secs`/分组标签收藏/`[keybindings]`/`[[snippets]]`）、完整 `IntentId` 列表、过滤语法与安全说明；`docs/ROADMAP.md` 追加阶段 4 实现记录；`.tmp` 临时规格文件已删除（不入库）。阶段 5 待办：R9 CLI 重构与 WindTerm 导入子命令、R15 macOS 清单等。
+
+---
+
+## 20. 阶段 5（R9 CLI 非交互模式 / R15 macOS 手工清单 / 全量验收与方案收尾）变更与测试
+
+实现日期：2026-12-18。阶段 5 完成 R9（`src/cli.rs`、`ssh.rs` 无头连接入口、`Cargo.toml` tokio `signal` feature、真实二进制集成测试）、R15（`docs/MACOS_TEST_CHECKLIST.md`）以及最终 README / ROADMAP / TEST_REPORT 收尾；提交落在 master（未 push）：`30bfd81`（R9）、`cbbc87d`（R15）、本文件所在最终文档提交。总测试数由阶段 4 的 535 增至 **553（+18）**。**macOS 真机待验证，不阻塞 Linux 自动验收。**
+
+### 20.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| R9 clap / 入口 | CLI 定义移至 `src/cli.rs`（`Cli` / `Commands` / `HostsCommand` / `ImportCommand` / `ExecArgs` / `CpArgs` / `ForwardArgs`）；全局选项 `--config --vault --no-vault --verbose --password-stdin --proxy <url>` 均为 clap `global = true`，可置于子命令前后；无子命令仍运行原 TUI；`--help`/`-V` 退出 0；clap 解析错误映射退出码 125 且 stderr 以 `wtui: ` 开头 |
+| R9 无头连接 | `src/ssh.rs` 将连接核心拆为 `connect_internal`（`open_shell` 开关），新增 `HeadlessConnection` / `establish_headless`（复用直连/代理/跳板/认证/TOFU/事件与终态去重，但不打开 shell/PTY）；`HeadlessConnection` Drop 取消底层流与跳板句柄；注入目标 `ForwardRegistry` 供 Remote 转发使用 |
+| R9 `hosts list` | 输出 `id<TAB>name<TAB>host:port<TAB>user<TAB>认证方式`（`密码`/`私钥`/`私钥/密码`）；**不解锁凭据库**（错误 `WTUI_MASTER_PASSWORD` 仍成功），不输出秘密；配置读取/校验错误 125 |
+| R9 `exec` | 主机按 id / 唯一名称 / host 地址匹配（多匹配 125）；`command...` 单空格拼接（引号需作为单参数传入，README 写明 `bash -lc '...'` 用法）；默认 `exec(false, ...)` 无 PTY：`Data`→stdout、`ExtendedData`（ext=1 及其他 ext）→stderr；`ExitStatus` 0..=255 原样透传；`ExitSignal` 映射已知信号为 `128+signal`，未知/无退出状态 255；`--request-pty` 申请 PTY（80×24）合并输出到 stdout；`--timeout` 覆盖连接+执行总超时（超时 124）；`--identity` 覆盖目标私钥路径并优先 key；连接/认证/用法/配置错误 125，本地错误 stderr 统一 `wtui: ` 前缀（中文） |
+| R9 `cp` | `<host>:<remote> <local>`（下载）与 `<local> <host>:<remote>`（上传）；复用 `sftp.rs`/`transfer.rs`（原子临时文件替换、递归跳过符号链接/深度 32、32 KiB 分块）；文件精确目标、目录已存在/不存在目标语义与 `cp -r`/`scp -r` 习惯一致；进度/完成/错误全部写 stderr；目标已存在无 `--force` 传输前 125，`--force` 覆盖且不残留 `.wtui-*`；连接/认证/SFTP 错误 125 |
+| R9 `forward` | `-L [bind:]port:target_host:target_port` / `-D [bind:]port` / `-R [bind:]port:target_host:target_port`（缺省 bind `127.0.0.1`；`-R` 允许 0 由远端分配并打印实际端口）；复用 `forward.rs` 引擎与注册表；前台运行，stderr 打印监听状态；先 poll 注册 `tokio::signal::ctrl_c` 再启动监听避免竞态；Ctrl+C 后 `RunningForward::stop()`（本地取消监听、远端 best-effort `cancel_tcpip_forward`）并有界等待 ≤3 秒，退出码 0；启动/绑定/认证/参数错误 125；Cargo.toml tokio 增加 `"signal"` feature |
+| R9 `import windterm` | 发现 `<dir>/profiles/*/terminal/user.sessions`（或直接文件路径，兼容 `<dir>/user.sessions`）；复用 `src/windterm.rs` 容错解析与 16 MiB 上限；**只导入主机**、不导入/解密密码口令、警告/摘要/配置不含敏感原文；按 host+port+user 去重不覆盖已有；警告 stderr、摘要 stdout（含跳过数量与「请绑定 wtui 凭证」）；`--dry-run` 不写盘；非 dry-run 有新增时 `AppConfig::save` 原子保存（0600）；不解锁凭据库 |
+| R9 凭据/解锁/代理契约 | vault 延迟解锁（hosts list/import 不解锁；仅需要 `credential_ref`/`key_passphrase_ref`/代理 `*_auth_ref` 的 exec/cp/forward 解锁）；主密码来源 `WTUI_MASTER_PASSWORD` → `--password-stdin`（stdin 第一行）→ TTY 关闭回显提示（stderr；无 TTY 125）；不接受 argv 明文密码；代理认证 `proxy_auth_ref` 优先，否则 `WTUI_PROXY_USER`/`WTUI_PROXY_PASSWORD` → TTY 同时提示用户名+密码，缺失 125；`--proxy` 不含 userinfo（含 `@` 125 不回显），仅作用于直接拨号跳，优先级 `--proxy` > 该跳 `proxy_url` > `general.ssh_proxy` > 直连；ProxyJump 覆盖跳板机代理、目标 `proxy_url` 不使用；认证仅用主机绑定凭证或私钥（`--identity` 覆盖并优先 key）；`KeyOrPassword` 先密钥含口令失败再绑定密码；密码认证缺 `credential_ref` 125 提示绑定凭证（无 `--ask-pass`）；带口令私钥缺口令来源 125 中文错误不挂起；CLI 不交互请求 SSH 密码/口令；秘密不进日志/stderr/快照 |
+| R9 退出码契约 | 远端 0..=255 原样透传；本地错误 125；本地超时 124；远端信号 128+signal；未知/无退出状态 255；远端恰返回 124/125 时以 stderr 是否带 `wtui: ` 区分。README §2.5.3 单列 |
+| R15 macOS 清单 | 新增 `docs/MACOS_TEST_CHECKLIST.md`：Homebrew 安装/默认路径 `~/.config/windterm-tui`、`brew test wtui`、`Cmd+C/V` 与 `Ctrl+Shift+C/V`、`pbcopy/pbpaste`、Terminal.app/iTerm2 右键与 Ctrl+左键、拖选、窗口 resize、菜单/会话栏点击、中文输入、快捷键覆盖、SFTP/转发/代理/CLI 冒烟、验收记录表；**macOS 真机待验证，不阻塞 Linux 自动验收** |
+| 文档与清理 | README 新增 §2.5 CLI 章节、退出码契约、新功能与限制；`docs/ROADMAP.md` 顶部 R1–R15 实现状态总览 + §13 最终实现记录与差异汇总；删除 `.tmp/` 临时规格/日志；工作区干净 |
+
+### 20.2 新增测试明细（+18，合计 553）
+
+按套件增量：**lib 356 → 368（+12）**、新增 **`tests/cli_integration.rs` 6 个（+6）**；bin 与其他集成套件数量不变（16 bin、其余集成 163 + 6 = 169；总计 368 + 16 + 169 = **553**）。
+
+* **`src/cli.rs` 单元测试（12）**：`exit_code_constants`、`parse_cp_remote_side_detection`、`parse_forward_specs_local_dynamic_remote`、`signal_exit_code_maps_known_and_unknown`、`resolve_host_matches_id_unique_name_or_address`、`remap_prefix_helpers_rewrite_remote_and_local_paths`、`discover_windterm_finds_profiles_and_direct_file`、`prepare_hop_password_without_credential_ref_is_error`、`prepare_hop_key_missing_path_and_encrypted_without_passphrase_error`、`prepare_hop_identity_overrides_key_path_and_prefers_key`、`build_proxy_rejects_userinfo_without_echoing`、`proxy_credential_prefers_env`。
+* **`tests/cli_integration.rs`（6，真实 `wtui` 二进制 + 临时 sshd/TestUser/EchoServer 夹具）**：
+  * `cli_help_parsing_hosts_list_and_config_errors`：`--help`/`exec --help`/`-V`、未知参数与缺命令 125、全局选项前置/后置、`hosts list` 不解锁 vault（错误主密码仍 0 且无秘密）、配置语法/校验错误 125。
+  * `cli_import_windterm_dry_run_dedupe_and_no_secrets`：多 profile 合成 WindTerm 样本、dry-run 不写盘、敏感字段不落盘/不泄露、摘要含新增/跳过与「请绑定 wtui 凭证」、再次导入去重不覆盖已有、直接文件路径、缺失路径 125。
+  * `cli_exec_key_auth_outputs_pty_timeout_signal_and_errors`：多参数拼接、按 id/唯一名称/host 地址匹配与多匹配 125、stdout/stderr 分流、远端退出码 7/124/125 透传、`--timeout 1` 本地 124 与 `wtui:` 前缀、`--request-pty` TTY 合并、远端 TERM 143、密码主机无 `credential_ref` 125、`--identity` 覆盖、`--proxy` userinfo 拒绝不泄露、代理连接失败 125、连接失败 125。
+  * `cli_exec_password_vault_keypassphrase_and_key_or_password_fallback`：`WTUI_MASTER_PASSWORD` 密码认证成功、`--password-stdin` 只取第一行、错误主密码/无 TTY 无来源/`--no-vault` 均 125、错误密码认证 125 不泄露、无绑定凭证 125、加密私钥 + `key_passphrase_ref` 成功、缺口令来源 125 不挂起不泄露、`KeyOrPassword` 密钥被拒回退绑定密码、无密码绑定 125。
+  * `cli_cp_upload_download_directory_force_and_auth_error`：上传/下载单文件、进度/完成写 stderr 无 `.wtui-*` 残留、目标存在无 `--force` 125 不改动、`--force` 原子覆盖（上传与下载）、目录递归上传/下载跳过符号链接、认证/绑定错误 125。
+  * `cli_forward_local_dynamic_remote_ctrl_c_and_bind_failure`：`-L` 回声与 Ctrl+C 退出 0/端口释放、`-D` 无认证 SOCKS5 握手+CONNECT+回声+Ctrl+C、`-R` 远端监听→本地回显+Ctrl+C 退出 0、绑定占用失败 125。
+* **测试隔离**：所有 CLI 集成测试通过 `Command` 运行 `CARGO_BIN_EXE_wtui`，设置临时 `HOME`/`XDG_CONFIG_HOME`、显式 `--config/--vault`、移除环境变量；不写真实 `~/.config`；临时 sshd/TestUser/EchoServer 均在 Drop 清理；测试密码与主密码为一次性随机或临时值，未写入日志/快照。
+
+### 20.3 阶段 5 全量验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **553 passed / 0 failed**（368 lib + 16 bin + 6 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 51 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd 已启动；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过；"全部通过"） |
+
+阶段 5 新增测试拆分：R9 18 个（12 单元 + 6 集成）= **18 个**（535 → 553，满足任务要求覆盖范围）。
+
+### 20.4 与方案的差异 / 遗留
+
+1. **R9 CLI**：`exec` 默认 `exec(false, ...)`（want_reply=false）；`--request-pty` 时扩展 stderr 也并入 stdout；`--password-stdin` 仅消费第一行且 `exec` 不转发 stdin；`--identity` 在原认证为 `Password` 时提升为 `KeyOrPassword`（先 key，失败回退绑定密码）；`cp` 文件/目录目标语义与 `cp -r`/`scp -r` 习惯一致（已存在目录或以 `/` 结尾放入其中，目录复制到不存在目标时目标即根），冲突在传输前扫描；`forward` 缺省 bind `127.0.0.1`、`-R` 允许端口 0、Ctrl+C 处理器提前注册、停止等待有界 3 秒；CLI 首次 TOFU 指纹不写回 `config.toml`（仅使用 `[known_hosts]` 已有指纹拒绝不匹配；`import windterm` 保存配置）；`hosts list` 认证方式输出中文标签；无子命令 TUI 行为不变，`--password-stdin`/`--proxy` 仅 CLI 子命令生效。
+2. **R10（gated）**：真实 WindTerm 导出样本仍待主人提供后校准；当前基于公开结构假设与合成夹具（8 单测 + CLI import 集成测试）；只导入主机、不解密凭据、TUI 无菜单入口。
+3. **R15**：macOS 真机手工验证待做（清单见 `docs/MACOS_TEST_CHECKLIST.md`），**不阻塞 Linux 自动验收**。
+4. **历史差异**：阶段 0–4 的差异保留于 `docs/TEST_REPORT.md` §14.4/§15.5/§16.4/§17.4/§18.4/§19.4 与 `docs/ROADMAP.md` §13.3；包括单跳跳板、代理协议范围、自动重连固定 2s、SFTP 串行队列/无断点续传、R4 Dynamic 仅无认证、R6 单行搜索、R11 URL scheme 限制、R8 仅命令模式 intent 覆盖、R7 信任重连一次/自动锁定 tick/导出 `.bak` 覆盖等。
+5. **清理**：`.tmp/` 下阶段 5 规格文件与测试日志已在提交前删除；`.tmp/` 保留被 `.gitignore` 忽略（不存在更好）；仓库保持干净。
