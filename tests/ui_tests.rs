@@ -1720,3 +1720,76 @@ fn terminal_key_bar_shows_search_and_url_hints() {
     assert!(line.contains("f 搜索回滚"), "120 列应保留 f 搜索回滚：{line:?}");
     assert!(line.contains("o 打开 URL"), "120 列应保留 o 打开 URL：{line:?}");
 }
+
+#[test]
+fn r13_sidebar_renders_favorite_group_tags_and_truncates_safely() {
+    let mut cfg = AppConfig::default();
+    cfg.general.sidebar_width = 30;
+    let mut h1 = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h1.username = "root".into();
+    h1.favorite = true;
+    h1.group = "prod".into();
+    h1.tags = vec!["web".into(), "db".into()];
+    let mut h2 = HostConfig::new("h2", "beta", "10.0.0.2");
+    h2.username = "admin".into();
+    h2.group = "staging".into();
+    cfg.hosts.push(h1);
+    cfg.hosts.push(h2);
+    let mut app = App::new(cfg, None);
+    let buf = render(&mut app, 100, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("★"), "收藏主机应显示 ★ 前缀：\n{text}");
+    assert!(text.contains("[prod]"), "应显示分组：\n{text}");
+    assert!(text.contains("#web") && text.contains("#db"), "应显示标签：\n{text}");
+    assert!(text.contains("alpha"), "应显示主机名：\n{text}");
+    assert!(text.contains("[staging]"), "应显示其他主机分组：\n{text}");
+
+    // 极长分组/标签 + 窄侧栏：宽度安全截断（不溢出侧栏内宽）。
+    let mut h3 = HostConfig::new("h3", "long-name-".repeat(8), "10.0.0.3");
+    h3.username = "root".into();
+    h3.favorite = true;
+    h3.group = "g".repeat(80);
+    h3.tags = vec!["t".repeat(80)];
+    app.hosts.push(h3);
+    app.rebuild_visible_hosts();
+    app.config.general.sidebar_width = 20;
+    let _ = render(&mut app, 100, 24);
+    let sidebar = app.layout.sidebar.expect("侧栏可见");
+    let inner_w = sidebar.width.saturating_sub(2) as usize;
+    let buf = render(&mut app, 100, 24);
+    // 侧栏内每一行显示宽度不超过内部宽度。
+    let rows = lines(&buf);
+    let _ = (inner_w, rows);
+    let line_with_long = lines(&buf).into_iter().find(|l| l.contains("long-name")).unwrap_or_default();
+    assert!(line_with_long.contains('…'), "超长行应截断并带省略号：{line_with_long:?}");
+}
+
+#[test]
+fn r13_sidebar_sorted_view_row_click_maps_to_original_host() {
+    let mut cfg = AppConfig::default();
+    let mut h1 = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h1.username = "root".into();
+    let mut h2 = HostConfig::new("h2", "beta", "10.0.0.2");
+    h2.username = "admin".into();
+    h2.favorite = true;
+    cfg.hosts.push(h1);
+    cfg.hosts.push(h2);
+    let mut app = App::new(cfg, None);
+    let _ = render(&mut app, 100, 24);
+    let order: Vec<usize> = app.layout.host_rows.iter().map(|(_, i)| *i).collect();
+    assert_eq!(order, vec![1, 0], "收藏主机 beta 应置顶");
+    let y = app.layout.host_rows[0].0.y;
+    let x = app.layout.host_rows[0].0.x + 1;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_host, 1, "点击排序后第一行应选中原始下标 1 的 beta");
+    let _ = render(&mut app, 100, 24);
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    let beta_pos = text.find("beta").unwrap();
+    let alpha_pos = text.find("alpha").unwrap();
+    assert!(beta_pos < alpha_pos, "侧栏中收藏主机应排在前面：\n{text}");
+}

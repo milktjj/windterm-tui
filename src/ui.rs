@@ -610,17 +610,25 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             let i = visible[pos];
             let h = &app.hosts[i];
             let connected = app.session_of_host(&h.id).is_some();
+            let star = if h.favorite { "★" } else { "" };
             let marker = if connected { "● " } else { "○ " };
-            let mut spans = vec![Span::raw(marker)];
-            spans.push(Span::styled(
-                h.name.clone(),
-                Style::default().fg(if connected { Color::Green } else { Color::White }),
-            ));
-            spans.push(Span::styled(
-                format!("  {}", app.effective_target(h)),
-                Style::default().fg(Color::DarkGray),
-            ));
-            let mut item = ListItem::new(Line::from(spans));
+            let mut meta = String::new();
+            if !h.group.trim().is_empty() {
+                meta.push_str(&format!(" [{}]", h.group.trim()));
+            }
+            for tag in &h.tags {
+                meta.push_str(&format!(" #{tag}"));
+            }
+            let full = format!("{star}{marker}{}{meta}  {}", h.name, app.effective_target(h));
+            let text = truncate_to_width(&full, inner.width as usize);
+            let fg = if i == app.selected_host {
+                Color::White
+            } else if connected {
+                Color::Green
+            } else {
+                Color::White
+            };
+            let mut item = ListItem::new(Line::from(Span::styled(text, Style::default().fg(fg))));
             if i == app.selected_host {
                 item = item.style(Style::default().bg(Color::DarkGray).fg(Color::White));
             }

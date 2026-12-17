@@ -91,6 +91,15 @@ pub struct HostConfig {
     /// 代理认证在凭据库中的命名凭证 id（用户名/密码）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_auth_ref: Option<String>,
+    /// 分组名称（用于侧栏显示与过滤；空串表示未分组）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// 标签列表（逗号分隔编辑，持久化为数组）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// 是否收藏（收藏主机置顶显示）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
     /// 最近一次成功建立连接的 Unix 时间戳（秒）；0 表示从未连接。
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub last_connected_at: u64,
@@ -111,6 +120,9 @@ impl PartialEq for HostConfig {
             && self.proxy_jump == other.proxy_jump
             && self.proxy_url == other.proxy_url
             && self.proxy_auth_ref == other.proxy_auth_ref
+            && self.group == other.group
+            && self.tags == other.tags
+            && self.favorite == other.favorite
     }
 }
 
@@ -156,6 +168,21 @@ pub fn default_wheel_gesture_quiet_ms() -> u64 {
 fn is_default_wheel_gesture_quiet_ms(v: &u64) -> bool {
     *v == default_wheel_gesture_quiet_ms()
 }
+/// 主机列表默认排序方式。
+pub fn default_host_sort() -> String {
+    "manual".to_string()
+}
+fn is_default_host_sort(v: &str) -> bool {
+    v == "manual"
+}
+/// 校验 `host_sort` 取值（manual / name / recent）。
+pub fn validate_host_sort(value: &str) -> Result<(), String> {
+    match value.trim() {
+        "manual" | "name" | "recent" => Ok(()),
+        other => Err(format!("host_sort 必须是 manual、name 或 recent 之一（当前：{other}）")),
+    }
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -184,6 +211,9 @@ impl HostConfig {
             proxy_jump: None,
             proxy_url: String::new(),
             proxy_auth_ref: None,
+            group: String::new(),
+            tags: Vec::new(),
+            favorite: false,
             last_connected_at: 0,
         }
     }
@@ -325,6 +355,9 @@ pub struct GeneralConfig {
     /// 是否在状态栏显示响铃提示（默认 true；不发出声音）。
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub bell_enabled: bool,
+    /// 主机列表排序方式：`manual`（默认，保持配置顺序）/ `name` / `recent`。
+    #[serde(default = "default_host_sort", skip_serializing_if = "is_default_host_sort")]
+    pub host_sort: String,
 }
 
 impl GeneralConfig {
@@ -342,6 +375,7 @@ impl GeneralConfig {
         if self.wheel_gesture_quiet_ms > 1000 {
             return Err("wheel_gesture_quiet_ms 必须在 0..=1000 之间".to_string());
         }
+        validate_host_sort(&self.host_sort)?;
         Ok(())
     }
 }
@@ -369,6 +403,7 @@ impl Default for GeneralConfig {
             wheel_scroll_lines: default_wheel_scroll_lines(),
             wheel_gesture_quiet_ms: default_wheel_gesture_quiet_ms(),
             bell_enabled: true,
+            host_sort: default_host_sort(),
         }
     }
 }
@@ -706,5 +741,52 @@ mod tests {
         let err =
             GeneralConfig { wheel_gesture_quiet_ms: 1001, ..Default::default() }.validate().unwrap_err();
         assert!(err.contains("wheel_gesture_quiet_ms") && err.contains("0..=1000"), "{err}");
+    }
+    #[test]
+    fn r13_host_group_tags_favorite_roundtrip_and_defaults() {
+        let mut h = HostConfig::new("h", "name", "host");
+        h.group = "prod".into();
+        h.tags = vec!["web".into(), "linux".into()];
+        h.favorite = true;
+        let text = toml::to_string_pretty(&h).unwrap();
+        assert!(text.contains("group = \"prod\""), "{text}");
+        assert!(text.contains("\"web\"") && text.contains("\"linux\""), "{text}");
+        assert!(text.contains("favorite = true"), "{text}");
+        let back: HostConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, h);
+        let mut other = h.clone();
+        other.group = "staging".into();
+        assert_ne!(other, h);
+        let mut other2 = h.clone();
+        other2.tags = vec!["web".into()];
+        assert_ne!(other2, h);
+        let mut other3 = h.clone();
+        other3.favorite = false;
+        assert_ne!(other3, h);
+        // 旧配置缺失新字段时默认空/空/false，且默认值不写出。
+        let old: HostConfig = toml::from_str("id=\"h\"\nport=22\nusername=\"u\"\n").unwrap();
+        assert!(old.group.is_empty() && old.tags.is_empty() && !old.favorite);
+        let default_text = toml::to_string_pretty(&HostConfig::new("h", "n", "x")).unwrap();
+        assert!(!default_text.contains("group"));
+        assert!(!default_text.contains("tags"));
+        assert!(!default_text.contains("favorite"));
+    }
+
+    #[test]
+    fn r13_host_sort_defaults_roundtrip_and_validation() {
+        let g = GeneralConfig::default();
+        assert_eq!(g.host_sort, "manual");
+        let text = toml::to_string_pretty(&g).unwrap();
+        assert!(!text.contains("host_sort"), "默认 manual 不写出：{text}");
+        let custom: GeneralConfig = toml::from_str("host_sort = \"recent\"\n").unwrap();
+        assert_eq!(custom.host_sort, "recent");
+        let out = toml::to_string_pretty(&custom).unwrap();
+        assert!(out.contains("host_sort = \"recent\""), "{out}");
+        assert_eq!(toml::from_str::<GeneralConfig>(&out).unwrap().host_sort, "recent");
+        assert!(GeneralConfig { host_sort: "manual".into(), ..Default::default() }.validate().is_ok());
+        assert!(GeneralConfig { host_sort: "name".into(), ..Default::default() }.validate().is_ok());
+        assert!(GeneralConfig { host_sort: "recent".into(), ..Default::default() }.validate().is_ok());
+        let err = GeneralConfig { host_sort: "bogus".into(), ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("host_sort") && err.contains("manual"), "{err}");
     }
 }

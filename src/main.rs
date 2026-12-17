@@ -445,8 +445,17 @@ async fn exec_action(
         }
         Action::DeleteHost => {
             if let Some(h) = app.hosts.get(app.selected_host).cloned() {
+                let forward_count = app.forwards_referencing_host(&h.id);
+                let message = if forward_count > 0 {
+                    format!(
+                        "确定要删除主机 “{}” 吗？将一并删除 {forward_count} 条引用该主机的转发规则。",
+                        h.display_name()
+                    )
+                } else {
+                    format!("确定要删除主机 “{}” 吗？", h.display_name())
+                };
                 app.modal = Some(Modal::Confirm(windterm_tui::app::ConfirmModal {
-                    message: format!("确定要删除主机 “{}” 吗？", h.name),
+                    message,
                     action: ConfirmAction::DeleteHost(h.id),
                 }));
             }
@@ -758,11 +767,20 @@ async fn submit_text_input(
 async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::UnboundedSender<AppEvent>) {
     match action {
         ConfirmAction::DeleteHost(id) => {
-            app.hosts.retain(|h| h.id != id);
-            if app.selected_host >= app.hosts.len() {
-                app.selected_host = app.hosts.len().saturating_sub(1);
+            let rule_ids: Vec<String> =
+                app.forwards.rules.iter().filter(|r| r.host_id == id).map(|r| r.id.clone()).collect();
+            for rule_id in &rule_ids {
+                if app.forward_running.contains_key(rule_id) {
+                    app.stop_forward_rule(rule_id, true).await;
+                }
             }
-            app.set_status("主机已删除", StatusKind::Success);
+            match app.delete_host(&id) {
+                Ok(removed) if removed > 0 => {
+                    app.set_status(format!("主机已删除（并删除 {removed} 条转发规则）"), StatusKind::Success);
+                }
+                Ok(_) => app.set_status("主机已删除", StatusKind::Success),
+                Err(e) => app.set_status(format!("删除主机失败：{e}"), StatusKind::Error),
+            }
         }
         ConfirmAction::DeleteRemote { session, path } => {
             app.submit_sftp_remove(session, path, app_tx);

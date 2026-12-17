@@ -18,7 +18,7 @@ use regex::Regex;
 use tokio::sync::mpsc;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
-use crate::config::{validate_proxy_jump, AppConfig, AuthKind, HostConfig};
+use crate::config::{validate_host_sort, validate_proxy_jump, AppConfig, AuthKind, HostConfig};
 use crate::forward::{
     ForwardKind, ForwardRegistry, ForwardStats, ForwardsFile, PortForwardRule, RunningForward,
 };
@@ -271,6 +271,9 @@ impl HostEditorModal {
                 proxy_jump: None,
                 proxy_url: String::new(),
                 proxy_auth_ref: None,
+                group: String::new(),
+                tags: String::new(),
+                favorite: false,
                 last_connected_at: 0,
             },
             field: 0,
@@ -512,6 +515,12 @@ pub struct HostDraft {
     pub proxy_url: String,
     /// 代理认证凭证 id。
     pub proxy_auth_ref: Option<String>,
+    /// 分组名称。
+    pub group: String,
+    /// 标签（逗号分隔的输入文本，保存时 trim/去空/去重）。
+    pub tags: String,
+    /// 收藏开关。
+    pub favorite: bool,
     /// 最近成功连接时间（编辑保存时保留）。
     pub last_connected_at: u64,
 }
@@ -533,6 +542,9 @@ impl HostDraft {
             proxy_jump: h.proxy_jump.clone(),
             proxy_url: h.proxy_url.clone(),
             proxy_auth_ref: h.proxy_auth_ref.clone(),
+            group: h.group.clone(),
+            tags: h.tags.join(", "),
+            favorite: h.favorite,
             last_connected_at: h.last_connected_at,
         }
     }
@@ -595,13 +607,28 @@ impl HostDraft {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            group: self.group.trim().to_string(),
+            tags: parse_tags(&self.tags),
+            favorite: self.favorite,
             last_connected_at: self.last_connected_at,
         }
     }
 }
 
+/// 解析逗号分隔的标签：trim、去空、保序去重。
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// 字段名列表（用于渲染与导航）。
-pub const HOST_FIELDS: [&str; 11] = [
+pub const HOST_FIELDS: [&str; 14] = [
     "名称",
     "主机",
     "端口",
@@ -613,7 +640,18 @@ pub const HOST_FIELDS: [&str; 11] = [
     "跳板机",
     "代理 URL",
     "代理凭证",
+    "分组",
+    "标签",
+    "收藏",
 ];
+/// 主机编辑器字段下标常量（避免硬编码迁移）。
+pub const HOST_NAME_FIELD: usize = 0;
+pub const HOST_HOST_FIELD: usize = 1;
+pub const HOST_PORT_FIELD: usize = 2;
+pub const HOST_USERNAME_FIELD: usize = 3;
+pub const HOST_AUTH_FIELD: usize = 4;
+pub const HOST_KEY_PATH_FIELD: usize = 5;
+pub const HOST_NOTE_FIELD: usize = 6;
 /// 主机编辑器「凭证」字段下标。
 pub const HOST_CREDENTIAL_FIELD: usize = 7;
 /// 主机编辑器「跳板机」字段下标。
@@ -622,6 +660,12 @@ pub const HOST_JUMP_FIELD: usize = 8;
 pub const HOST_PROXY_URL_FIELD: usize = 9;
 /// 主机编辑器「代理凭证」字段下标。
 pub const HOST_PROXY_CRED_FIELD: usize = 10;
+/// 主机编辑器「分组」字段下标。
+pub const HOST_GROUP_FIELD: usize = 11;
+/// 主机编辑器「标签」字段下标。
+pub const HOST_TAGS_FIELD: usize = 12;
+/// 主机编辑器「收藏」字段下标。
+pub const HOST_FAVORITE_FIELD: usize = 13;
 
 /// 文本输入框的目标。
 #[derive(Debug)]
@@ -954,6 +998,78 @@ pub struct PendingUrlClick {
     pub col: u16,
     pub row: u16,
     pub dragged: bool,
+}
+
+/// 主机过滤匹配（R13）。
+///
+/// * 输入先 `trim()` 并按空白分词；
+/// * 只要存在任意已知前缀 token（`group:` / `tag:` / `is:`，前缀名不区分大小写），
+///   就按 AND 语义逐个 token 过滤：
+///   - `group:` 精确匹配（不区分大小写），空值无约束；
+///   - `tag:` 匹配任一标签精确相等（不区分大小写），空值无约束；
+///   - `is:fav` 仅收藏，空值无约束；
+///   - 普通 token 对 name / host / 有效用户名 / note / group / tags 做不区分大小写子串；
+/// * 若没有任何前缀 token，保持旧行为：整个 trim 后的字符串做不区分大小写子串匹配
+///   （兼容含空格的搜索词）。
+pub fn host_matches_filter(query: &str, host: &HostConfig, effective_username: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let is_prefix = |tok: &str| {
+        let lower = tok.to_lowercase();
+        lower.starts_with("group:") || lower.starts_with("tag:") || lower.starts_with("is:")
+    };
+    let has_prefix = tokens.iter().any(|t| is_prefix(t));
+    let haystack = |needle: &str| -> bool {
+        let n = needle.to_lowercase();
+        host.name.to_lowercase().contains(&n)
+            || host.host.to_lowercase().contains(&n)
+            || effective_username.to_lowercase().contains(&n)
+            || host.note.as_deref().is_some_and(|note| note.to_lowercase().contains(&n))
+            || host.group.to_lowercase().contains(&n)
+            || host.tags.iter().any(|tag| tag.to_lowercase().contains(&n))
+    };
+    if !has_prefix {
+        return haystack(q);
+    }
+    for tok in tokens {
+        let lower = tok.to_lowercase();
+        if let Some(v) = lower.strip_prefix("group:") {
+            if v.is_empty() {
+                continue;
+            }
+            if host.group.trim().to_lowercase() != v {
+                return false;
+            }
+        } else if let Some(v) = lower.strip_prefix("tag:") {
+            if v.is_empty() {
+                continue;
+            }
+            if !host.tags.iter().any(|tag| tag.trim().to_lowercase() == v) {
+                return false;
+            }
+        } else if let Some(v) = lower.strip_prefix("is:") {
+            if v.is_empty() {
+                continue;
+            }
+            match v {
+                "fav" => {
+                    if !host.favorite {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else if !haystack(tok) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 列表过滤输入状态。
@@ -1289,7 +1405,9 @@ pub struct App {
     pub vault: Option<Vault>,
     /// 主机列表（与 `config.hosts` 同步）。
     pub hosts: Vec<HostConfig>,
-    /// 当前选中的主机下标。
+    /// 侧栏当前可见主机的原始下标（收藏置顶 + 排序 + 过滤后的视图索引）。
+    pub visible_hosts: Vec<usize>,
+    /// 当前选中的主机下标（原始 `hosts` 下标）。
     pub selected_host: usize,
     pub focus: Focus,
     /// 当前键盘模式（默认 [`Mode::Command`]）。
@@ -1419,8 +1537,16 @@ impl App {
         // 回退默认值同时写回内存配置，避免后续保存仍带非法值。
         config.general.wheel_scroll_lines = wheel_scroll_lines;
         config.general.wheel_gesture_quiet_ms = wheel_gesture_quiet_ms;
+        // R13：host_sort 非法值报错并回退 manual。
+        if let Err(e) = validate_host_sort(&config.general.host_sort) {
+            config_errors.push(format!("配置无效：{e}（已回退默认值 manual）"));
+            config.general.host_sort = crate::config::default_host_sort();
+        }
         if let Err(e) = config.general.validate() {
-            if !e.contains("wheel_scroll_lines") && !e.contains("wheel_gesture_quiet_ms") {
+            if !e.contains("wheel_scroll_lines")
+                && !e.contains("wheel_gesture_quiet_ms")
+                && !e.contains("host_sort")
+            {
                 config_errors.push(format!("配置无效：{e}"));
             }
         }
@@ -1429,6 +1555,7 @@ impl App {
             config,
             vault,
             hosts,
+            visible_hosts: Vec::new(),
             selected_host: 0,
             focus: Focus::Terminal,
             mode: Mode::Command,
@@ -1480,6 +1607,8 @@ impl App {
             bell_last_shown: None,
             url_press: None,
         };
+
+        app.rebuild_visible_hosts();
 
         // 配置错误在启动时就提示给用户。
         let mut errors = config_errors;
@@ -2186,25 +2315,63 @@ impl App {
         }
     }
 
-    /// 侧栏过滤后的可见主机下标（原始 `hosts` 下标，按列表顺序）。
+    /// 计算侧栏当前可见主机下标（保存原始 `hosts` 下标）。
+    ///
+    /// 过滤语法见 [`host_matches_filter`]；收藏主机置顶，组内按 `general.host_sort`
+    /// 排序（`manual` 保持原始顺序、`name` 不区分大小写升序、`recent` 按最近连接时间降序；
+    /// 排序稳定，相同键保持原始顺序）。
     pub fn filtered_host_indices(&self) -> Vec<usize> {
-        self.hosts
+        let mut visible: Vec<usize> = self
+            .hosts
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                let q = &self.sidebar_filter;
-                if q.query.is_empty() {
-                    return true;
-                }
                 let eff_user = self.effective_username(h);
-                q.matches(&h.name)
-                    || q.matches(&h.host)
-                    || q.matches(&h.username)
-                    || q.matches(&eff_user)
-                    || h.note.as_deref().is_some_and(|n| q.matches(n))
+                host_matches_filter(&self.sidebar_filter.query, h, &eff_user)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        let sort_mode = self.config.general.host_sort.trim();
+        match sort_mode {
+            "name" => visible.sort_by(|&a, &b| {
+                let ha = &self.hosts[a];
+                let hb = &self.hosts[b];
+                hb.favorite
+                    .cmp(&ha.favorite)
+                    .then_with(|| ha.display_name().to_lowercase().cmp(&hb.display_name().to_lowercase()))
+            }),
+            "recent" => visible.sort_by(|&a, &b| {
+                let ha = &self.hosts[a];
+                let hb = &self.hosts[b];
+                hb.favorite.cmp(&ha.favorite).then_with(|| hb.last_connected_at.cmp(&ha.last_connected_at))
+            }),
+            // manual（以及未知值回退）：仅收藏置顶，其余保持原始顺序。
+            _ => visible.sort_by(|&a, &b| self.hosts[b].favorite.cmp(&self.hosts[a].favorite)),
+        }
+        visible
+    }
+
+    /// 重新生成 `visible_hosts` 视图索引（并确保选中下标不越界）。
+    pub fn rebuild_visible_hosts(&mut self) {
+        self.visible_hosts = self.filtered_host_indices();
+        if self.selected_host >= self.hosts.len() {
+            self.selected_host = self.hosts.len().saturating_sub(1);
+        }
+    }
+
+    /// 切换主机排序方式（校验非法值；保持当前选中主机，保存配置）。
+    pub fn set_host_sort(&mut self, sort: &str) -> Result<(), String> {
+        validate_host_sort(sort)?;
+        let selected_id = self.hosts.get(self.selected_host).map(|h| h.id.clone());
+        self.config.general.host_sort = sort.trim().to_string();
+        self.rebuild_visible_hosts();
+        if let Some(id) = selected_id {
+            if let Some(idx) = self.hosts.iter().position(|h| h.id == id) {
+                self.selected_host = idx;
+            }
+        }
+        self.force_redraw = true;
+        self.save_config_if_known()
     }
 
     /// 当前选中且在过滤结果中可见的主机下标；过滤后无匹配时为 `None`。
@@ -2247,6 +2414,7 @@ impl App {
         if let Some(first) = self.filtered_host_indices().first().copied() {
             self.selected_host = first;
         }
+        self.rebuild_visible_hosts();
         self.force_redraw = true;
     }
 
@@ -2263,6 +2431,7 @@ impl App {
     /// 清空侧栏过滤（保留当前选中主机）。
     pub fn clear_sidebar_filter(&mut self) {
         self.sidebar_filter.reset();
+        self.rebuild_visible_hosts();
         self.force_redraw = true;
     }
 
@@ -2339,6 +2508,7 @@ impl App {
             idx
         };
         self.selected_host = idx;
+        self.rebuild_visible_hosts();
         self.force_redraw = true;
         match self.save_config(cfg_path) {
             Ok(()) => {
@@ -2350,6 +2520,54 @@ impl App {
                 Err(e)
             }
         }
+    }
+
+    /// 引用指定主机的转发规则数量（删除主机确认框显示）。
+    pub fn forwards_referencing_host(&self, host_id: &str) -> usize {
+        self.forwards.rules.iter().filter(|r| r.host_id == host_id).count()
+    }
+
+    /// 删除主机以及引用该主机的转发规则并保存配置与 forwards.toml。
+    ///
+    /// 按 host id 保持选中；被删除的是当前选中主机时选中第一个可见主机（无则 clamp）。
+    /// 返回被一并删除的转发规则数量。
+    pub fn delete_host(&mut self, id: &str) -> Result<usize, String> {
+        let selected_id = self.hosts.get(self.selected_host).map(|h| h.id.clone());
+        self.hosts.retain(|h| h.id != id);
+        if let Some(sid) = selected_id.as_deref() {
+            if sid != id {
+                if let Some(idx) = self.hosts.iter().position(|h| h.id == sid) {
+                    self.selected_host = idx;
+                }
+            }
+        }
+        let removed_rule_ids: Vec<String> =
+            self.forwards.rules.iter().filter(|r| r.host_id == id).map(|r| r.id.clone()).collect();
+        self.forwards.rules.retain(|r| r.host_id != id);
+        for rid in &removed_rule_ids {
+            self.forward_runtime.remove(rid);
+            self.forward_pending_restart.remove(rid);
+        }
+        self.rebuild_visible_hosts();
+        let selected_missing = self.selected_host >= self.hosts.len()
+            || self.hosts.get(self.selected_host).is_none()
+            || !self.visible_hosts.contains(&self.selected_host);
+        if selected_missing {
+            if let Some(first) = self.visible_hosts.first().copied() {
+                self.selected_host = first;
+            } else {
+                self.selected_host = self.hosts.len().saturating_sub(1);
+            }
+        }
+        self.force_redraw = true;
+        self.config.hosts = self.hosts.clone();
+        if let Some(path) = self.config_path.clone() {
+            self.config.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+        }
+        if !removed_rule_ids.is_empty() {
+            self.save_forwards()?;
+        }
+        Ok(removed_rule_ids.len())
     }
 
     // ---- 凭证体系：主机解析 / 凭证管理 / 编辑与选择 ---------------------
@@ -5238,13 +5456,16 @@ impl App {
                     match key.code {
                         KeyCode::Esc => {}
                         KeyCode::Enter => {
-                            if h.field == 4 {
+                            if h.field == HOST_AUTH_FIELD {
                                 // 认证方式：循环切换。
                                 h.draft.auth = match h.draft.auth {
                                     AuthKind::Password => AuthKind::Key,
                                     AuthKind::Key => AuthKind::KeyOrPassword,
                                     AuthKind::KeyOrPassword => AuthKind::Password,
                                 };
+                                self.modal = Some(Modal::HostEditor(h));
+                            } else if h.field == HOST_FAVORITE_FIELD {
+                                h.draft.favorite = !h.draft.favorite;
                                 self.modal = Some(Modal::HostEditor(h));
                             } else if h.field == HOST_CREDENTIAL_FIELD {
                                 // 凭证字段：打开凭证选择列表（已有凭证 / 新建凭证 / 不使用）。
@@ -6302,10 +6523,33 @@ impl App {
         } else {
             summary
         };
+        self.rebuild_visible_hosts();
         match self.save_config_if_known() {
             Ok(()) => Some(Ok(status)),
             Err(e) => Some(Err(e)),
         }
+    }
+
+    /// 当前 Unix 时间戳（秒）；独立函数便于测试替换逻辑。
+    fn now_unix(&self) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    /// 连接成功（Ready）时更新主机 `last_connected_at` 并按当前排序重建视图、保存配置
+    /// （只写 `config.toml`，不触碰 vault/forwards）。
+    pub fn mark_host_connected(&mut self, host_id: &str) -> Result<(), String> {
+        let now = self.now_unix();
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+            h.last_connected_at = now;
+        }
+        for rec in &mut self.sessions {
+            if rec.host_id == host_id {
+                rec.host.last_connected_at = now;
+            }
+        }
+        self.config.hosts = self.hosts.clone();
+        self.rebuild_visible_hosts();
+        self.save_config_if_known()
     }
 
     /// 处理连接成功：把传输层会话挂到记录上并进入 Connected。
@@ -6331,8 +6575,18 @@ impl App {
         if self.active.is_none() {
             self.active = Some(idx);
         }
+        // R13：连接成功（Ready）更新内存 last_connected_at，并与 known_hosts 一起保存配置。
+        let host_id = self.sessions[idx].host_id.clone();
+        let now = self.now_unix();
+        self.sessions[idx].host.last_connected_at = now;
+        let save_err = self.mark_host_connected(&host_id).err();
         self.force_redraw = true;
-        self.set_status(format!("已连接到 {name} ({target})"), StatusKind::Success);
+        match save_err {
+            Some(e) => {
+                self.set_status(format!("已连接到 {name} ({target})，但{e}"), StatusKind::Error);
+            }
+            None => self.set_status(format!("已连接到 {name} ({target})"), StatusKind::Success),
+        }
         true
     }
 
@@ -7882,13 +8136,15 @@ impl HostEditorModal {
     /// 字段 4（认证方式）不可直接编辑，按 `Enter` 循环切换，所以这里不提供可变引用。
     pub fn field_value_mut(&mut self) -> &mut String {
         match self.field {
-            0 => &mut self.draft.name,
-            1 => &mut self.draft.host,
-            2 => &mut self.draft.port,
-            3 => &mut self.draft.username,
-            5 => &mut self.draft.private_key_path,
-            6 => &mut self.draft.note,
+            HOST_NAME_FIELD => &mut self.draft.name,
+            HOST_HOST_FIELD => &mut self.draft.host,
+            HOST_PORT_FIELD => &mut self.draft.port,
+            HOST_USERNAME_FIELD => &mut self.draft.username,
+            HOST_KEY_PATH_FIELD => &mut self.draft.private_key_path,
+            HOST_NOTE_FIELD => &mut self.draft.note,
             HOST_PROXY_URL_FIELD => &mut self.draft.proxy_url,
+            HOST_GROUP_FIELD => &mut self.draft.group,
+            HOST_TAGS_FIELD => &mut self.draft.tags,
             _ => &mut self.draft.name,
         }
     }
@@ -7896,37 +8152,33 @@ impl HostEditorModal {
     /// 指定字段的只读值。
     pub fn field_value_at(&self, idx: usize) -> String {
         match idx {
-            0 => self.draft.name.clone(),
-            1 => self.draft.host.clone(),
-            2 => self.draft.port.clone(),
-            3 => self.draft.username.clone(),
-            4 => self.draft.auth.label().to_string(),
-            5 => self.draft.private_key_path.clone(),
-            6 => self.draft.note.clone(),
+            HOST_NAME_FIELD => self.draft.name.clone(),
+            HOST_HOST_FIELD => self.draft.host.clone(),
+            HOST_PORT_FIELD => self.draft.port.clone(),
+            HOST_USERNAME_FIELD => self.draft.username.clone(),
+            HOST_AUTH_FIELD => self.draft.auth.label().to_string(),
+            HOST_KEY_PATH_FIELD => self.draft.private_key_path.clone(),
+            HOST_NOTE_FIELD => self.draft.note.clone(),
             HOST_CREDENTIAL_FIELD => self.credential_display(),
             HOST_JUMP_FIELD => self.jump_display(),
             HOST_PROXY_URL_FIELD => self.draft.proxy_url.clone(),
             HOST_PROXY_CRED_FIELD => self.proxy_credential_display(),
+            HOST_GROUP_FIELD => self.draft.group.clone(),
+            HOST_TAGS_FIELD => self.draft.tags.clone(),
+            HOST_FAVORITE_FIELD => {
+                if self.draft.favorite {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
+            }
             _ => String::new(),
         }
     }
 
     /// 当前字段的只读值。
     pub fn field_value(&self) -> String {
-        match self.field {
-            0 => self.draft.name.clone(),
-            1 => self.draft.host.clone(),
-            2 => self.draft.port.clone(),
-            3 => self.draft.username.clone(),
-            4 => self.draft.auth.label().to_string(),
-            5 => self.draft.private_key_path.clone(),
-            6 => self.draft.note.clone(),
-            HOST_CREDENTIAL_FIELD => self.credential_display(),
-            HOST_JUMP_FIELD => self.jump_display(),
-            HOST_PROXY_URL_FIELD => self.draft.proxy_url.clone(),
-            HOST_PROXY_CRED_FIELD => self.proxy_credential_display(),
-            _ => String::new(),
-        }
+        self.field_value_at(self.field)
     }
 }
 
@@ -7940,6 +8192,7 @@ pub fn parse_port_input(input: &str, label: &str) -> Result<u16, String> {
 
 /// 应用需要执行的动作。
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Action {
     /// 什么都不做（占位）。
     None,
@@ -9632,6 +9885,9 @@ mod tests {
             proxy_jump: None,
             proxy_url: String::new(),
             proxy_auth_ref: None,
+            group: String::new(),
+            tags: String::new(),
+            favorite: false,
             last_connected_at: 0,
         };
         assert!(d.validate().unwrap_err().contains("用户名"));
@@ -11835,5 +12091,305 @@ mod tests {
         assert_eq!(status.kind, StatusKind::Error);
         assert!(status.text.contains("无法打开：无法启动 opener"), "{}", status.text);
         assert!(status.text.contains("复制到剪贴板失败"), "{}", status.text);
+    }
+    // ---- R13：分组/标签/收藏、排序与过滤增强 --------------------------------
+
+    #[test]
+    fn r13_parse_tags_trims_drops_empty_and_dedupes() {
+        assert_eq!(parse_tags(" web, linux ,, web ,  db "), vec!["web", "linux", "db"]);
+        assert!(parse_tags(" , , ").is_empty());
+    }
+
+    #[test]
+    fn r13_host_draft_roundtrip_and_editor_fields() {
+        let mut h = HostConfig::new("id", "name", "host");
+        h.username = "u".into();
+        h.group = "prod".into();
+        h.tags = vec!["web".into(), "linux".into()];
+        h.favorite = true;
+        let draft = HostDraft::from_host(&h);
+        assert_eq!(draft.group, "prod");
+        assert_eq!(draft.tags, "web, linux");
+        assert!(draft.favorite);
+        let back = draft.to_host();
+        assert_eq!(back, h);
+        assert_eq!(back.tags, vec!["web", "linux"]);
+
+        // 编辑器字段常量与可编辑字段映射。
+        assert_eq!(HOST_FIELDS.len(), 14);
+        assert_eq!(HOST_FIELDS[HOST_GROUP_FIELD], "分组");
+        assert_eq!(HOST_FIELDS[HOST_TAGS_FIELD], "标签");
+        assert_eq!(HOST_FIELDS[HOST_FAVORITE_FIELD], "收藏");
+        let mut m = HostEditorModal::for_existing(&h, None);
+        m.field = HOST_GROUP_FIELD;
+        assert_eq!(m.field_value(), "prod");
+        m.field_value_mut().push_str("-cn");
+        assert_eq!(m.draft.group, "prod-cn");
+        m.field = HOST_TAGS_FIELD;
+        m.field_value_mut().push_str(", db");
+        assert_eq!(m.field_value_at(HOST_TAGS_FIELD), "web, linux, db");
+        assert_eq!(m.field_value_at(HOST_FAVORITE_FIELD), "是");
+        // Enter 切换收藏开关。
+        let mut a = app();
+        let mut ed = HostEditorModal::for_new_host("root");
+        ed.field = HOST_FAVORITE_FIELD;
+        ed.editing = false;
+        a.modal = Some(Modal::HostEditor(ed));
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert!(h.draft.favorite);
+                assert_eq!(h.field_value_at(HOST_FAVORITE_FIELD), "是");
+            }
+            other => panic!("应仍在主机编辑框：{other:?}"),
+        }
+    }
+
+    fn r13_host(
+        id: &str,
+        name: &str,
+        host: &str,
+        group: &str,
+        tags: &[&str],
+        favorite: bool,
+        ts: u64,
+    ) -> HostConfig {
+        let mut h = HostConfig::new(id, name, host);
+        h.username = "root".into();
+        h.group = group.into();
+        h.tags = tags.iter().map(|s| s.to_string()).collect();
+        h.favorite = favorite;
+        h.last_connected_at = ts;
+        h
+    }
+
+    #[test]
+    fn r13_sidebar_filter_prefixes_and_old_behavior() {
+        let mut cfg = AppConfig::default();
+        let mut h1 = r13_host("h1", "alpha", "10.0.0.1", "Prod", &["web", "Linux"], true, 0);
+        h1.note = Some("prod db".into());
+        let mut h2 = r13_host("h2", "beta two", "10.0.0.2", "staging", &["db"], false, 0);
+        h2.note = Some("db prod".into());
+        let h3 = r13_host("h3", "gamma", "10.0.0.3", "", &[], false, 0);
+        cfg.hosts.extend([h1, h2, h3]);
+        let mut a = app_with(cfg);
+
+        let q = |a: &mut App, query: &str| -> Vec<usize> {
+            a.sidebar_filter.query = query.to_string();
+            a.filtered_host_indices()
+        };
+        assert_eq!(q(&mut a, ""), vec![0, 1, 2]);
+        assert_eq!(q(&mut a, "   "), vec![0, 1, 2], "空白 trim 后匹配全部");
+        // 无前缀：保持旧整体子串（含空格按原样匹配单个字段）。
+        assert_eq!(q(&mut a, "prod db"), vec![0]);
+        assert_eq!(q(&mut a, "db prod"), vec![1]);
+        assert_eq!(q(&mut a, "ALPHA"), vec![0]);
+        assert_eq!(q(&mut a, "prod"), vec![0, 1], "普通 token 也匹配 group 子串");
+        assert_eq!(q(&mut a, "linux"), vec![0], "普通 token 匹配标签子串");
+        // 前缀：精确匹配 group / tag / is:fav，大小写不敏感。
+        assert_eq!(q(&mut a, "group:prod"), vec![0]);
+        assert_eq!(q(&mut a, "GROUP:PROD"), vec![0]);
+        assert_eq!(q(&mut a, "group:pro"), Vec::<usize>::new(), "group 精确匹配而非子串");
+        assert_eq!(q(&mut a, "tag:linux"), vec![0]);
+        assert_eq!(q(&mut a, "TAG:DB"), vec![1]);
+        assert_eq!(q(&mut a, "tag:li"), Vec::<usize>::new(), "tag 精确匹配而非子串");
+        assert_eq!(q(&mut a, "is:fav"), vec![0]);
+        assert_eq!(q(&mut a, "IS:FAV"), vec![0]);
+        // 组合 AND。
+        assert_eq!(q(&mut a, "group:prod tag:web is:fav alpha"), vec![0]);
+        assert_eq!(q(&mut a, "group:prod tag:web alpha 2.2.2"), Vec::<usize>::new());
+        assert_eq!(q(&mut a, "group:prod admin"), Vec::<usize>::new());
+        // 空值前缀无约束。
+        assert_eq!(q(&mut a, "group:"), vec![0, 1, 2]);
+        assert_eq!(q(&mut a, "tag: is:"), vec![0, 1, 2]);
+        assert_eq!(q(&mut a, "group: is:fav"), vec![0]);
+        assert_eq!(q(&mut a, "group: tag:"), vec![0, 1, 2]);
+        // 无匹配。
+        assert!(q(&mut a, "group:nope").is_empty());
+        assert!(q(&mut a, "zzz").is_empty());
+        assert!(q(&mut a, "is:other").is_empty());
+    }
+
+    #[test]
+    fn r13_sidebar_filter_matches_credential_effective_username() {
+        use crate::vault::{Credential, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vpath, "master").unwrap();
+        vault.set("cred-1", Credential::with_password("生产", "creduser", "pw"));
+        vault.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+        let mut host = r13_host("h1", "alpha", "10.0.0.1", "", &[], false, 0);
+        host.username = "display-user".into();
+        host.credential_ref = Some("cred-1".into());
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(host);
+        let mut a = App::new(cfg, Some(vault));
+        a.sidebar_filter.query = "creduser".into();
+        assert_eq!(a.filtered_host_indices(), vec![0], "应匹配凭证用户名");
+        a.sidebar_filter.query = "display-user".into();
+        assert!(a.filtered_host_indices().is_empty(), "凭证用户名优先于 host.username");
+    }
+
+    #[test]
+    fn r13_visible_hosts_sorting_favorites_and_stability() {
+        let mut cfg = AppConfig::default();
+        let hosts = vec![
+            r13_host("h1", "delta", "1.1.1.1", "", &[], false, 10),
+            r13_host("h2", "Bravo", "2.2.2.2", "", &[], true, 5),
+            r13_host("h3", "charlie", "3.3.3.3", "", &[], false, 30),
+            r13_host("h4", "alpha", "4.4.4.4", "", &[], true, 20),
+            r13_host("h5", "echo", "5.5.5.5", "", &[], false, 10),
+        ];
+        cfg.hosts = hosts.clone();
+        let mut a = app_with(cfg);
+        // manual：收藏 h2,h4 置顶，其余保持原始顺序。
+        assert_eq!(a.filtered_host_indices(), vec![1, 3, 0, 2, 4]);
+        assert_eq!(a.visible_hosts, vec![1, 3, 0, 2, 4]);
+
+        // name：收藏组内升序 alpha(h4), Bravo(h2)；非收藏 delta? charlie, delta, echo。
+        a.set_host_sort("name").unwrap();
+        assert_eq!(a.visible_hosts, vec![3, 1, 2, 0, 4]);
+        // recent：收藏按时间降序 h4(20),h2(5)；非收藏 h3(30), h1(10)/h5(10) 保持原顺序。
+        a.set_host_sort("recent").unwrap();
+        assert_eq!(a.visible_hosts, vec![3, 1, 2, 0, 4]);
+        // 稳定：相同 last_connected_at 保持原始顺序。
+        assert!(a.visible_hosts.iter().position(|&i| i == 0) < a.visible_hosts.iter().position(|&i| i == 4));
+        // recent 按时间降序（h3 ts=30 在非收藏最前）。
+        assert_eq!(a.visible_hosts[2], 2);
+
+        // 非法值报错且不改变当前排序。
+        assert!(a.set_host_sort("bogus").is_err());
+        assert_eq!(a.config.general.host_sort, "recent");
+        // set 排序保持选中主机 id。
+        a.selected_host = 2;
+        a.set_host_sort("name").unwrap();
+        assert_eq!(a.hosts[a.selected_host].id, "h3");
+    }
+
+    #[test]
+    fn r13_invalid_host_sort_in_config_falls_back_to_manual_with_error_status() {
+        let mut cfg = AppConfig::default();
+        cfg.general.host_sort = "bogus".into();
+        cfg.hosts.push(r13_host("h1", "a", "1.1.1.1", "", &[], true, 0));
+        cfg.hosts.push(r13_host("h2", "b", "2.2.2.2", "", &[], false, 0));
+        let a = app_with(cfg);
+        assert_eq!(a.config.general.host_sort, "manual");
+        assert_eq!(a.visible_hosts, vec![0, 1], "回退 manual 后收藏置顶");
+        let status = a.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("host_sort") && status.text.contains("manual"), "{}", status.text);
+    }
+
+    #[test]
+    fn r13_sorted_view_keyboard_navigation_and_enter_use_original_mapping() {
+        let cfg = AppConfig {
+            hosts: vec![
+                r13_host("h1", "alpha", "1.1.1.1", "", &[], false, 0),
+                r13_host("h2", "beta", "2.2.2.2", "", &[], true, 0),
+                r13_host("h3", "gamma", "3.3.3.3", "", &[], false, 0),
+            ],
+            ..Default::default()
+        };
+        let mut a = app_with(cfg);
+        a.focus = Focus::Sidebar;
+        a.sidebar_visible = true;
+        // 视图顺序：h2(原始 1), h1(0), h3(2)。
+        assert_eq!(a.visible_hosts, vec![1, 0, 2]);
+        a.selected_host = 1;
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_host, 0);
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_host, 2);
+        a.handle_key(ch('k'));
+        assert_eq!(a.selected_host, 0);
+        a.handle_key(ch('g'));
+        assert_eq!(a.selected_host, 1);
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(actions.as_slice(), [Action::Connect { host_id, .. }] if host_id == "h2"),
+            "{actions:?}"
+        );
+        // 删除当前选中主机后按 host id 保持其余选中（若仍存在）。
+        a.selected_host = 0; // h1
+        let mut app2 = app_with(AppConfig { hosts: a.hosts.clone(), ..Default::default() });
+        app2.selected_host = 2; // h3
+        let removed = app2.delete_host("h1").unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(app2.hosts[app2.selected_host].id, "h3");
+        assert_eq!(app2.visible_hosts, vec![0, 1], "删除后重建视图：h2(0), h3(1)");
+    }
+
+    #[test]
+    fn r13_delete_host_removes_referencing_forwards_and_saves() {
+        use crate::forward::{ForwardsFile, PortForwardRule};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let fwd_path = dir.path().join("forwards.toml");
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(r13_host("h1", "alpha", "1.1.1.1", "", &[], false, 0));
+        cfg.hosts.push(r13_host("h2", "beta", "2.2.2.2", "", &[], false, 0));
+        let mut a = app_with(cfg);
+        a.set_config_path(&cfg_path);
+        let mut r1 = PortForwardRule {
+            id: "f-1".into(),
+            name: "one".into(),
+            host_id: "h1".into(),
+            kind: crate::forward::ForwardKind::Local,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 18001,
+            target_host: "10.0.0.1".into(),
+            target_port: 80,
+            auto_start: false,
+        };
+        let mut r2 = r1.clone();
+        r2.id = "f-2".into();
+        r2.name = "two".into();
+        r2.host_id = "h2".into();
+        r1.bind_port = 18002;
+        a.set_forwards(ForwardsFile { rules: vec![r1, r2] }, Some(fwd_path.clone()));
+        assert_eq!(a.forwards_referencing_host("h1"), 1);
+        a.selected_host = 1; // h2
+        let removed = a.delete_host("h1").unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(a.hosts.len(), 1);
+        assert_eq!(a.hosts[0].id, "h2");
+        assert_eq!(a.hosts[a.selected_host].id, "h2", "按 host id 保持选中");
+        assert_eq!(a.forwards.rules.len(), 1);
+        assert_eq!(a.forwards.rules[0].host_id, "h2");
+        assert_eq!(AppConfig::load(&cfg_path).unwrap().hosts.len(), 1, "配置应保存");
+        assert_eq!(ForwardsFile::load(&fwd_path).unwrap().rules.len(), 1, "forwards 应保存");
+        assert_eq!(a.forwards_referencing_host("h1"), 0);
+
+        // 删除当前选中主机：选中项 clamp。
+        let removed = a.delete_host("h2").unwrap();
+        assert_eq!(removed, 1);
+        assert!(a.hosts.is_empty());
+        assert_eq!(a.selected_host, 0);
+        assert!(a.forwards.rules.is_empty());
+        assert!(AppConfig::load(&cfg_path).unwrap().hosts.is_empty());
+        assert!(ForwardsFile::load(&fwd_path).unwrap().rules.is_empty());
+    }
+
+    #[test]
+    fn r13_mark_host_connected_updates_timestamp_and_saves_config_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(r13_host("h1", "alpha", "1.1.1.1", "", &[], false, 0));
+        cfg.known_hosts.insert("1.1.1.1:22".into(), "SHA256:known".into());
+        let mut a = app_with(cfg);
+        a.set_config_path(&cfg_path);
+        assert_eq!(a.hosts[0].last_connected_at, 0);
+        a.mark_host_connected("h1").unwrap();
+        assert!(a.hosts[0].last_connected_at > 0);
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.hosts[0].last_connected_at, a.hosts[0].last_connected_at);
+        assert_eq!(saved.known_hosts.get("1.1.1.1:22").map(String::as_str), Some("SHA256:known"));
+        assert!(!dir.path().join("vault.bin").exists(), "不应写 vault");
+        assert!(!dir.path().join("forwards.toml").exists(), "不应写 forwards");
+        // recent 排序立即反映新连接时间。
+        a.set_host_sort("recent").unwrap();
+        assert_eq!(a.hosts[a.selected_host].id, "h1");
     }
 }

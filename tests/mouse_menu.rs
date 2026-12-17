@@ -650,7 +650,7 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         proxy_credential_name: None,
     }));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 11, "11 个字段行都应可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 14, "14 个字段行都应可点");
     let field_user = row_rect(&app, 3);
     let actions = click_rect(&mut app, field_user);
     assert!(actions.is_empty());
@@ -1071,7 +1071,7 @@ fn host_editor_credential_row_click_opens_chooser_and_mouse_selects() {
     let host = HostConfig::new("new", "web", "10.0.0.9");
     app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&host, None)));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 11, "11 个字段行可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 14, "14 个字段行可点");
     let cred_row = row_rect(&app, 7);
     let actions = click_rect(&mut app, cred_row);
     assert!(actions.is_empty());
