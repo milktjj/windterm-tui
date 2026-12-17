@@ -146,6 +146,14 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl HostConfig {
     pub fn new(id: impl Into<String>, name: impl Into<String>, host: impl Into<String>) -> Self {
         Self {
@@ -288,6 +296,9 @@ pub struct GeneralConfig {
         skip_serializing_if = "is_default_auto_reconnect_max_attempts"
     )]
     pub auto_reconnect_max_attempts: u32,
+    /// 是否显示顶部会话栏（默认 true；高度不足时仍会自动隐藏）。
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub session_bar: bool,
 }
 
 impl GeneralConfig {
@@ -322,6 +333,7 @@ impl Default for GeneralConfig {
             ssh_proxy_auth_ref: None,
             auto_reconnect: false,
             auto_reconnect_max_attempts: default_auto_reconnect_max_attempts(),
+            session_bar: true,
         }
     }
 }
@@ -602,5 +614,19 @@ mod tests {
         assert!(re.is_match("Password:"));
         assert!(re.is_match("请输入密码："));
         assert!(!re.is_match("hello world"));
+    }
+
+    #[test]
+    fn session_bar_default_true_and_roundtrip() {
+        let g = GeneralConfig::default();
+        assert!(g.session_bar, "session_bar 默认应为 true");
+        let text = toml::to_string(&g).unwrap();
+        assert!(!text.contains("session_bar"), "默认 true 不写出：{text}");
+        let custom: GeneralConfig = toml::from_str("session_bar = false\n").unwrap();
+        assert!(!custom.session_bar);
+        let out = toml::to_string(&custom).unwrap();
+        assert!(out.contains("session_bar = false"), "{out}");
+        let parsed: GeneralConfig = toml::from_str(&out).unwrap();
+        assert!(!parsed.session_bar);
     }
 }

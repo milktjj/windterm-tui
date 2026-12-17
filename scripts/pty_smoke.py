@@ -8,7 +8,8 @@
  4. 命令模式按 b 开关侧栏；l 把焦点切到侧栏、a 新建主机并保存（写入 config.toml）；
  5. g（选到第一台主机）→ Enter（连接并进入终端模式）；
  6. 终端模式按 Esc 回到命令模式、再按 i 进入终端模式，执行 `echo PTY_SMOKE_OK`；
- 7. Esc 回到命令模式后按 q 退出；清理：结束进程、杀掉 sshd、删除临时目录。
+ 7. 检查会话栏已显示 `[1] smokehost`，命令模式按 w 弹出关闭会话确认后 Esc 取消；
+ 8. Esc 回到命令模式后按 q 退出；清理：结束进程、杀掉 sshd、删除临时目录。
 
 用法： python3 scripts/pty_smoke.py [--binary target/debug/wtui]
 退出码 0 表示通过。
@@ -384,6 +385,11 @@ def main():
             return 1
         pump(0.5)
         log("PASS-2 已通过命令模式侧栏 Enter 连接（进入终端模式）")
+        if not wait_for("[1] smokehost", 5):
+            log("失败：会话栏没有显示活动会话 chip [1] smokehost")
+            log(repr(strip_ansi(bytes(captured))[-2500:]))
+            return 1
+        log("PASS-2d 会话栏已渲染活动会话 chip（[1] smokehost）")
 
         # 终端模式 Esc：退回命令模式（不发给远端）。
         mark = len(captured)
@@ -413,9 +419,18 @@ def main():
             return 1
         log("PASS-3 远端输出已渲染到屏幕（PTY_SMOKE_OK）")
 
-        # 退出：Esc 回命令模式 → q（有活动会话时弹出退出确认）→ y 确认退出。
+        # 退出：Esc 回命令模式 → w 弹出关闭会话确认（Esc 取消）→ q → y 确认退出。
         os.write(fd, b"\x1b")
         time.sleep(0.2)
+        mark = len(captured)
+        os.write(fd, b"w")
+        if not wait_for("确定要关闭会话", 5, mark):
+            log("失败：活动会话按 w 没有出现关闭会话确认框")
+            log(repr(strip_ansi(bytes(captured[mark:]))[-2000:]))
+            return 1
+        os.write(fd, b"\x1b")
+        time.sleep(0.3)
+        log("PASS-3b 活动会话按 w 弹出关闭确认框，Esc 取消")
         mark = len(captured)
         os.write(fd, b"q")
         if not wait_for("确定退出", 5, mark):

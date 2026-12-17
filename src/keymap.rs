@@ -66,6 +66,7 @@ pub enum Intent {
     ManageCredentials,
     PrevSession,
     NextSession,
+    SelectSession,
     SendRawEsc,
     CycleFocusNext,
     CycleFocusPrev,
@@ -183,6 +184,7 @@ pub enum IntentId {
     ManageCredentials,
     PrevSession,
     NextSession,
+    SelectSession,
     SendRawEsc,
     CycleFocusNext,
     CycleFocusPrev,
@@ -229,6 +231,7 @@ impl IntentId {
         IntentId::ManageCredentials,
         IntentId::PrevSession,
         IntentId::NextSession,
+        IntentId::SelectSession,
         IntentId::SendRawEsc,
         IntentId::CycleFocusNext,
         IntentId::CycleFocusPrev,
@@ -275,6 +278,7 @@ impl IntentId {
             IntentId::ManageCredentials => "manage_credentials",
             IntentId::PrevSession => "prev_session",
             IntentId::NextSession => "next_session",
+            IntentId::SelectSession => "select_session",
             IntentId::SendRawEsc => "send_raw_esc",
             IntentId::CycleFocusNext => "cycle_focus_next",
             IntentId::CycleFocusPrev => "cycle_focus_prev",
@@ -329,6 +333,7 @@ impl Intent {
             Intent::ManageCredentials => IntentId::ManageCredentials,
             Intent::PrevSession => IntentId::PrevSession,
             Intent::NextSession => IntentId::NextSession,
+            Intent::SelectSession => IntentId::SelectSession,
             Intent::SendRawEsc => IntentId::SendRawEsc,
             Intent::CycleFocusNext => IntentId::CycleFocusNext,
             Intent::CycleFocusPrev => IntentId::CycleFocusPrev,
@@ -603,6 +608,10 @@ fn has_any_session(app: &App) -> bool {
     app.active.is_some()
 }
 
+fn sftp_usable(app: &App) -> bool {
+    app.active_sftp_allowed()
+}
+
 fn focus_terminal(app: &App) -> bool {
     app.focus == Focus::Terminal
 }
@@ -650,7 +659,7 @@ pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('?')], "?", Intent::Help, "帮助", always, always, 1, false),
     bind(&[ch('q')], "q", Intent::Quit, "退出", always, always, 1, false),
     bind(&[ch('b')], "b", Intent::ToggleSidebar, "开关侧栏", always, always, 1, false),
-    bind(&[ch('s')], "s", Intent::ToggleSftp, "开关 SFTP", always, always, 1, false),
+    bind(&[ch('s')], "s", Intent::ToggleSftp, "开关 SFTP", always, sftp_usable, 1, false),
     bind(&[ch('R')], "R", Intent::Reconnect, "重连", always, has_reconnectable_session, 2, false),
     bind(&[ch('X')], "X", Intent::Disconnect, "断开", always, has_disconnectable_session, 2, false),
     bind(&[ch('w')], "w", Intent::CloseSession, "关闭会话", always, has_any_session, 2, false),
@@ -658,6 +667,16 @@ pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('C')], "C", Intent::ManageCredentials, "凭证管理", always, always, 2, false),
     bind(&[ch('[')], "[", Intent::PrevSession, "上一个会话", always, has_any_session, 2, false),
     bind(&[ch(']')], "]", Intent::NextSession, "下一个会话", always, has_any_session, 2, false),
+    bind(
+        &[ch('1'), ch('2'), ch('3'), ch('4'), ch('5'), ch('6'), ch('7'), ch('8'), ch('9')],
+        "1-9",
+        Intent::SelectSession,
+        "切换会话",
+        always,
+        has_any_session,
+        2,
+        false,
+    ),
     bind(
         &[plain(KeyCode::Esc)],
         "Esc",
@@ -1444,7 +1463,7 @@ fn wrap_text(text: &str, width: usize, indent: &str) -> Vec<String> {
 const MANUAL_LINES: &[&str] = &[
     "默认启动在「命令」模式：按键只操作界面，不发给远端；i 或终端焦点 Enter 进入「终端」模式。",
     "终端模式按键发给远端；Esc 回命令模式；再按一次命令模式 Esc 发送原始 ESC 字节 0x1b。",
-    "Tab / Shift+Tab、h/l、←/→ 切换焦点；[ / ] 上一个/下一个会话；焦点面板标题带 ▶。",
+    "Tab / Shift+Tab、h/l、←/→ 切换焦点；[ / ] 循环会话，1-9 切到第 N 条；w 关闭活动会话（活动/连接中先确认）。",
     "回滚：终端模式 PgUp/PgDn/Home 本地回滚（可配置）；终端焦点模式 j/k 按行、g/G 顶/底。",
     "命令模式终端焦点 PgUp/PgDn 原样发给远端；Home/End 本地回滚到顶/底。",
     "过滤：命令模式侧栏/SFTP 焦点按 / 过滤列表；Enter 确认保留结果，Esc 清空退出；终端焦点不支持过滤。",
@@ -1802,5 +1821,30 @@ mod tests {
         assert!(copy.matches(&ev(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
         assert!(!copy.matches(&ev(KeyCode::Char('c'), KeyModifiers::CONTROL)));
         assert!(copy.matches(&ev(KeyCode::Char('c'), KeyModifiers::SUPER)));
+    }
+
+    #[test]
+    fn digit_session_binding_is_in_keybar_help_and_matches_1_to_9() {
+        let mut a = app();
+        a.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let binding = GLOBAL_COMMAND.iter().find(|b| b.intent == Intent::SelectSession).expect("1-9 绑定");
+        assert_eq!(binding.display, "1-9");
+        for d in '1'..='9' {
+            assert!(binding.matches(&ev(KeyCode::Char(d), KeyModifiers::NONE)), "应匹配数字 {d}");
+        }
+        assert!(!binding.matches(&ev(KeyCode::Char('0'), KeyModifiers::NONE)));
+        let items = key_bar_items(&a);
+        let item = items
+            .iter()
+            .find(|i| i.display == "1-9")
+            .unwrap_or_else(|| panic!("提示栏应包含 1-9：{items:?}"));
+        assert_eq!(item.label, "切换会话");
+        assert!(item.enabled, "有活动会话时 1-9 应可用");
+        let help = help_lines(&a, 120).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(help.contains("1-9 切换会话"), "帮助应列出 1-9 切换会话：\n{help}");
+        // 无会话时仍展示但标记不可用。
+        let empty = app();
+        let items = key_bar_items(&empty);
+        assert!(items.iter().any(|i| i.display == "1-9" && !i.enabled));
     }
 }

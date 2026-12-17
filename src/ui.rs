@@ -20,7 +20,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout};
+use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout, SessionChipHit};
 use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
 use crate::session::{SessionRecord, SessionState};
@@ -51,10 +51,20 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
         x += w;
     }
 
+    // 会话栏：菜单条下方 1 行；配置开启、至少 1 条记录且总高度 ≥8 才显示。
+    let show_session_bar = app.config.general.session_bar && !app.sessions.is_empty() && area.height >= 8;
+    let session_height = u16::from(show_session_bar);
+    if show_session_bar {
+        let bar = Rect { x: area.x, y: area.y + menu_height, width: area.width, height: 1 };
+        layout.session_bar = Some(bar);
+        layout.session_chips = compute_session_chips(bar, app);
+    }
+
     let status_height = 1u16;
     let key_bar_height = 1u16;
-    let body_y = area.y + menu_height;
-    let body_height = area.height.saturating_sub(menu_height + key_bar_height + status_height);
+    let body_y = area.y + menu_height + session_height;
+    let body_height =
+        area.height.saturating_sub(menu_height + session_height + key_bar_height + status_height);
     let body = Rect { x: area.x, y: body_y, width: area.width, height: body_height };
     layout.key_bar = Rect {
         x: area.x,
@@ -85,7 +95,7 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout.sidebar = sidebar;
 
     // SFTP 面板占据终端区下方。
-    let (terminal_area, sftp_area) = if app.sftp_visible && main.height > 10 {
+    let (terminal_area, sftp_area) = if app.sftp_visible && app.active_sftp_allowed() && main.height > 10 {
         let sftp_height = (main.height / 3).clamp(6, 16);
         let term = Rect { x: main.x, y: main.y, width: main.width, height: main.height - sftp_height };
         let sp =
@@ -189,6 +199,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_sftp(frame, app, sp);
     }
     draw_menu_bar(frame, app, &layout);
+    draw_session_bar(frame, app, &layout);
     draw_key_bar(frame, app, layout.key_bar);
     draw_status(frame, app, layout.status);
     draw_menu_dropdown(frame, app, &layout);
@@ -203,6 +214,160 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     app.layout = layout;
     app.force_redraw = false;
+}
+
+/// 会话状态对应的符号（颜色与符号共同区分状态）。
+pub fn session_state_symbol(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Pending => "◌",
+        SessionState::Authenticating => "…",
+        SessionState::Connected => "●",
+        SessionState::Reconnecting => "↻",
+        SessionState::Disconnected => "○",
+        SessionState::Failed => "!",
+    }
+}
+
+/// 会话状态对应的颜色。
+pub fn session_state_color(state: SessionState) -> Color {
+    match state {
+        SessionState::Pending => Color::Yellow,
+        SessionState::Authenticating => Color::LightBlue,
+        SessionState::Connected => Color::Green,
+        SessionState::Reconnecting => Color::Magenta,
+        SessionState::Disconnected => Color::Gray,
+        SessionState::Failed => Color::Red,
+    }
+}
+
+const SESSION_BAR_BG: Color = Color::Rgb(22, 24, 32);
+const SESSION_CHIP_ACTIVE_BG: Color = Color::Rgb(58, 78, 108);
+
+fn session_chip_prefix_w(index: usize) -> usize {
+    format!("[{}] ", index + 1).len()
+}
+
+/// chip 固定宽度：`[n] ` + 空格 + 符号 + 空格 + `✕`。
+fn session_chip_fixed_width(index: usize) -> usize {
+    session_chip_prefix_w(index) + 4
+}
+
+fn session_chip_desired_width(rec: &SessionRecord, index: usize) -> usize {
+    session_chip_fixed_width(index) + UnicodeWidthStr::width(rec.host_label.as_str())
+}
+
+/// 生成恰好 `width` 列宽的 chip 文本（名称过长时用 `…` 截断，并保持尾部符号与 `✕`）。
+fn session_chip_text(rec: &SessionRecord, index: usize, width: usize) -> String {
+    let prefix = format!("[{}] ", index + 1);
+    let sym = session_state_symbol(rec.state);
+    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
+    if width <= prefix_w {
+        return truncate_to_width(&prefix, width);
+    }
+    let fixed = prefix_w + 4;
+    if width < fixed {
+        let base = format!("{} {}", prefix.trim_end(), sym);
+        return truncate_to_width(&base, width);
+    }
+    let name_w = width - fixed;
+    let name = if name_w == 0 {
+        String::new()
+    } else {
+        let truncated = truncate_to_width(&rec.host_label, name_w);
+        let used = UnicodeWidthStr::width(truncated.as_str());
+        format!("{truncated}{}", " ".repeat(name_w.saturating_sub(used)))
+    };
+    format!("{prefix}{name} {sym} ✕")
+}
+
+/// 按可用宽度分配会话 chip：当前活动 chip 始终保留，其余按顺序截断 `…` 或省略。
+fn compute_session_chips(bar: Rect, app: &App) -> Vec<SessionChipHit> {
+    let n = app.sessions.len();
+    if n == 0 || bar.width == 0 {
+        return Vec::new();
+    }
+    let active_idx = app.active.unwrap_or(0).min(n - 1);
+    let desired: Vec<usize> =
+        app.sessions.iter().enumerate().map(|(i, r)| session_chip_desired_width(r, i)).collect();
+    let budget = bar.width as usize;
+    let active_w = desired[active_idx].min(budget);
+    let remaining = budget - active_w;
+    let mut alloc: Vec<Option<usize>> = vec![None; n];
+    alloc[active_idx] = Some(active_w);
+    let mut remaining = remaining;
+    for i in 0..n {
+        if i == active_idx {
+            continue;
+        }
+        // 其余每个 chip 需要与前一个已渲染 chip 间隔 1 列，且至少保留省略后的名称 1 列。
+        let min_w = session_chip_fixed_width(i) + 1;
+        if remaining > desired[i] {
+            alloc[i] = Some(desired[i]);
+            remaining -= desired[i] + 1;
+        } else if remaining > min_w {
+            alloc[i] = Some(remaining - 1);
+            remaining = 0;
+        } else {
+            break;
+        }
+    }
+    let mut chips = Vec::new();
+    let mut x = bar.x;
+    let mut rendered = 0usize;
+    for (i, slot) in alloc.iter().enumerate() {
+        let Some(w) = *slot else { continue };
+        if rendered > 0 {
+            x = x.saturating_add(1);
+        }
+        if w == 0 || x >= bar.x + bar.width {
+            break;
+        }
+        let actual = (w as u16).min(bar.x + bar.width - x);
+        let rect = Rect::new(x, bar.y, actual, 1);
+        let close_rect = Rect::new(x + actual.saturating_sub(1), bar.y, 1, 1);
+        chips.push(SessionChipHit { session_id: app.sessions[i].id, index: i, rect, close_rect });
+        x += actual;
+        rendered += 1;
+    }
+    chips
+}
+
+/// 绘制顶部会话栏：每记录一个 chip，活动高亮；宽度不足时活动 chip 始终可见。
+fn draw_session_bar(frame: &mut Frame, app: &App, layout: &Layout) {
+    let Some(bar) = layout.session_bar else {
+        return;
+    };
+    if bar.width == 0 || bar.height == 0 {
+        return;
+    }
+    frame.render_widget(Paragraph::new("").style(Style::default().bg(SESSION_BAR_BG)), bar);
+    let mut right_edge = bar.x;
+    for hit in &layout.session_chips {
+        let Some(rec) = app.sessions.get(hit.index) else {
+            continue;
+        };
+        if hit.session_id != rec.id || hit.rect.width == 0 {
+            continue;
+        }
+        let active = app.active == Some(hit.index);
+        let color = session_state_color(rec.state);
+        let style = if active {
+            Style::default().fg(color).bg(SESSION_CHIP_ACTIVE_BG).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color).bg(SESSION_BAR_BG)
+        };
+        let text = session_chip_text(rec, hit.index, hit.rect.width as usize);
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), hit.rect);
+        right_edge = right_edge.max(hit.rect.x + hit.rect.width);
+    }
+    // 被省略的会话：若行尾有空余列，绘制 `…` 提示还有更多会话。
+    if layout.session_chips.len() < app.sessions.len() && right_edge < bar.x + bar.width && bar.width >= 2 {
+        let marker = Rect::new(right_edge, bar.y, 1, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled("…", Style::default().fg(Color::DarkGray).bg(SESSION_BAR_BG))),
+            marker,
+        );
+    }
 }
 
 /// 绘制顶部菜单条。
@@ -555,7 +720,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         },
         None => "离线".to_string(),
     };
-    let cwd = app.sftp.as_ref().map(|p| p.cwd.clone()).unwrap_or_else(|| "-".to_string());
+    let active_id = app.active_session().map(|s| s.id);
+    let cwd = app
+        .sftp
+        .as_ref()
+        .filter(|p| active_id.is_none_or(|id| p.session == id) && app.active_sftp_allowed())
+        .map(|p| p.cwd.clone())
+        .unwrap_or_else(|| "-".to_string());
     let focus = match app.focus {
         Focus::Terminal => "终端",
         Focus::Sidebar => "侧栏",

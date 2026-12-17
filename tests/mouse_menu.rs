@@ -831,7 +831,8 @@ fn terminal_mouse_wheel_and_drag_are_not_intercepted_by_menu_features() {
 fn host_and_sftp_context_menus_have_expected_item_count() {
     assert_eq!(menu_items(MenuKind::HostContext).len(), 6);
     assert_eq!(menu_items(MenuKind::SftpContext).len(), 7);
-    assert_eq!(menu_items(MenuKind::Session).len(), 3);
+    assert_eq!(menu_items(MenuKind::Session).len(), 4);
+    assert_eq!(menu_items(MenuKind::SessionContext).len(), 1);
     assert_eq!(menu_items(MenuKind::Host).len(), 7);
     assert_eq!(menu_items(MenuKind::View).len(), 3);
     assert_eq!(menu_items(MenuKind::Help).len(), 2);

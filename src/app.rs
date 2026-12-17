@@ -57,11 +57,28 @@ pub struct ModalLayout {
     pub rows: Vec<(Rect, usize)>,
 }
 
+/// 会话栏中一枚 chip 的命中矩形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionChipHit {
+    /// 对应会话记录 id。
+    pub session_id: SessionId,
+    /// 在 `App::sessions` 中的下标。
+    pub index: usize,
+    /// chip 整体区域（点击主体切换会话）。
+    pub rect: Rect,
+    /// 关闭 `✕` 命中区域（位于 chip 最右 1 列）。
+    pub close_rect: Rect,
+}
+
 /// 界面布局（每帧计算，供命中测试使用）。
 #[derive(Debug, Clone, Default)]
 pub struct Layout {
     /// 终端区域。
     pub terminal: ratatui::layout::Rect,
+    /// 会话栏区域（隐藏时为 `None`）。
+    pub session_bar: Option<ratatui::layout::Rect>,
+    /// 会话栏中可见 chip 的命中矩形（渲染顺序，resize 后重算）。
+    pub session_chips: Vec<SessionChipHit>,
     /// 侧栏区域（`None` 表示折叠）。
     pub sidebar: Option<ratatui::layout::Rect>,
     /// SFTP 面板区域。
@@ -95,6 +112,8 @@ pub struct OpenMenu {
     pub selected: usize,
     /// 右键上下文菜单的弹出坐标；顶部菜单条的下拉菜单为 `None`。
     pub anchor: Option<(u16, u16)>,
+    /// 上下文菜单针对的会话 id（会话 chip 右键菜单使用）。
+    pub session_target: Option<SessionId>,
 }
 
 /// 焦点区域。
@@ -607,6 +626,8 @@ pub enum ConfirmAction {
         path: String,
     },
     DisconnectSession(SessionId),
+    /// 用户确认关闭会话（Live/Pending/认证/重连中）。
+    CloseSession(SessionId),
     /// 用户确认退出程序。
     Quit,
 }
@@ -845,6 +866,8 @@ pub struct App {
     pub modal: Option<Modal>,
     /// 当前展开的菜单（顶部菜单条下拉或右键上下文菜单）。
     pub menu: Option<OpenMenu>,
+    /// 会话上下文菜单/关闭动作的目标会话（菜单被 take 后仍保留，执行后清除）。
+    pub menu_target_session: Option<SessionId>,
     pub status: Option<Status>,
     /// 密码提示匹配正则。
     pub prompt_re: Regex,
@@ -919,6 +942,7 @@ impl App {
             active: None,
             modal: None,
             menu: None,
+            menu_target_session: None,
             status: None,
             prompt_re,
             last_prompt: None,
@@ -1001,6 +1025,87 @@ impl App {
         id
     }
 
+    /// 切换到指定会话下标：显示对应终端/占位；清理旧 SFTP 单例并在返回 Live 时请求重载。
+    ///
+    /// 返回 `true` 表示会话栏仍希望显示 SFTP（`sftp_visible`）且新活动会话 Live 但面板已清理，
+    /// 需要主循环调用 `open_sftp_for_active` 重新加载。
+    pub fn activate_session_index(&mut self, idx: usize) -> bool {
+        if idx >= self.sessions.len() || self.active == Some(idx) {
+            return false;
+        }
+        let old_panel_session = self.sftp.as_ref().map(|p| p.session);
+        self.active = Some(idx);
+        self.mouse_anchor = None;
+        self.last_prompt = None;
+        self.dirty = false;
+        self.deactivate_filter_input();
+        let new_id = self.sessions[idx].id;
+        let live = self.sessions[idx].is_connected();
+        if let Some(panel_session) = old_panel_session {
+            if panel_session != new_id || !live {
+                self.sftp = None;
+                self.sftp_client = None;
+                self.sftp_filter = FilterState::default();
+            }
+        }
+        if !live {
+            if self.focus == Focus::Sftp {
+                self.focus = Focus::Terminal;
+            }
+            self.ensure_focus_visible();
+            self.force_redraw = true;
+            return false;
+        }
+        self.ensure_focus_visible();
+        self.force_redraw = true;
+        self.sftp_visible && self.sftp.is_none()
+    }
+
+    /// 按会话 id 切换活动会话。
+    pub fn activate_session_by_id(&mut self, id: SessionId) -> bool {
+        let Some(idx) = self.record_index_by_id(id) else {
+            return false;
+        };
+        self.activate_session_index(idx)
+    }
+
+    /// 请求关闭会话：Pending/Authenticating/Connected/Reconnecting 先弹确认；
+    /// Disconnected/Failed 直接返回关闭动作。
+    pub fn request_close_session(&mut self, id: SessionId) -> Vec<Action> {
+        let Some(rec) = self.record_by_id(id) else {
+            return Vec::new();
+        };
+        if rec.state.is_active_for_quit() {
+            let label = rec.host_label.clone();
+            self.modal = Some(Modal::Confirm(ConfirmModal {
+                message: format!("确定要关闭会话 “{label}” 吗？"),
+                action: ConfirmAction::CloseSession(id),
+            }));
+            self.force_redraw = true;
+            Vec::new()
+        } else {
+            vec![Action::CloseSession { session: id }]
+        }
+    }
+
+    /// 命令模式数字 1–9：切换到第 N 条会话记录。
+    pub fn select_session_number(&mut self, number: usize) -> Vec<Action> {
+        if number == 0 || number > self.sessions.len() {
+            self.set_status(format!("没有第 {number} 个会话"), StatusKind::Info);
+            return Vec::new();
+        }
+        let idx = number - 1;
+        if self.active == Some(idx) {
+            return Vec::new();
+        }
+        let need_sftp = self.activate_session_index(idx);
+        if need_sftp {
+            vec![Action::ReloadSftpForActive]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// 移除会话记录并清理其凭据请求、连接任务、SFTP 面板；必要时调整 active。
     pub fn remove_session_record(&mut self, id: SessionId) -> Option<SessionRecord> {
         let idx = self.record_index_by_id(id)?;
@@ -1011,6 +1116,7 @@ impl App {
         if let Some(task) = &removed.cancel {
             task.abort();
         }
+        let was_active = self.active == Some(idx);
         if let Some(active) = self.active {
             if self.sessions.is_empty() {
                 self.active = None;
@@ -1022,6 +1128,16 @@ impl App {
         }
         self.drop_credential_requests_for(id);
         self.clear_sftp_for_session(id);
+        if was_active {
+            // 关闭活动会话后，SFTP 单例必须清理；若新活动会话非 Live 则隐藏/禁用。
+            self.sftp = None;
+            self.sftp_client = None;
+            self.sftp_filter = FilterState::default();
+            self.sftp_visible = false;
+            self.mouse_anchor = None;
+            self.last_prompt = None;
+            self.ensure_focus_visible();
+        }
         self.force_redraw = true;
         Some(removed)
     }
@@ -1147,6 +1263,12 @@ impl App {
         None
     }
 
+    /// 命中测试：鼠标位置落在哪个会话 chip 上（包含 chip 主体与关闭 ✕）。
+    pub fn hit_test_session_chip(&self, col: u16, row: u16) -> Option<SessionChipHit> {
+        let pos = Position::new(col, row);
+        self.layout.session_chips.iter().find(|h| h.rect.contains(pos)).copied()
+    }
+
     /// 命中测试：鼠标位置落在顶部菜单条的哪个菜单上。
     pub fn hit_test_menu_bar(&self, col: u16, row: u16) -> Option<MenuKind> {
         for (rect, kind) in &self.layout.menu_bar_items {
@@ -1160,7 +1282,8 @@ impl App {
     /// 打开顶部菜单条的下拉菜单。
     pub fn open_bar_menu(&mut self, kind: MenuKind) {
         self.deactivate_filter_input();
-        self.menu = Some(OpenMenu { kind, selected: 0, anchor: None });
+        self.menu_target_session = None;
+        self.menu = Some(OpenMenu { kind, selected: 0, anchor: None, session_target: None });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
         self.force_redraw = true;
@@ -1169,7 +1292,23 @@ impl App {
     /// 在指定坐标打开右键上下文菜单。
     pub fn open_context_menu(&mut self, kind: MenuKind, col: u16, row: u16) {
         self.deactivate_filter_input();
-        self.menu = Some(OpenMenu { kind, selected: 0, anchor: Some((col, row)) });
+        self.menu_target_session = None;
+        self.menu = Some(OpenMenu { kind, selected: 0, anchor: Some((col, row)), session_target: None });
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.force_redraw = true;
+    }
+
+    /// 在会话 chip 上打开会话右键上下文菜单（“关闭会话”）。
+    fn open_session_context_menu(&mut self, session_id: SessionId, col: u16, row: u16) {
+        self.deactivate_filter_input();
+        self.menu_target_session = Some(session_id);
+        self.menu = Some(OpenMenu {
+            kind: MenuKind::SessionContext,
+            selected: 0,
+            anchor: Some((col, row)),
+            session_target: Some(session_id),
+        });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
         self.force_redraw = true;
@@ -1177,21 +1316,27 @@ impl App {
 
     /// 关闭当前菜单并清空菜单命中区域。
     pub fn close_menu(&mut self) {
+        self.menu_target_session = None;
         self.menu = None;
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
         self.force_redraw = true;
     }
 
+    /// 当前活动会话是否允许使用 SFTP（无活动记录时保持既有测试/空状态行为）。
+    pub fn active_sftp_allowed(&self) -> bool {
+        self.active_session().is_none_or(|r| r.is_connected())
+    }
+
     /// 当前可见的面板顺序：终端 → 侧栏（可见时）→ SFTP（可见时）。
     ///
-    /// 隐藏的面板（`sidebar_visible == false` / `sftp_visible == false`）不会进入循环。
+    /// 隐藏的面板（`sidebar_visible == false` / `sftp_visible == false` 或活动会话非 Live）不会进入循环。
     pub fn visible_panels(&self) -> Vec<Focus> {
         let mut panels = vec![Focus::Terminal];
         if self.sidebar_visible {
             panels.push(Focus::Sidebar);
         }
-        if self.sftp_visible {
+        if self.sftp_visible && self.active_sftp_allowed() {
             panels.push(Focus::Sftp);
         }
         panels
@@ -1240,7 +1385,7 @@ impl App {
         let hidden = match self.focus {
             Focus::Terminal => false,
             Focus::Sidebar => !self.sidebar_visible,
-            Focus::Sftp => !self.sftp_visible,
+            Focus::Sftp => !self.sftp_visible || !self.active_sftp_allowed(),
         };
         if hidden {
             self.focus = Focus::Terminal;
@@ -2231,6 +2376,12 @@ impl App {
         match def.command {
             MenuCommand::Reconnect => actions.push(Action::Reconnect),
             MenuCommand::Disconnect => actions.push(Action::Disconnect),
+            MenuCommand::CloseSession => {
+                let target = self.menu_target_session.take().or_else(|| self.active_session().map(|r| r.id));
+                if let Some(id) = target {
+                    actions.extend(self.request_close_session(id));
+                }
+            }
             MenuCommand::Quit => self.request_quit(),
             MenuCommand::NewHost => actions.push(Action::NewHost),
             MenuCommand::EditHost => actions.push(Action::EditHost),
@@ -2310,6 +2461,7 @@ impl App {
                 actions.push(Action::SftpRefresh { session });
             }
         }
+        self.menu_target_session = None;
         actions
     }
 
@@ -2386,7 +2538,9 @@ impl App {
         let mut actions = Vec::new();
         match m.kind {
             MouseEventKind::Down(MouseButton::Right) => {
-                if let Some(idx) = self.hit_test_host(m.column, m.row) {
+                if let Some(hit) = self.hit_test_session_chip(m.column, m.row) {
+                    self.open_session_context_menu(hit.session_id, m.column, m.row);
+                } else if let Some(idx) = self.hit_test_host(m.column, m.row) {
                     self.open_host_context_menu(idx, m.column, m.row);
                 } else if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
                     self.open_sftp_context_menu(idx, m.column, m.row);
@@ -2398,6 +2552,22 @@ impl App {
                 if let Some(kind) = self.hit_test_menu_bar(m.column, m.row) {
                     // 点击顶部菜单条：打开下拉菜单。
                     self.open_bar_menu(kind);
+                    return actions;
+                }
+                if let Some(hit) = self.hit_test_session_chip(m.column, m.row) {
+                    let pos = Position::new(m.column, m.row);
+                    if m.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.open_session_context_menu(hit.session_id, m.column, m.row);
+                        return actions;
+                    }
+                    if hit.close_rect.contains(pos) {
+                        actions.extend(self.request_close_session(hit.session_id));
+                        return actions;
+                    }
+                    let need_sftp = self.activate_session_by_id(hit.session_id);
+                    if need_sftp {
+                        actions.push(Action::ReloadSftpForActive);
+                    }
                     return actions;
                 }
                 // Ctrl+左键等价于右键（外层终端截走右键时的替代入口）。
@@ -2890,6 +3060,14 @@ impl App {
         else {
             return Vec::new();
         };
+        if binding.intent == Intent::SelectSession {
+            if let KeyCode::Char(c) = key.code {
+                if let Some(n) = c.to_digit(10) {
+                    return self.select_session_number(n as usize);
+                }
+            }
+            return Vec::new();
+        }
         self.dispatch_intent(binding.intent)
     }
 
@@ -2907,10 +3085,21 @@ impl App {
                 self.ensure_focus_visible();
                 self.force_redraw = true;
             }
-            Intent::ToggleSftp => actions.push(Action::ToggleSftp),
+            Intent::ToggleSftp => {
+                if self.active_session().is_some() && !self.active_sftp_allowed() {
+                    self.set_status("当前会话未连接，无法打开 SFTP", StatusKind::Info);
+                } else {
+                    actions.push(Action::ToggleSftp);
+                }
+            }
             Intent::Reconnect => actions.push(Action::Reconnect),
             Intent::Disconnect => actions.push(Action::Disconnect),
-            Intent::CloseSession => actions.push(Action::CloseSession),
+            Intent::CloseSession => {
+                if let Some(id) = self.active_session().map(|r| r.id) {
+                    actions.extend(self.request_close_session(id));
+                }
+            }
+            Intent::SelectSession => {}
             Intent::ImportSshConfig => actions.push(Action::ImportSshConfig),
             Intent::ManageCredentials => actions.push(Action::ManageCredentials),
             Intent::PrevSession => actions.push(Action::PrevSession),
@@ -4502,13 +4691,17 @@ pub enum Action {
     },
     /// 断开当前会话（保留记录与只读终端内容）。
     Disconnect,
-    /// 关闭当前会话（移除记录并清理）。
-    CloseSession,
+    /// 关闭指定会话（移除记录并清理）。
+    CloseSession {
+        session: SessionId,
+    },
     /// 重连当前会话。
     Reconnect,
     /// 切换到下一个 / 上一个会话。
     NextSession,
     PrevSession,
+    /// 切换会话后按需重新打开/加载 SFTP 单例面板。
+    ReloadSftpForActive,
     /// 打开 / 关闭 SFTP 面板。
     ToggleSftp,
     /// 新建主机。
@@ -6901,8 +7094,18 @@ mod tests {
         a.create_session_record(HostConfig::new("p1", "p1", "127.0.0.1"));
         let actions = a.handle_key(ch('X'));
         assert!(matches!(actions.as_slice(), [Action::Disconnect]), "{actions:?}");
+        // Pending 会话按 w 需要确认；确认后返回关闭动作。
         let actions = a.handle_key(ch('w'));
-        assert!(matches!(actions.as_slice(), [Action::CloseSession]), "{actions:?}");
+        assert!(actions.is_empty(), "Pending 会话关闭应先确认：{actions:?}");
+        assert!(matches!(
+            a.modal.as_ref(),
+            Some(Modal::Confirm(c)) if matches!(c.action, ConfirmAction::CloseSession(_))
+        ));
+        let actions = a.handle_key(ch('y'));
+        assert!(
+            matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::CloseSession(_))]),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -7588,5 +7791,198 @@ mod tests {
         a.remove_session_record(id2);
         assert!(a.modal.is_none());
         assert!(matches!(rx2.try_recv(), Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn digit_keys_select_nth_session_in_command_mode() {
+        let mut a = app();
+        for name in ["alpha", "beta", "gamma"] {
+            a.create_session_record(HostConfig::new(name, name, "127.0.0.1"));
+        }
+        a.active = Some(0);
+        let actions = a.handle_key(ch('2'));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(a.active, Some(1));
+        assert_eq!(a.active_session().unwrap().host_label, "beta");
+
+        // Failed 记录也可用数字选中（显示失败占位视图）。
+        a.sessions[2].mark_failed(SshFailure::ConnectionClosed);
+        let actions = a.handle_key(ch('3'));
+        assert!(actions.is_empty());
+        assert_eq!(a.active, Some(2));
+        assert_eq!(a.active_session().unwrap().state, SessionState::Failed);
+
+        // 0 无绑定；超出记录数给出提示且不改变 active。
+        let actions = a.handle_key(ch('0'));
+        assert!(actions.is_empty());
+        assert_eq!(a.active, Some(2));
+        let actions = a.handle_key(ch('4'));
+        assert!(actions.is_empty());
+        assert_eq!(a.active, Some(2));
+        assert!(a.status.as_ref().unwrap().text.contains("没有第 4 个会话"));
+
+        // 终端模式下数字不触发命令模式切换（由 handle_terminal_mode_key 处理）。
+        a.mode = Mode::Terminal;
+        let actions = a.handle_key(ch('1'));
+        assert!(actions.is_empty());
+        assert_eq!(a.active, Some(2), "终端模式数字不应切换会话");
+    }
+
+    #[test]
+    fn close_session_key_confirms_active_states_and_directly_removes_terminal_states() {
+        for state in [
+            SessionState::Pending,
+            SessionState::Authenticating,
+            SessionState::Connected,
+            SessionState::Reconnecting,
+        ] {
+            let mut a = app();
+            let id = a.create_session_record(HostConfig::new("h1", "alpha", "1.1.1.1"));
+            a.active = Some(0);
+            a.sessions[0].state = state;
+            let actions = a.handle_key(ch('w'));
+            assert!(actions.is_empty(), "{state:?} 关闭应先确认：{actions:?}");
+            match a.modal.as_ref() {
+                Some(Modal::Confirm(c)) => {
+                    assert!(matches!(c.action, ConfirmAction::CloseSession(sid) if sid == id));
+                    assert!(c.message.contains("alpha"), "确认框应包含会话名：{}", c.message);
+                }
+                other => panic!("{state:?} 应弹出关闭确认框：{other:?}"),
+            }
+            // y 确认产生 ConfirmAction::CloseSession（由主循环执行实际关闭）。
+            let actions = a.handle_key(ch('y'));
+            assert!(
+                matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::CloseSession(sid))] if *sid == id),
+                "{state:?}: {actions:?}"
+            );
+            // Esc 取消不关闭。
+            let mut b = app();
+            let idb = b.create_session_record(HostConfig::new("h1", "alpha", "1.1.1.1"));
+            b.active = Some(0);
+            b.sessions[0].state = state;
+            b.handle_key(ch('w'));
+            let actions = b.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(actions.is_empty());
+            assert!(b.modal.is_none());
+            assert!(b.record_by_id(idb).is_some(), "取消关闭后记录应保留");
+        }
+        for state in [SessionState::Failed, SessionState::Disconnected] {
+            let mut a = app();
+            let id = a.create_session_record(HostConfig::new("h1", "alpha", "1.1.1.1"));
+            a.active = Some(0);
+            match state {
+                SessionState::Failed => a.sessions[0].mark_failed(SshFailure::ConnectionClosed),
+                SessionState::Disconnected => a.sessions[0].mark_disconnected(None),
+                _ => unreachable!(),
+            }
+            let actions = a.handle_key(ch('w'));
+            assert!(a.modal.is_none(), "{state:?} 关闭不应弹确认");
+            assert!(
+                matches!(actions.as_slice(), [Action::CloseSession { session }] if *session == id),
+                "{state:?}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_menu_and_chip_context_menu_request_close_for_target() {
+        let mut a = app();
+        let id1 = a.create_session_record(HostConfig::new("h1", "alpha", "1.1.1.1"));
+        let id2 = a.create_session_record(HostConfig::new("h2", "beta", "2.2.2.2"));
+        a.active = Some(0);
+        // 顶部会话菜单“关闭会话”作用于当前活动会话。
+        let idx = crate::menu::menu_item_index(MenuKind::Session, MenuCommand::CloseSession).unwrap();
+        let actions = a.activate_menu_item(MenuKind::Session, idx);
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::Confirm(c)) => {
+                assert!(matches!(c.action, ConfirmAction::CloseSession(sid) if sid == id1));
+            }
+            other => panic!("{other:?}"),
+        }
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 非活动 Failed 会话的上下文菜单直接返回关闭动作（无需确认）。
+        a.sessions[1].mark_failed(SshFailure::ConnectionClosed);
+        a.menu_target_session = Some(id2);
+        let idx = crate::menu::menu_item_index(MenuKind::SessionContext, MenuCommand::CloseSession).unwrap();
+        let actions = a.activate_menu_item(MenuKind::SessionContext, idx);
+        assert!(
+            matches!(actions.as_slice(), [Action::CloseSession { session }] if *session == id2),
+            "{actions:?}"
+        );
+        assert!(a.menu_target_session.is_none(), "执行后应清除上下文目标");
+        assert!(a.active_session().is_some_and(|r| r.id == id1), "关闭非活动会话不应改变 active");
+    }
+
+    #[test]
+    fn switch_to_non_live_clears_sftp_singleton_and_moves_focus_to_terminal() {
+        let mut a = app();
+        let id1 = a.create_session_record(HostConfig::new("h1", "alpha", "1.1.1.1"));
+        let _id2 = a.create_session_record(HostConfig::new("h2", "beta", "2.2.2.2"));
+        a.active = Some(0);
+        a.sftp_visible = true;
+        a.sftp = Some(SftpPanel {
+            session: id1,
+            cwd: "/home/alpha".into(),
+            entries: Vec::new(),
+            selected: 0,
+            show_hidden: false,
+            busy: false,
+            message: None,
+        });
+        a.focus = Focus::Sftp;
+        assert!(!a.active_sftp_allowed(), "Pending 活动会话不允许 SFTP");
+        assert!(!a.visible_panels().contains(&Focus::Sftp), "非 Live 时 SFTP 不进入焦点循环");
+        a.ensure_focus_visible();
+        assert_eq!(a.focus, Focus::Terminal, "非 Live 时焦点应收回终端");
+
+        // 切到另一条非 Live 记录：清理旧 SFTP 面板，保留期望可见标记待恢复。
+        a.sftp_visible = true;
+        a.focus = Focus::Sftp;
+        let need_sftp = a.activate_session_index(1);
+        assert!(!need_sftp);
+        assert!(a.sftp.is_none());
+        assert!(a.sftp_client.is_none());
+        assert!(a.sftp_visible, "切换非 Live 不清除用户此前开启 SFTP 的意愿");
+        assert_eq!(a.focus, Focus::Terminal);
+        assert_eq!(a.active, Some(1));
+        let items = keymap::key_bar_items(&a);
+        let s_item = items.iter().find(|i| i.display == "s").expect("s 应在提示栏");
+        assert!(!s_item.enabled, "非 Live 会话时 SFTP 键应禁用/略暗");
+        let actions = a.handle_key(ch('s'));
+        assert!(actions.is_empty(), "非 Live 会话按 s 不应开关 SFTP：{actions:?}");
+        assert!(a.status.as_ref().is_some_and(|s| s.text.contains("无法打开 SFTP")));
+    }
+
+    #[test]
+    fn quit_confirmation_counts_only_active_task_states() {
+        let mut a = app();
+        for (name, state) in [
+            ("pending", SessionState::Pending),
+            ("auth", SessionState::Authenticating),
+            ("conn", SessionState::Connected),
+            ("reconn", SessionState::Reconnecting),
+            ("disc", SessionState::Disconnected),
+            ("fail", SessionState::Failed),
+        ] {
+            let id = a.create_session_record(HostConfig::new(name, name, "127.0.0.1"));
+            let rec = a.record_by_id_mut(id).unwrap();
+            match state {
+                SessionState::Failed => rec.mark_failed(SshFailure::ConnectionClosed),
+                SessionState::Disconnected => rec.mark_disconnected(None),
+                other => rec.state = other,
+            }
+        }
+        assert_eq!(a.active_session_count(), 4, "仅统计 Pending/Authenticating/Connected/Reconnecting");
+        let actions = a.handle_key(ch('q'));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::Confirm(c)) => {
+                assert_eq!(c.message, "当前有 4 个活动会话，确定退出？");
+                assert!(matches!(c.action, ConfirmAction::Quit));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

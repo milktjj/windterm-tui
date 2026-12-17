@@ -19,6 +19,8 @@ pub enum MenuKind {
     HostContext,
     /// SFTP 文件列表项的右键上下文菜单。
     SftpContext,
+    /// 会话栏 chip 的右键上下文菜单。
+    SessionContext,
 }
 
 /// 菜单项命令。
@@ -27,6 +29,7 @@ pub enum MenuCommand {
     // 会话
     Reconnect,
     Disconnect,
+    CloseSession,
     Quit,
     // 主机
     NewHost,
@@ -68,8 +71,12 @@ pub const BAR_MENUS: [MenuKind; 4] = [MenuKind::Session, MenuKind::Host, MenuKin
 const SESSION_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "重连", command: MenuCommand::Reconnect },
     MenuItemDef { label: "断开", command: MenuCommand::Disconnect },
+    MenuItemDef { label: "关闭会话", command: MenuCommand::CloseSession },
     MenuItemDef { label: "退出", command: MenuCommand::Quit },
 ];
+
+const SESSION_CONTEXT_ITEMS: &[MenuItemDef] =
+    &[MenuItemDef { label: "关闭会话", command: MenuCommand::CloseSession }];
 
 const HOST_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "新建", command: MenuCommand::NewHost },
@@ -120,6 +127,7 @@ pub fn menu_label(kind: MenuKind) -> &'static str {
         MenuKind::Help => "帮助",
         MenuKind::HostContext => "主机",
         MenuKind::SftpContext => "SFTP",
+        MenuKind::SessionContext => "会话",
     }
 }
 
@@ -132,6 +140,7 @@ pub fn menu_items(kind: MenuKind) -> &'static [MenuItemDef] {
         MenuKind::View => VIEW_ITEMS,
         MenuKind::Help => HELP_ITEMS,
         MenuKind::SftpContext => SFTP_CONTEXT_ITEMS,
+        MenuKind::SessionContext => SESSION_CONTEXT_ITEMS,
     }
 }
 
@@ -153,6 +162,7 @@ mod tests {
             MenuKind::Help,
             MenuKind::HostContext,
             MenuKind::SftpContext,
+            MenuKind::SessionContext,
         ] {
             assert!(!menu_items(kind).is_empty(), "{kind:?} 不应为空");
         }
@@ -162,6 +172,7 @@ mod tests {
     fn top_menus_cover_required_commands() {
         assert!(menu_item_index(MenuKind::Session, MenuCommand::Reconnect).is_some());
         assert!(menu_item_index(MenuKind::Session, MenuCommand::Disconnect).is_some());
+        assert!(menu_item_index(MenuKind::Session, MenuCommand::CloseSession).is_some());
         assert!(menu_item_index(MenuKind::Session, MenuCommand::Quit).is_some());
         assert!(menu_item_index(MenuKind::Host, MenuCommand::NewHost).is_some());
         assert!(menu_item_index(MenuKind::Host, MenuCommand::ImportSshConfig).is_some());
@@ -188,5 +199,6 @@ mod tests {
         assert!(menu_item_index(MenuKind::SftpContext, MenuCommand::SftpMkdir).is_some());
         assert!(menu_item_index(MenuKind::SftpContext, MenuCommand::SftpRefresh).is_some());
         assert!(menu_item_index(MenuKind::SftpContext, MenuCommand::SftpToggleHidden).is_some());
+        assert!(menu_item_index(MenuKind::SessionContext, MenuCommand::CloseSession).is_some());
     }
 }

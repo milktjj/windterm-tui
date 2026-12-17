@@ -428,24 +428,21 @@ async fn exec_action(
         Action::Disconnect => {
             disconnect_active(app).await;
         }
-        Action::CloseSession => {
-            close_active_session(app).await;
+        Action::CloseSession { session } => {
+            close_session_by_id(app, session).await;
         }
         Action::Reconnect => {
             reconnect_active(app, ssh_tx).await;
         }
         Action::NextSession => {
-            if !app.sessions.is_empty() {
-                let cur = app.active.unwrap_or(0);
-                app.active = Some((cur + 1) % app.sessions.len());
-                app.force_redraw = true;
-            }
+            switch_active_session(app, 1).await;
         }
         Action::PrevSession => {
-            if !app.sessions.is_empty() {
-                let cur = app.active.unwrap_or(0);
-                app.active = Some((cur + app.sessions.len() - 1) % app.sessions.len());
-                app.force_redraw = true;
+            switch_active_session(app, -1).await;
+        }
+        Action::ReloadSftpForActive => {
+            if app.sftp_visible && app.active_sftp_allowed() {
+                open_sftp_for_active(app).await;
             }
         }
         Action::ToggleSftp => {
@@ -559,7 +556,7 @@ async fn exec_action(
             submit_text_input(app, input, target, app_tx, cfg_path).await;
         }
         Action::ConfirmAction(action) => {
-            confirm_action(app, action, app_tx);
+            confirm_action(app, action, app_tx).await;
         }
         Action::SftpEnterDir { session, path } => {
             app.clear_sftp_filter();
@@ -708,7 +705,7 @@ async fn submit_text_input(
 }
 
 /// 执行确认动作。
-fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::UnboundedSender<AppEvent>) {
+async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::UnboundedSender<AppEvent>) {
     match action {
         ConfirmAction::DeleteHost(id) => {
             app.hosts.retain(|h| h.id != id);
@@ -722,6 +719,9 @@ fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unbounded
         }
         ConfirmAction::DisconnectSession(id) => {
             app.remove_session_record(id);
+        }
+        ConfirmAction::CloseSession(id) => {
+            close_session_by_id(app, id).await;
         }
         ConfirmAction::Quit => {
             app.quit = true;
@@ -890,16 +890,17 @@ async fn disconnect_active(app: &mut App) {
     app.set_status("已断开连接", StatusKind::Info);
 }
 
-/// `w` 关闭当前会话：取消任务、关闭传输、移除记录并清理 SFTP。
-async fn close_active_session(app: &mut App) {
-    let Some(idx) = app.active else { return };
-    let Some(rec) = app.sessions.get(idx) else { return };
-    let id = rec.id;
+/// 关闭指定会话：取消任务、有界关闭传输、移除记录并清理凭据/SFTP/active。
+async fn close_session_by_id(app: &mut App, id: SessionId) {
+    let Some(idx) = app.record_index_by_id(id) else { return };
     {
         let rec = &mut app.sessions[idx];
         rec.user_closed = true;
         if let Some(cancel) = &rec.connect_cancel {
             cancel.cancel();
+        }
+        if let Some(task) = rec.cancel.take() {
+            task.abort();
         }
         if let Some(live) = rec.live() {
             let _ = tokio::time::timeout(Duration::from_secs(2), live.close()).await;
@@ -908,6 +909,20 @@ async fn close_active_session(app: &mut App) {
     }
     app.remove_session_record(id);
     app.set_status("会话已关闭", StatusKind::Info);
+}
+
+/// `[` / `]` 循环切换活动会话，并在需要时重载该会话的 SFTP 面板。
+async fn switch_active_session(app: &mut App, delta: isize) {
+    if app.sessions.is_empty() {
+        return;
+    }
+    let len = app.sessions.len();
+    let cur = app.active.unwrap_or(0) as isize;
+    let next = (cur + delta).rem_euclid(len as isize) as usize;
+    let need_sftp = app.activate_session_index(next);
+    if need_sftp {
+        open_sftp_for_active(app).await;
+    }
 }
 
 /// `R` 手动重连：对 Live 先关闭，再以同一 SessionId、attempt+1 新建尝试（清空终端）。
@@ -932,20 +947,26 @@ async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent
             task.abort();
         }
     }
+    let had_sftp = app.sftp.as_ref().is_some_and(|p| p.session == id) && app.sftp_visible;
     app.drop_credential_requests_for(id);
     app.clear_sftp_for_session(id);
     let (cols, rows) = app.term_size;
     let (host, jump_host, creds, attempt) = {
         let rec = &mut app.sessions[idx];
         rec.start_new_attempt(cols.max(20), rows.max(5));
+        rec.reload_sftp_after_reconnect = had_sftp;
         (rec.host.clone(), rec.jump_host.clone(), rec.creds.clone(), rec.attempt)
     };
     app.set_status(format!("正在重连 {} ...", host.target()), StatusKind::Info);
     spawn_connect_task(app, id, attempt, host, jump_host, creds, ssh_tx);
 }
 
-/// 打开 / 关闭 SFTP 面板。
+/// 打开 / 关闭 SFTP 面板（仅活动会话 Live 可用）。
 async fn toggle_sftp(app: &mut App) {
+    if !app.active_sftp_allowed() {
+        app.set_status("当前会话未连接，无法打开 SFTP", StatusKind::Info);
+        return;
+    }
     if app.sftp_visible {
         app.sftp_visible = false;
         app.sftp = None;
@@ -972,11 +993,16 @@ async fn open_sftp_for_active(app: &mut App) {
         app.set_status("会话未连接，无法打开 SFTP", StatusKind::Info);
         return;
     }
-    let Some(handle) = rec.live().map(|l| l.handle.clone()) else {
+    let session_id = rec.id;
+    if app.sftp.as_ref().is_some_and(|p| p.session == session_id) {
+        app.sftp_visible = true;
+        app.force_redraw = true;
+        return;
+    }
+    let Some(handle) = app.sessions[idx].live().map(|l| l.handle.clone()) else {
         app.set_sftp_needs_connection();
         return;
     };
-    let session_id = rec.id;
     match ssh::open_sftp(&handle).await {
         Ok(session) => {
             let client = SftpClient::start(session);
@@ -1185,7 +1211,7 @@ mod tests {
         let (mut app, id) = app_with_pending();
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(app.active, Some(0));
-        close_active_session(&mut app).await;
+        close_session_by_id(&mut app, id).await;
         assert!(app.record_by_id(id).is_none());
         assert!(app.sessions.is_empty());
         assert_eq!(app.active, None);
@@ -1453,5 +1479,71 @@ mod tests {
         assert!(rec.creds.password.is_none(), "初始/自动重连不得静默加载未选择过的 vault 密码");
         let id = rec.id;
         app.remove_session_record(id);
+    }
+
+    #[tokio::test]
+    async fn close_session_by_id_aborts_tasks_cleans_sftp_and_clamps_active() {
+        let (mut app, id1) = app_with_pending();
+        let host2 = HostConfig::new("h2", "beta", "127.0.0.1");
+        let id2 = app.create_session_record(host2);
+        app.active = Some(0);
+        let cancel = CancelHandle::new();
+        let task = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        {
+            let rec = app.record_by_id_mut(id1).unwrap();
+            rec.cancel = Some(task.abort_handle());
+            rec.connect_cancel = Some(cancel.clone());
+        }
+        app.sftp_visible = true;
+        app.focus = windterm_tui::app::Focus::Sftp;
+        app.sftp = Some(SftpPanel {
+            session: id1,
+            cwd: "/home".into(),
+            entries: Vec::new(),
+            selected: 0,
+            show_hidden: false,
+            busy: false,
+            message: None,
+        });
+        close_session_by_id(&mut app, id1).await;
+        assert!(cancel.is_cancelled(), "关闭应取消底层流");
+        let res = tokio::time::timeout(Duration::from_secs(1), task).await.expect("任务应被 abort");
+        assert!(res.unwrap_err().is_cancelled());
+        assert!(app.record_by_id(id1).is_none());
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].id, id2);
+        assert_eq!(app.active, Some(0), "active 应 clamp 到剩余记录");
+        assert!(app.sftp.is_none() && app.sftp_client.is_none() && !app.sftp_visible);
+        assert_eq!(app.focus, windterm_tui::app::Focus::Terminal);
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("会话已关闭")));
+    }
+
+    #[tokio::test]
+    async fn confirm_close_session_action_removes_record() {
+        let (mut app, id) = app_with_pending();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        confirm_action(&mut app, ConfirmAction::CloseSession(id), &tx).await;
+        assert!(app.record_by_id(id).is_none());
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.active, None);
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("会话已关闭")));
+    }
+
+    #[tokio::test]
+    async fn switch_active_session_cycles_and_wraps() {
+        let mut cfg = AppConfig::default();
+        let mut app = App::new(cfg.clone(), None);
+        for name in ["a", "b", "c"] {
+            let h = HostConfig::new(name, name, "127.0.0.1");
+            cfg.hosts.push(h.clone());
+            app.create_session_record(h);
+        }
+        assert_eq!(app.active, Some(2));
+        switch_active_session(&mut app, 1).await;
+        assert_eq!(app.active, Some(0));
+        switch_active_session(&mut app, -1).await;
+        assert_eq!(app.active, Some(2));
+        switch_active_session(&mut app, -1).await;
+        assert_eq!(app.active, Some(1));
     }
 }

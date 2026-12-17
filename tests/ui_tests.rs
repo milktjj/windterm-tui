@@ -422,6 +422,17 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
         [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"["
     ));
 
+    // 终端模式数字 1-9 照常发给远端，而不是切换会话。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"1"
+        ),
+        "终端模式数字应发送给远端：{actions:?}"
+    );
+    assert_eq!(app.active, Some(0), "终端模式数字不应切换会话");
+
     // 终端模式 Esc：只退回命令模式，不发给远端。
     let actions = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(actions.is_empty(), "终端模式 Esc 不应发送：{actions:?}");
@@ -1139,4 +1150,403 @@ fn failed_empty_terminal_shows_error_and_retry_hint() {
     let all = lines(&render(&mut app, 120, 24)).join("\n");
     assert!(all.contains("history-line"), "Failed 时保留已有终端内容：\n{all}");
     let _ = SshFailure::Cancelled;
+}
+
+// ---- R3：会话栏与会话管理 -------------------------------------------------
+
+fn app_with_records(records: &[(&str, SessionState)]) -> App {
+    let cfg = AppConfig::default();
+    let mut app = App::new(cfg, None);
+    for (name, state) in records {
+        let mut host = HostConfig::new(*name, *name, "10.0.0.1");
+        host.username = "root".into();
+        let id = app.create_session_record(host);
+        let rec = app.record_by_id_mut(id).unwrap();
+        rec.state = *state;
+        rec.conn = match state {
+            SessionState::Pending => windterm_tui::session::SessionConn::Pending,
+            SessionState::Authenticating => windterm_tui::session::SessionConn::Authenticating,
+            SessionState::Reconnecting => windterm_tui::session::SessionConn::Reconnecting,
+            SessionState::Disconnected => windterm_tui::session::SessionConn::Disconnected,
+            SessionState::Failed => windterm_tui::session::SessionConn::Failed,
+            SessionState::Connected => windterm_tui::session::SessionConn::Pending,
+        };
+        if *state == SessionState::Failed {
+            rec.mark_failed(SshFailure::ConnectionClosed);
+        } else if *state == SessionState::Disconnected {
+            rec.mark_disconnected(None);
+        }
+    }
+    app.active = if app.sessions.is_empty() { None } else { Some(0) };
+    app
+}
+
+#[test]
+fn session_bar_layout_hidden_rules_and_resize_recompute() {
+    let mut app = app_with_records(&[
+        ("alpha", SessionState::Pending),
+        ("beta", SessionState::Connected),
+        ("gamma", SessionState::Failed),
+    ]);
+    let _ = render(&mut app, 80, 24);
+    let bar = app.layout.session_bar.expect("有记录且高度足够时应显示会话栏");
+    assert_eq!(bar, ratatui::layout::Rect::new(0, 1, 80, 1));
+    assert_eq!(app.layout.terminal.y, 2, "会话栏占用菜单条下方 1 行");
+    assert_eq!(app.layout.session_chips.len(), 3);
+    assert_eq!(app.layout.session_chips[0].index, 0);
+    assert_eq!(app.layout.session_chips[0].session_id, app.sessions[0].id);
+    let wide_rects: Vec<_> = app.layout.session_chips.iter().map(|h| h.rect).collect();
+
+    // resize 变窄：命中矩形重算且都在新宽度内，当前活动 chip 始终可见。
+    app.active = Some(2);
+    let _ = render(&mut app, 34, 24);
+    let bar = app.layout.session_bar.unwrap();
+    assert_eq!(bar.width, 34);
+    assert!(!app.layout.session_chips.is_empty());
+    assert!(app.layout.session_chips.iter().any(|h| h.index == 2), "宽度不足时当前活动 chip 必须仍可见");
+    for hit in &app.layout.session_chips {
+        assert!(hit.rect.x >= bar.x && hit.rect.x + hit.rect.width <= bar.x + bar.width);
+        assert!(hit.close_rect.x < bar.x + bar.width);
+    }
+    let narrow_rects: Vec<_> = app.layout.session_chips.iter().map(|h| (h.index, h.rect)).collect();
+    assert_ne!(
+        wide_rects,
+        app.layout.session_chips.iter().map(|h| h.rect).collect::<Vec<_>>(),
+        "resize 后布局应重新计算"
+    );
+    let _ = narrow_rects;
+
+    // 配置关闭：隐藏会话栏，终端回到菜单条下方。
+    app.config.general.session_bar = false;
+    let _ = render(&mut app, 80, 24);
+    assert!(app.layout.session_bar.is_none());
+    assert!(app.layout.session_chips.is_empty());
+    assert_eq!(app.layout.terminal.y, 1);
+
+    // 总高度不足 8 行：即使开启也自动隐藏，优先保证终端空间。
+    app.config.general.session_bar = true;
+    let _ = render(&mut app, 80, 7);
+    assert!(app.layout.session_bar.is_none(), "高度 < 8 应隐藏会话栏");
+    assert!(app.layout.session_chips.is_empty());
+    assert_eq!(app.layout.terminal.y, 1);
+    let _ = render(&mut app, 80, 8);
+    assert!(app.layout.session_bar.is_some(), "高度 8 应显示会话栏");
+
+    // 没有会话记录时不占行。
+    let mut empty = app_with_hosts();
+    let _ = render(&mut empty, 80, 24);
+    assert!(empty.layout.session_bar.is_none());
+    assert!(empty.layout.terminal.y == 1);
+}
+
+#[test]
+fn session_bar_chip_symbols_colors_active_highlight_and_truncation() {
+    // 各状态符号唯一且前景色不同。
+    let states = [
+        SessionState::Pending,
+        SessionState::Authenticating,
+        SessionState::Connected,
+        SessionState::Reconnecting,
+        SessionState::Disconnected,
+        SessionState::Failed,
+    ];
+    let mut symbols = std::collections::HashSet::new();
+    let mut colors = std::collections::HashSet::new();
+    for state in states {
+        let sym = ui::session_state_symbol(state);
+        assert_eq!(UnicodeWidthStr::width(sym), 1, "符号应为 1 列宽：{sym:?}");
+        symbols.insert(sym);
+        let color = ui::session_state_color(state);
+        colors.insert(format!("{color:?}"));
+        let mut app = app_with_records(&[("alpha", state)]);
+        let buf = render(&mut app, 48, 24);
+        let row = lines(&buf)[1].clone();
+        assert!(row.contains("[1] alpha "), "chip 应包含编号和名称：{row:?}");
+        assert!(row.contains(sym), "chip 应包含状态符号 {sym:?}：{row:?}");
+        assert!(row.contains('✕'), "chip 应包含关闭 ✕：{row:?}");
+        let byte_idx = row.find(sym).expect("行内应有符号");
+        let col = UnicodeWidthStr::width(&row[..byte_idx]) as u16;
+        assert_eq!(buf[(col, 1)].fg, color, "{state:?} 符号颜色应匹配：{row:?}");
+    }
+    assert_eq!(symbols.len(), states.len(), "不同状态应有不同符号");
+    assert_eq!(colors.len(), states.len(), "不同状态应有不同颜色");
+
+    // 活动高亮：活动 chip 背景与其它 chip 不同。
+    let mut app = app_with_records(&[("alpha", SessionState::Pending), ("beta", SessionState::Connected)]);
+    let buf = render(&mut app, 60, 24);
+    assert_eq!(app.layout.session_chips.len(), 2);
+    let active_rect = app.layout.session_chips[0].rect;
+    let other_rect = app.layout.session_chips[1].rect;
+    assert_ne!(buf[(active_rect.x, 1)].bg, buf[(other_rect.x, 1)].bg, "活动 chip 应高亮显示");
+    let row = lines(&buf)[1].clone();
+    assert!(row.contains("[1] alpha ◌ ✕"), "活动 chip 文本：{row:?}");
+    assert!(row.contains("[2] beta ● ✕"), "其它 chip 文本：{row:?}");
+
+    // 宽度不足：活动 chip 完整保留，其余 chip 名称截断为 `…`。
+    let mut app = app_with_records(&[
+        ("a", SessionState::Connected),
+        ("beta-long", SessionState::Connected),
+        ("gamma-long", SessionState::Connected),
+    ]);
+    let buf = render(&mut app, 20, 24);
+    let row = lines(&buf)[1].clone();
+    assert_eq!(app.layout.session_chips.len(), 2, "剩余空间不足的 chip 省略：{row:?}");
+    assert_eq!(app.layout.session_chips[0].index, 0);
+    assert_eq!(app.layout.session_chips[1].index, 1);
+    assert!(row.contains("[1] a ● ✕"), "活动 chip 应完整可见：{row:?}");
+    assert!(row.contains("[2] b… ● ✕"), "非活动 chip 应截断并带省略号：{row:?}");
+
+    // 当前活动在最后且宽度不足：优先保证活动 chip 可见并带省略提示。
+    let mut app = app_with_records(&[
+        ("alpha", SessionState::Connected),
+        ("beta", SessionState::Connected),
+        ("gamma-long", SessionState::Reconnecting),
+    ]);
+    app.active = Some(2);
+    let buf = render(&mut app, 20, 24);
+    let row = lines(&buf)[1].clone();
+    assert_eq!(app.layout.session_chips.len(), 1);
+    assert_eq!(app.layout.session_chips[0].index, 2);
+    assert!(row.contains("[3] gamma-long ↻ ✕"), "活动 chip 应保留：{row:?}");
+    assert!(row.contains('…'), "其余会话被省略时应显示 …：{row:?}");
+    let close = app.layout.session_chips[0].close_rect;
+    assert_eq!(buf[(close.x, close.y)].symbol(), "✕", "关闭命中格应为 ✕");
+}
+
+#[test]
+fn mouse_chip_click_switches_and_close_rect_requests_close() {
+    let mut app = app_with_records(&[
+        ("alpha", SessionState::Pending),
+        ("beta", SessionState::Failed),
+        ("gamma", SessionState::Disconnected),
+    ]);
+    let _ = render(&mut app, 100, 24);
+    let id_alpha = app.sessions[0].id;
+    let id_beta = app.sessions[1].id;
+
+    // 单击第二个 chip 主体：切到 Failed 记录并显示失败占位。
+    let hit_beta = app.layout.session_chips[1];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit_beta.rect.x,
+        row: hit_beta.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(app.active, Some(1));
+    let buf = render(&mut app, 100, 24);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("连接失败"), "应显示 Failed 占位视图：\n{text}");
+    let status = status_line(&buf);
+    assert!(status.contains("beta"), "状态栏主机应跟随活动记录：{status}");
+    assert!(status.contains("连接失败"), "状态栏状态应跟随活动记录：{status}");
+
+    // 切回 Pending 记录：显示连接中占位。
+    let hit_alpha = app.layout.session_chips[0];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit_alpha.rect.x,
+        row: hit_alpha.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    assert_eq!(app.active, Some(0));
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("正在连接"), "应显示 Pending 占位视图：\n{text}");
+
+    // 点击 Failed chip 的 ✕：无需确认，直接返回关闭动作。
+    let _ = render(&mut app, 100, 24);
+    let hit_beta = app.layout.session_chips[1];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit_beta.close_rect.x,
+        row: hit_beta.close_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(actions.as_slice(), [Action::CloseSession { session }] if *session == id_beta),
+        "Failed 关闭应直接移除：{actions:?}"
+    );
+    assert!(app.modal.is_none());
+
+    // 点击 Pending chip 的 ✕：先确认。
+    let hit_alpha = app.layout.session_chips[0];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit_alpha.close_rect.x,
+        row: hit_alpha.close_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::Confirm(c)) => {
+            assert!(matches!(c.action, ConfirmAction::CloseSession(id) if id == id_alpha));
+            assert!(c.message.contains("alpha"));
+        }
+        other => panic!("应弹出关闭确认框：{other:?}"),
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+
+    // 右键 Failed chip：弹出会话上下文菜单“关闭会话”，点击后直接返回关闭动作。
+    let _ = render(&mut app, 100, 24);
+    let hit_beta = app.layout.session_chips[1];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: hit_beta.rect.x,
+        row: hit_beta.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(windterm_tui::menu::MenuKind::SessionContext));
+    let _ = render(&mut app, 100, 24);
+    let idx = windterm_tui::menu::menu_item_index(
+        windterm_tui::menu::MenuKind::SessionContext,
+        windterm_tui::menu::MenuCommand::CloseSession,
+    )
+    .unwrap();
+    let item_rect = app
+        .layout
+        .menu_items
+        .iter()
+        .find(|(_, i)| *i == idx)
+        .map(|(r, _)| *r)
+        .expect("上下文菜单应记录命中矩形");
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: item_rect.x + 1,
+        row: item_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(actions.as_slice(), [Action::CloseSession { session }] if *session == id_beta),
+        "右键“关闭会话”应关闭目标 chip：{actions:?}"
+    );
+    assert!(app.menu.is_none());
+}
+
+#[tokio::test]
+async fn switching_sessions_hides_sftp_for_non_live_and_requests_reload_for_live() {
+    let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
+    let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+    let mut host = HostConfig::new("h", "livehost", sshd.host());
+    host.port = sshd.port;
+    host.username = "root".into();
+    host.auth = AuthKind::Key;
+    host.private_key_path = Some(sshd.client_key.display().to_string());
+    let req = ConnectRequest {
+        host: host.clone(),
+        password: None,
+        key_passphrase: None,
+        jump: None,
+        proxy: None,
+        cols: 80,
+        rows: 24,
+    };
+    let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
+    let mut cfg = AppConfig::default();
+    cfg.hosts.push(host.clone());
+    let mut app = App::new(cfg, None);
+    let live_id = attach_live(&mut app, session, host);
+    let pending = SessionRecord::new(2, HostConfig::new("p2", "pendinghost", "10.0.0.9"), 80, 24);
+    app.sessions.push(pending);
+    app.next_session_id = 3;
+    app.active = Some(0);
+
+    // Live 会话打开 SFTP：布局显示 SFTP、状态栏目录跟随活动记录。
+    app.sftp_visible = true;
+    app.sftp = Some(windterm_tui::app::SftpPanel {
+        session: live_id,
+        cwd: "/home/live".into(),
+        entries: Vec::new(),
+        selected: 0,
+        show_hidden: false,
+        busy: false,
+        message: None,
+    });
+    let buf = render(&mut app, 120, 24);
+    assert!(app.layout.sftp.is_some(), "Live 活动会话应显示 SFTP 面板");
+    assert!(status_line(&buf).contains("/home/live"), "状态栏应显示活动会话 SFTP 目录");
+    assert!(lines(&buf)[1].contains("[1] livehost"));
+
+    // 命令模式 2 切到 Pending：SFTP 隐藏/禁用，焦点回终端，状态栏主机与目录跟随。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(app.active, Some(1));
+    assert!(app.sftp.is_none() && app.sftp_client.is_none(), "旧 SFTP 单例应清理");
+    assert!(app.sftp_visible, "保留期望可见标记以便返回 Live 时重载");
+    assert_eq!(app.focus, Focus::Terminal);
+    let buf = render(&mut app, 120, 24);
+    assert!(app.layout.sftp.is_none(), "非 Live 活动会话必须隐藏 SFTP");
+    assert!(!app.visible_panels().contains(&Focus::Sftp));
+    let status = status_line(&buf);
+    assert!(status.contains("pendinghost"), "状态栏主机应切换：{status}");
+    assert!(status.contains("目录 -"), "非 Live 会话不应显示旧目录：{status}");
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("正在连接"), "应显示 Pending 占位：\n{text}");
+
+    // 命令模式 1 切回 Live：请求重载 SFTP 面板。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert!(
+        matches!(actions.as_slice(), [Action::ReloadSftpForActive]),
+        "回到 Live 且此前开启 SFTP 应重载：{actions:?}"
+    );
+    assert_eq!(app.active, Some(0));
+
+    // 关闭 Live 会话后应用不再残留 SFTP。
+    app.sftp = Some(windterm_tui::app::SftpPanel {
+        session: live_id,
+        cwd: "/home/live".into(),
+        entries: Vec::new(),
+        selected: 0,
+        show_hidden: false,
+        busy: false,
+        message: None,
+    });
+    app.remove_session_record(live_id);
+    assert!(app.sftp.is_none());
+    assert!(!app.sftp_visible);
+    assert_eq!(app.sessions.len(), 1);
+    assert_eq!(app.active, Some(0));
+    assert_eq!(app.sessions[0].host_label, "pendinghost");
+}
+
+#[test]
+fn switching_sessions_shows_each_records_terminal_or_placeholder() {
+    let mut app =
+        app_with_records(&[("alpha", SessionState::Connected), ("beta", SessionState::Disconnected)]);
+    app.sessions[0].term.feed(b"ALPHA_TTY_CONTENT\r\n");
+    app.sessions[1].term.feed(b"BETA_TTY_CONTENT\r\n");
+    app.active = Some(0);
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("ALPHA_TTY_CONTENT"), "应显示活动会话终端：\n{text}");
+    assert!(!text.contains("BETA_TTY_CONTENT"), "不应显示其它会话终端：\n{text}");
+
+    // 点击第二个 chip：显示该记录保留的只读终端内容。
+    let hit = app.layout.session_chips[1];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.rect.x,
+        row: hit.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    assert_eq!(app.active, Some(1));
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("BETA_TTY_CONTENT"), "切换后应显示新活动会话终端：\n{text}");
+    assert!(!text.contains("ALPHA_TTY_CONTENT"), "切换后不应保留旧会话画面：\n{text}");
+
+    // 再点回第一个 chip。
+    let hit = app.layout.session_chips[0];
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.rect.x,
+        row: hit.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    assert_eq!(app.active, Some(0));
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("ALPHA_TTY_CONTENT"), "切回应恢复原终端内容：\n{text}");
+    assert!(!text.contains("BETA_TTY_CONTENT"));
 }
