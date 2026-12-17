@@ -491,6 +491,12 @@ async fn exec_action(
         Action::DeleteCredential { id } => {
             let _ = app.delete_credential(&id);
         }
+        Action::SaveSnippet { editor } => {
+            let _ = app.save_snippet(*editor, cfg_path);
+        }
+        Action::DeleteSnippet { index } => {
+            let _ = app.delete_snippet(index, cfg_path);
+        }
         Action::SubmitMasterPassword { .. } => {
             app.set_status("主密码只能在启动时输入", StatusKind::Error);
         }

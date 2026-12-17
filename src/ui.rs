@@ -1491,6 +1491,78 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             (format!(" 选择 URL [{}] ", win.position_label(c.selected)), lines)
         }
+        Modal::Snippets(m) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(app.config.snippets.len(), MODAL_LIST_CAP, m.selected);
+            for i in win.visible_range() {
+                let snippet = &app.config.snippets[i];
+                let marker = if i == m.selected { "▶ " } else { "  " };
+                let style = if i == m.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let newline = if snippet.send_newline { "回车" } else { "不回车" };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{}  [{}]  {}", snippet.display_name(), newline, snippet.preview(32)),
+                    style,
+                )));
+            }
+            if app.config.snippets.is_empty() {
+                lines.push(Line::from("（暂无快捷片段，按 a 新建）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 发送  a 新建  e 编辑  d 删除  Esc 关闭（可点击行/按钮）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("发送", ModalButton::Confirm));
+            buttons.push(("新建", ModalButton::New));
+            buttons.push(("编辑", ModalButton::Edit));
+            buttons.push(("删除", ModalButton::Delete));
+            buttons.push(("关闭", ModalButton::Close));
+            (format!(" 快捷命令片段 [{}] ", win.position_label(m.selected)), lines)
+        }
+        Modal::SnippetEditor(e) => {
+            let mut lines = Vec::new();
+            for (i, name) in crate::app::SNIPPET_FIELDS.iter().enumerate() {
+                let value = e.field_value_at(i);
+                let marker = if i == e.field { "▶ " } else { "  " };
+                let style = if i == e.field {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{name:<10}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(value, style),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &e.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            let hint = if e.editing {
+                "编辑中：Enter/Esc 结束编辑（保留输入）  Ctrl+S 保存"
+            } else {
+                "↑/↓ 选字段  Enter 编辑/切换  Ctrl+S 保存  Esc 返回（可点击字段/按钮）"
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))));
+            buttons.push(("保存", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            let title = if e.index.is_some() { " 编辑快捷片段 " } else { " 新建快捷片段 " };
+            (title.to_string(), lines)
+        }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
@@ -1702,6 +1774,23 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                         break;
                     }
                     rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::Snippets(m) => {
+                let win = ScrollWindow::new(app.config.snippets.len(), MODAL_LIST_CAP, m.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::SnippetEditor(_) => {
+                for i in 0..crate::app::SNIPPET_FIELDS.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
                 }
             }
             _ => {}

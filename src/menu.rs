@@ -33,6 +33,7 @@ pub enum MenuCommand {
     Disconnect,
     CloseSession,
     Quit,
+    ManageSnippets,
     // 主机
     NewHost,
     EditHost,
@@ -81,6 +82,7 @@ const SESSION_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "断开", command: MenuCommand::Disconnect },
     MenuItemDef { label: "关闭会话", command: MenuCommand::CloseSession },
     MenuItemDef { label: "退出", command: MenuCommand::Quit },
+    MenuItemDef { label: "快捷命令片段…", command: MenuCommand::ManageSnippets },
 ];
 
 const SESSION_CONTEXT_ITEMS: &[MenuItemDef] =

@@ -18,6 +18,7 @@ use windterm_tui::clipboard::{ClipboardBackend, ClipboardError};
 use windterm_tui::config::{AppConfig, HostConfig};
 use windterm_tui::menu::{menu_item_index, menu_items, MenuCommand, MenuKind};
 use windterm_tui::sftp::SftpEntry;
+use windterm_tui::snippet::Snippet;
 use windterm_tui::ssh::{CredentialKind, CredentialRequest, Role};
 use windterm_tui::ui;
 
@@ -830,7 +831,7 @@ fn terminal_mouse_wheel_and_drag_are_not_intercepted_by_menu_features() {
 fn host_and_sftp_context_menus_have_expected_item_count() {
     assert_eq!(menu_items(MenuKind::HostContext).len(), 6);
     assert_eq!(menu_items(MenuKind::SftpContext).len(), 7);
-    assert_eq!(menu_items(MenuKind::Session).len(), 4);
+    assert_eq!(menu_items(MenuKind::Session).len(), 5);
     assert_eq!(menu_items(MenuKind::SessionContext).len(), 1);
     assert_eq!(menu_items(MenuKind::Host).len(), 7);
     assert_eq!(menu_items(MenuKind::View).len(), 4);
@@ -1391,4 +1392,111 @@ fn proxy_auth_modal_masks_password_and_buttons_work() {
     }
     assert!(matches!(rx2.try_recv(), Ok(None)));
     let _ = rx.try_recv();
+}
+
+#[test]
+fn r8_snippet_list_and_editor_are_clickable() {
+    let mut cfg = AppConfig::default();
+    cfg.snippets.push(Snippet::new("ls", "ls -la"));
+    let mut second = Snippet::new("pwd", "pwd");
+    second.send_newline = false;
+    cfg.snippets.push(second);
+    let mut app = App::new(cfg, None);
+    app.open_snippet_list();
+    let buf = render(&mut app, 100, 30);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("快捷命令片段"), "{text}");
+    assert!(text.contains("ls -la") && text.contains("pwd"), "{text}");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 2, "两个片段行都应可点");
+
+    // 点击第二行选中。
+    let r1 = row_rect(&app, 1);
+    let actions = click_rect(&mut app, r1);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::Snippets(m)) => assert_eq!(m.selected, 1),
+        other => panic!("{other:?}"),
+    }
+    // 点击「新建」打开编辑弹窗。
+    let new_btn = button_rect(&app, ModalButton::New);
+    let actions = click_rect(&mut app, new_btn);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::SnippetEditor(e)) => {
+            assert!(e.index.is_none());
+            assert!(e.editing);
+        }
+        other => panic!("应打开片段编辑弹窗：{other:?}"),
+    }
+    let _ = render(&mut app, 100, 30);
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 3, "名称/内容/发送回车三行");
+    // 点击「发送回车」字段行切换开关。
+    let r2 = row_rect(&app, 2);
+    let _ = click_rect(&mut app, r2);
+    match app.modal.as_ref() {
+        Some(Modal::SnippetEditor(e)) => {
+            assert_eq!(e.field, 2);
+            assert!(!e.send_newline, "点击发送回车行应切换为否");
+        }
+        other => panic!("{other:?}"),
+    }
+    // 输入名称后点击保存按钮产生 SaveSnippet 动作（验证按钮可点）。
+    match app.modal.as_mut() {
+        Some(Modal::SnippetEditor(e)) => {
+            e.name = "who".into();
+            e.payload = "whoami".into();
+        }
+        _ => panic!("missing editor"),
+    }
+    let _ = render(&mut app, 100, 30);
+    let save_btn = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, save_btn);
+    assert!(
+        matches!(actions.as_slice(), [Action::SaveSnippet { editor }] if editor.name == "who" && !editor.send_newline),
+        "{actions:?}"
+    );
+
+    // 列表：编辑现有片段产生编辑框；删除产生 DeleteSnippet；关闭按钮关闭。
+    app.open_snippet_list_selected(Some(1));
+    let _ = render(&mut app, 100, 30);
+    let edit_btn = button_rect(&app, ModalButton::Edit);
+    let _ = click_rect(&mut app, edit_btn);
+    match app.modal.as_ref() {
+        Some(Modal::SnippetEditor(e)) => {
+            assert_eq!(e.index, Some(1));
+            assert_eq!(e.name, "pwd");
+        }
+        other => panic!("{other:?}"),
+    }
+    let _ = render(&mut app, 100, 30);
+    let cancel_btn = button_rect(&app, ModalButton::Cancel);
+    let _ = click_rect(&mut app, cancel_btn);
+    assert!(matches!(app.modal, Some(Modal::Snippets(_))), "取消编辑应返回列表");
+    let _ = render(&mut app, 100, 30);
+    let del_btn = button_rect(&app, ModalButton::Delete);
+    let actions = click_rect(&mut app, del_btn);
+    assert!(matches!(actions.as_slice(), [Action::DeleteSnippet { index: 1 }]), "{actions:?}");
+    let _ = render(&mut app, 100, 30);
+    let close_btn = button_rect(&app, ModalButton::Close);
+    let _ = click_rect(&mut app, close_btn);
+    assert!(app.modal.is_none(), "关闭按钮应关闭列表");
+
+    // 列表发送按钮：无活动会话时提示并保留列表。
+    app.open_snippet_list();
+    let _ = render(&mut app, 100, 30);
+    let send_btn = button_rect(&app, ModalButton::Confirm);
+    let actions = click_rect(&mut app, send_btn);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::Snippets(_))));
+    assert!(app.status.as_ref().is_some_and(|s| s.text.contains("请先连接到一个主机")), "{:?}", app.status);
+}
+
+#[test]
+fn r8_session_menu_snippet_item_opens_list() {
+    let mut app = App::new(AppConfig::default(), None);
+    let _ = render(&mut app, 100, 30);
+    open_bar_menu(&mut app, MenuKind::Session, 100, 30);
+    let actions = click_menu_command(&mut app, MenuCommand::ManageSnippets);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::Snippets(_))), "{:?}", app.modal);
 }

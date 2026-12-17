@@ -418,6 +418,12 @@ pub struct AppConfig {
     /// `host:port` → 主机密钥指纹（SHA256）。
     #[serde(default)]
     pub known_hosts: BTreeMap<String, String>,
+    /// 自定义命令模式按键覆盖：稳定英文 intent 名 → 键名（如 `"quit" = "z"`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, String>,
+    /// 快捷命令片段（`[[snippets]]`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<crate::snippet::Snippet>,
 }
 
 impl AppConfig {
@@ -788,5 +794,33 @@ mod tests {
         assert!(GeneralConfig { host_sort: "recent".into(), ..Default::default() }.validate().is_ok());
         let err = GeneralConfig { host_sort: "bogus".into(), ..Default::default() }.validate().unwrap_err();
         assert!(err.contains("host_sort") && err.contains("manual"), "{err}");
+    }
+    #[test]
+    fn r8_app_config_keybindings_and_snippets_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.keybindings.is_empty() && cfg.snippets.is_empty());
+        let default_text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!default_text.contains("keybindings"), "{default_text}");
+        assert!(!default_text.contains("snippets"), "{default_text}");
+
+        cfg.keybindings.insert("quit".into(), "z".into());
+        cfg.keybindings.insert("scroll_line_down".into(), "n".into());
+        cfg.snippets.push(crate::snippet::Snippet::new("uptime", "uptime"));
+        cfg.snippets.push(crate::snippet::Snippet {
+            name: "deploy".into(),
+            payload: "git pull".into(),
+            send_newline: false,
+        });
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[keybindings]"), "{text}");
+        assert!(text.contains("quit = \"z\""), "{text}");
+        assert!(text.contains("[[snippets]]"), "{text}");
+        assert!(text.contains("name = \"deploy\""), "{text}");
+        assert!(text.contains("send_newline = false"), "{text}");
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, cfg);
+        // 旧配置无新字段兼容。
+        let old: AppConfig = toml::from_str("[[hosts]]\nid=\"h\"\nport=22\nusername=\"u\"\n").unwrap();
+        assert!(old.keybindings.is_empty() && old.snippets.is_empty());
     }
 }

@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use windterm_tui::app::{Action, App, ConfirmAction, Focus, Modal, Mode};
 use windterm_tui::config::{AppConfig, AuthKind, HostConfig};
 use windterm_tui::session::{SessionRecord, SessionState};
+use windterm_tui::snippet::Snippet;
 use windterm_tui::ssh::{self, ConnectRequest, SshEvent, SshFailure};
 use windterm_tui::ui;
 
@@ -1792,4 +1793,108 @@ fn r13_sidebar_sorted_view_row_click_maps_to_original_host() {
     let beta_pos = text.find("beta").unwrap();
     let alpha_pos = text.find("alpha").unwrap();
     assert!(beta_pos < alpha_pos, "侧栏中收藏主机应排在前面：\n{text}");
+}
+
+#[test]
+fn r8_snippet_list_and_editor_render_with_scroll_window() {
+    let mut cfg = AppConfig::default();
+    for i in 0..12 {
+        cfg.snippets.push(Snippet::new(format!("s{i}"), format!("echo {i}")));
+    }
+    let mut app = App::new(cfg, None);
+    app.open_snippet_list_selected(Some(11));
+    let buf = render(&mut app, 100, 30);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("快捷命令片段"), "{text}");
+    assert!(text.contains("s11"), "选中项应保持可见：\n{text}");
+    assert!(text.contains("echo 11"), "{text}");
+    assert!(text.contains("发送"), "应显示发送按钮：\n{text}");
+    let _ = render(&mut app, 100, 30);
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 8, "列表最多显示 8 行滚动窗口");
+
+    // 编辑弹窗字段渲染。
+    app.open_snippet_editor(None);
+    let text = lines(&render(&mut app, 100, 30)).join("\n");
+    assert!(text.contains("名称") && text.contains("内容") && text.contains("发送回车"), "{text}");
+    assert!(text.contains("保存") && text.contains("取消"), "{text}");
+}
+
+#[test]
+fn r8_key_bar_and_help_include_snippet_and_override_keys() {
+    let mut cfg = AppConfig::default();
+    cfg.keybindings.insert("quit".into(), "z".into());
+    let mut app = App::new(cfg, None);
+    let line = key_bar_line(&render(&mut app, 220, 24));
+    assert!(line.contains("S 快捷片段"), "提示栏应包含 S 快捷片段：{line:?}");
+    assert!(line.contains("z 退出"), "提示栏应显示覆盖键：{line:?}");
+    app.modal = Some(Modal::Help);
+    let text = lines(&render(&mut app, 120, 40)).join("\n");
+    assert!(text.contains("S 快捷片段"), "帮助应包含 S 快捷片段：\n{text}");
+    assert!(text.contains("z 退出"), "帮助应显示覆盖键：\n{text}");
+}
+
+#[tokio::test]
+async fn r8_snippet_send_chunks_follow_bracketed_paste_and_newline() {
+    use alacritty_terminal::term::TermMode;
+    let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
+    let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+    let mut host = HostConfig::new("h", "test", sshd.host());
+    host.port = sshd.port;
+    host.username = "root".into();
+    host.auth = AuthKind::Key;
+    host.private_key_path = Some(sshd.client_key.display().to_string());
+    let record_host = host.clone();
+    let req = ConnectRequest {
+        host,
+        password: None,
+        key_passphrase: None,
+        jump: None,
+        proxy: None,
+        cols: 80,
+        rows: 24,
+    };
+    let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
+    let mut cfg = AppConfig::default();
+    cfg.snippets.push(Snippet::new("echo", "echo hi"));
+    let mut raw = Snippet::new("raw", "pwd");
+    raw.send_newline = false;
+    cfg.snippets.push(raw);
+    let mut app = App::new(cfg, None);
+    let session_id = attach_live(&mut app, session, record_host);
+
+    // 未开启 bracketed paste：payload + \r，不发送时只有 payload。
+    assert!(!app.sessions[0].term.mode().contains(TermMode::BRACKETED_PASTE));
+    let actions = app.send_snippet_index(0);
+    match actions.as_slice() {
+        [Action::SendInput { session, bytes }] => {
+            assert_eq!(*session, session_id);
+            assert_eq!(bytes.as_slice(), b"echo hi\r");
+        }
+        other => panic!("期望单条 SendInput：{other:?}"),
+    }
+    let actions = app.send_snippet_index(1);
+    match actions.as_slice() {
+        [Action::SendInput { bytes, .. }] => assert_eq!(bytes.as_slice(), b"pwd"),
+        other => panic!("{other:?}"),
+    }
+
+    // 远端开启 bracketed paste：先发包裹块，再单独发送 \r。
+    app.sessions[0].term.feed(b"\x1b[?2004h");
+    assert!(app.sessions[0].term.mode().contains(TermMode::BRACKETED_PASTE));
+    let actions = app.send_snippet_index(0);
+    assert_eq!(actions.len(), 2, "包裹块与回车应分开发送：{actions:?}");
+    match actions.as_slice() {
+        [Action::SendInput { bytes: first, .. }, Action::SendInput { bytes: second, .. }] => {
+            assert_eq!(first.as_slice(), b"\x1b[200~echo hi\x1b[201~");
+            assert_eq!(second.as_slice(), b"\r");
+        }
+        other => panic!("{other:?}"),
+    }
+    let actions = app.send_snippet_index(1);
+    match actions.as_slice() {
+        [Action::SendInput { bytes, .. }] => {
+            assert_eq!(bytes.as_slice(), b"\x1b[200~pwd\x1b[201~");
+        }
+        other => panic!("不发送回车时只发包裹块：{other:?}"),
+    }
 }

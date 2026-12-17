@@ -13,6 +13,7 @@ pub mod scrolling;
 pub mod search;
 pub mod session;
 pub mod sftp;
+pub mod snippet;
 pub mod ssh;
 pub mod ssh_config;
 pub mod term;

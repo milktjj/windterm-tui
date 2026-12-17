@@ -91,6 +91,7 @@ pub enum Intent {
     SendPageDown,
     SearchScrollback,
     OpenUrl,
+    SendSnippet,
     // 侧栏 / SFTP 列表
     ListPrev,
     ListNext,
@@ -210,6 +211,7 @@ pub enum IntentId {
     SendPageDown,
     SearchScrollback,
     OpenUrl,
+    SendSnippet,
     ListPrev,
     ListNext,
     ListFirst,
@@ -259,6 +261,7 @@ impl IntentId {
         IntentId::SendPageDown,
         IntentId::SearchScrollback,
         IntentId::OpenUrl,
+        IntentId::SendSnippet,
         IntentId::ListPrev,
         IntentId::ListNext,
         IntentId::ListFirst,
@@ -308,6 +311,7 @@ impl IntentId {
             IntentId::SendPageDown => "send_page_down",
             IntentId::SearchScrollback => "search_scrollback",
             IntentId::OpenUrl => "open_url",
+            IntentId::SendSnippet => "send_snippet",
             IntentId::ListPrev => "list_prev",
             IntentId::ListNext => "list_next",
             IntentId::ListFirst => "list_first",
@@ -331,8 +335,23 @@ impl IntentId {
     }
 
     /// 解析稳定英文名（仅命令模式 intent；模态/菜单/终端模式 intent 不可覆盖）。
+    ///
+    /// 同时接受若干简短别名（`set_password` / `set_key_passphrase` / `focus_next` /
+    /// `focus_prev` / `enter_terminal` / `filter`），均映射到对应稳定 intent。
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|id| id.as_str() == name.trim())
+        let trimmed = name.trim();
+        if let Some(id) = Self::ALL.iter().copied().find(|id| id.as_str() == trimmed) {
+            return Some(id);
+        }
+        Some(match trimmed {
+            "set_password" => IntentId::SetHostPassword,
+            "set_key_passphrase" => IntentId::SetHostKeyPassphrase,
+            "focus_next" => IntentId::CycleFocusNext,
+            "focus_prev" => IntentId::CycleFocusPrev,
+            "enter_terminal" => IntentId::EnterTerminalMode,
+            "filter" => IntentId::StartFilter,
+            _ => return None,
+        })
     }
 }
 
@@ -365,6 +384,7 @@ impl Intent {
             Intent::SendPageDown => IntentId::SendPageDown,
             Intent::SearchScrollback => IntentId::SearchScrollback,
             Intent::OpenUrl => IntentId::OpenUrl,
+            Intent::SendSnippet => IntentId::SendSnippet,
             Intent::ListPrev => IntentId::ListPrev,
             Intent::ListNext => IntentId::ListNext,
             Intent::ListFirst => IntentId::ListFirst,
@@ -567,6 +587,40 @@ pub fn validate_overrides(overrides: &KeyOverrides) -> Vec<KeyConflict> {
     out
 }
 
+/// 解析 `config.toml` 的 `[keybindings]`（intent 名 → 键名）为 [`KeyOverrides`]。
+///
+/// 非法键名、未知/不可覆盖 intent 以及冲突条目（同上下文 override 与默认绑定或另一
+/// override 冲突）会被忽略并返回中文错误列表，其余合法条目继续生效。
+pub fn parse_keybindings(raw: &BTreeMap<String, String>) -> (KeyOverrides, Vec<String>) {
+    let mut overrides = KeyOverrides::new();
+    let mut errors = Vec::new();
+    for (name, key) in raw {
+        let Some(id) = IntentId::parse(name) else {
+            errors.push(format!("按键绑定无效：未知或不可覆盖的 intent “{name}”（已忽略）"));
+            continue;
+        };
+        let chord = match KeyChord::parse(key) {
+            Ok(chord) => chord,
+            Err(e) => {
+                errors.push(format!("按键绑定 {name} 无效：{e}（已忽略）"));
+                continue;
+            }
+        };
+        overrides.insert(id, chord);
+        let conflicts: Vec<KeyConflict> = validate_overrides(&overrides)
+            .into_iter()
+            .filter(|c| c.intent == id || c.other_intent == Some(id))
+            .collect();
+        if !conflicts.is_empty() {
+            overrides.remove(&id);
+            for c in conflicts {
+                errors.push(format!("按键绑定 {name} = {key} 已忽略：{}", c.message));
+            }
+        }
+    }
+    (overrides, errors)
+}
+
 const fn plain(code: KeyCode) -> KeySpec {
     KeySpec { code, modifiers: KeyModifiers::NONE }
 }
@@ -679,6 +733,7 @@ pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('?')], "?", Intent::Help, "帮助", always, always, 1, false),
     bind(&[ch('f')], "f", Intent::SearchScrollback, "搜索回滚", focus_terminal, has_any_session, 2, false),
     bind(&[ch('o')], "o", Intent::OpenUrl, "打开 URL", always, has_any_session, 2, false),
+    bind(&[ch('S')], "S", Intent::SendSnippet, "快捷片段", always, always, 2, false),
     bind(&[ch('q')], "q", Intent::Quit, "退出", always, always, 1, false),
     bind(&[ch('b')], "b", Intent::ToggleSidebar, "开关侧栏", always, always, 1, false),
     bind(&[ch('s')], "s", Intent::ToggleSftp, "开关 SFTP", always, sftp_usable, 1, false),
@@ -1641,6 +1696,8 @@ const MANUAL_LINES: &[&str] = &[
     "覆盖确认：Enter/y 覆盖当前，a 全部覆盖（本批记住），s 全部跳过（本批记住），p/跳过按钮跳过，Esc/n 取消；重命名覆盖同样确认。",
     "回滚搜索：命令模式终端焦点按 f（菜单「视图→搜索回滚」）打开底部搜索栏；输入实时增量搜索并从最新匹配定位，Enter 进入导航态，n/N 循环下/上一个，Esc 退出并清除高亮（保留滚动位置）；SFTP 焦点 f 仍为刷新。",
     "URL：命令模式按 o（任意焦点）打开当前视口 URL（多个弹出列表选择）；命令模式终端区域 Ctrl+左键单击 URL 打开（拖动仍为选择文本）；识别 http/https/ssh/sftp/mailto，自动清理尾部标点，失败时复制到剪贴板并提示原因。",
+    "快捷片段：命令模式按 S（或会话菜单「快捷命令片段…」）打开列表；a 新建 e 编辑 d 删除 Enter 发送到当前已连接会话；内容存于 config.toml 的 [[snippets]]。",
+    "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；仅支持无修饰或 Shift+字母键，未知/冲突条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
 ];
 
 /// 根据当前焦点/模式生成上下文帮助内容。
@@ -1776,7 +1833,7 @@ mod tests {
             .filter(|b| !b.hidden && (b.shown)(&a))
             .map(|b| format!("{} {}", b.display, b.label))
             .collect();
-        let layout = build_key_bar(&a, 400);
+        let layout = build_key_bar(&a, 600);
         assert!(!layout.truncated, "宽终端不应截断提示栏");
         let text = layout.text();
         let mut last_pos = 0usize;
@@ -2018,5 +2075,61 @@ mod tests {
         let empty = app();
         let items = key_bar_items(&empty);
         assert!(items.iter().any(|i| i.display == "1-9" && !i.enabled));
+    }
+    #[test]
+    fn r8_parse_keybindings_valid_invalid_conflicts_and_aliases() {
+        let mut raw = BTreeMap::new();
+        raw.insert("quit".to_string(), "z".to_string());
+        raw.insert("set_password".to_string(), "Y".to_string());
+        raw.insert("focus_next".to_string(), "N".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(ov.get(&IntentId::Quit), Some(&KeyChord::parse("z").unwrap()));
+        assert_eq!(ov.get(&IntentId::SetHostPassword), Some(&KeyChord::parse("Y").unwrap()));
+        assert_eq!(ov.get(&IntentId::CycleFocusNext), Some(&KeyChord::parse("N").unwrap()));
+
+        // 非法键名（带修饰键）。
+        let mut raw = BTreeMap::new();
+        raw.insert("help".to_string(), "ctrl+q".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert!(ov.is_empty() && errs.len() == 1);
+        assert!(errs[0].contains("help") && errs[0].contains("无效"), "{errs:?}");
+
+        // 未知 / 不可覆盖 intent。
+        let mut raw = BTreeMap::new();
+        raw.insert("nope".to_string(), "z".to_string());
+        raw.insert("modal_close".to_string(), "x".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert!(ov.is_empty());
+        assert!(errs.iter().any(|e| e.contains("nope") && e.contains("未知或不可覆盖")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("modal_close")), "{errs:?}");
+
+        // 与默认绑定冲突：help = r 在 SFTP 上下文撞重命名。
+        let mut raw = BTreeMap::new();
+        raw.insert("help".to_string(), "r".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert!(ov.is_empty(), "冲突条目应被忽略");
+        assert!(
+            errs.iter().any(|e| e.contains("help") && e.contains("冲突") && e.contains("重命名")),
+            "{errs:?}"
+        );
+
+        // 与另一 override 冲突：BTreeMap 中 help 先于 quit，help=z 生效，quit=z 被拒绝。
+        let mut raw = BTreeMap::new();
+        raw.insert("help".to_string(), "z".to_string());
+        raw.insert("quit".to_string(), "z".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert_eq!(ov.get(&IntentId::Help), Some(&KeyChord::parse("z").unwrap()));
+        assert_eq!(ov.get(&IntentId::Quit), None);
+        assert!(errs.iter().any(|e| e.contains("quit") && e.contains("冲突")), "{errs:?}");
+
+        // 其余合法条目继续生效：一个非法条目不影响另一个。
+        let mut raw = BTreeMap::new();
+        raw.insert("help".to_string(), "ctrl+q".to_string());
+        raw.insert("quit".to_string(), "z".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov.get(&IntentId::Quit), Some(&KeyChord::parse("z").unwrap()));
+        assert_eq!(errs.len(), 1);
     }
 }

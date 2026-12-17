@@ -31,6 +31,7 @@ use crate::proxy::ProxyAuth;
 use crate::search::{scroll_delta_to_reveal, search_terminal, SearchState};
 use crate::session::{SessionId, SessionRecord, SessionState};
 use crate::sftp::{SftpEntry, SftpResult, SftpSession};
+use crate::snippet::Snippet;
 use crate::ssh::{
     CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, ProxyConnect, Role, SshFailure,
 };
@@ -892,6 +893,8 @@ pub enum Modal {
     OverwriteConfirm(OverwriteConfirmModal),
     LocalBrowser(LocalBrowserModal),
     UrlChooser(UrlChooserModal),
+    Snippets(SnippetsModal),
+    SnippetEditor(SnippetEditorModal),
     Help,
     Message { title: String, body: String },
 }
@@ -901,6 +904,72 @@ pub enum Modal {
 pub struct UrlChooserModal {
     pub urls: Vec<String>,
     pub selected: usize,
+}
+
+/// 快捷命令片段列表弹窗状态（R8）。
+#[derive(Debug, Clone, Default)]
+pub struct SnippetsModal {
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+/// 快捷命令片段编辑弹窗字段名。
+pub const SNIPPET_FIELDS: [&str; 3] = ["名称", "内容", "发送回车"];
+
+/// 快捷命令片段编辑弹窗状态（R8）。
+#[derive(Debug, Clone)]
+pub struct SnippetEditorModal {
+    /// `None` 表示新建；`Some(i)` 表示编辑 `config.snippets[i]`。
+    pub index: Option<usize>,
+    pub name: String,
+    pub payload: String,
+    pub send_newline: bool,
+    /// 当前字段：0 名称、1 内容、2 发送回车开关。
+    pub field: usize,
+    pub editing: bool,
+    pub error: Option<String>,
+}
+
+impl SnippetEditorModal {
+    pub fn field_count(&self) -> usize {
+        SNIPPET_FIELDS.len()
+    }
+
+    pub fn field_value_at(&self, idx: usize) -> String {
+        match idx {
+            0 => self.name.clone(),
+            1 => self.payload.clone(),
+            2 => {
+                if self.send_newline {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    pub fn field_value(&self) -> String {
+        self.field_value_at(self.field)
+    }
+
+    pub fn field_value_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.name),
+            1 => Some(&mut self.payload),
+            _ => None,
+        }
+    }
+
+    /// 转换为待校验/保存的片段。
+    pub fn to_snippet(&self) -> Snippet {
+        Snippet {
+            name: self.name.trim().to_string(),
+            payload: self.payload.clone(),
+            send_newline: self.send_newline,
+        }
+    }
 }
 
 /// 普通状态消息（Info / Success）的显示时长。
@@ -1514,12 +1583,17 @@ impl App {
         let (scrollback_keys, sb_errors) = parse_specs(&config.general.scrollback_keys);
         let (scroll_line_keys, sl_errors) = parse_specs(&config.general.scroll_line_keys);
         let send_scrollback_to_remote = config.general.send_scrollback_to_remote;
+        // R8：自定义按键绑定解析（非法/冲突条目忽略并记录中文错误）。
+        let (key_overrides, kb_errors) = keymap::parse_keybindings(&config.keybindings);
 
         // R12：滚轮 / 响铃配置校验与回退默认。
         let mut wheel_scroll_lines = config.general.wheel_scroll_lines;
         let mut wheel_gesture_quiet_ms = config.general.wheel_gesture_quiet_ms;
         let bell_enabled = config.general.bell_enabled;
         let mut config_errors: Vec<String> = Vec::new();
+        if let Err(e) = crate::snippet::validate_snippets(&config.snippets) {
+            config_errors.push(format!("配置无效：{e}"));
+        }
         if !(1..=50).contains(&wheel_scroll_lines) {
             config_errors.push(format!(
                 "配置无效：wheel_scroll_lines 必须在 1..=50 之间（已回退默认值 {}）",
@@ -1580,7 +1654,7 @@ impl App {
             help_max_scroll: 0,
             config_path: None,
             credential_queue: VecDeque::new(),
-            key_overrides: KeyOverrides::new(),
+            key_overrides,
             sftp_runtimes: HashMap::new(),
             sftp_resume_cwd: HashMap::new(),
             overwrite_pending: None,
@@ -1614,6 +1688,7 @@ impl App {
         let mut errors = config_errors;
         errors.extend(sb_errors);
         errors.extend(sl_errors);
+        errors.extend(kb_errors);
         if !errors.is_empty() {
             app.set_status(errors.join("；"), StatusKind::Error);
         }
@@ -2057,7 +2132,19 @@ impl App {
     pub fn save_config(&mut self, path: &std::path::Path) -> Result<(), String> {
         self.config.hosts = self.hosts.clone();
         self.config.general.sidebar_visible = self.sidebar_visible;
-        self.config.save(path).map_err(|e| format!("保存配置失败: {e}"))
+        // R8：保存时重新解析按键绑定与片段校验，非法条目忽略并回报中文错误。
+        let (key_overrides, mut validation_errors) = keymap::parse_keybindings(&self.config.keybindings);
+        if let Err(e) = crate::snippet::validate_snippets(&self.config.snippets) {
+            validation_errors.push(format!("配置无效：{e}"));
+        }
+        self.config.save(path).map_err(|e| format!("保存配置失败: {e}"))?;
+        self.key_overrides = key_overrides;
+        if !validation_errors.is_empty() {
+            let msg = validation_errors.join("；");
+            self.set_status(msg.clone(), StatusKind::Error);
+            return Err(msg);
+        }
+        Ok(())
     }
 
     /// 使用显式配置路径保存；没有配置路径（例如某些测试构造）时静默跳过。
@@ -2568,6 +2655,157 @@ impl App {
             self.save_forwards()?;
         }
         Ok(removed_rule_ids.len())
+    }
+
+    // ---- R8 快捷命令片段 ---------------------------------------------------
+
+    /// 打开快捷命令片段列表模态框。
+    pub fn open_snippet_list(&mut self) {
+        self.open_snippet_list_selected(None);
+    }
+
+    /// 打开快捷命令片段列表模态框并选中指定条目。
+    pub fn open_snippet_list_selected(&mut self, selected: Option<usize>) {
+        let len = self.config.snippets.len();
+        let mut idx = selected.unwrap_or(0);
+        if len == 0 {
+            idx = 0;
+        } else if idx >= len {
+            idx = len - 1;
+        }
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::Snippets(SnippetsModal { selected: idx, error: None }));
+        self.force_redraw = true;
+    }
+
+    /// 打开快捷片段编辑弹窗（`None` 新建，`Some(i)` 编辑）。
+    pub fn open_snippet_editor(&mut self, index: Option<usize>) {
+        match index {
+            Some(i) => {
+                let Some(snippet) = self.config.snippets.get(i).cloned() else {
+                    if let Some(Modal::Snippets(m)) = self.modal.as_mut() {
+                        m.error = Some("找不到该快捷片段".to_string());
+                    }
+                    return;
+                };
+                self.modal = Some(Modal::SnippetEditor(SnippetEditorModal {
+                    index: Some(i),
+                    name: snippet.name,
+                    payload: snippet.payload,
+                    send_newline: snippet.send_newline,
+                    field: 0,
+                    editing: false,
+                    error: None,
+                }));
+            }
+            None => {
+                self.modal = Some(Modal::SnippetEditor(SnippetEditorModal {
+                    index: None,
+                    name: String::new(),
+                    payload: String::new(),
+                    send_newline: true,
+                    field: 0,
+                    editing: true,
+                    error: None,
+                }));
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 校验快捷片段编辑弹窗（中文错误）。
+    pub fn validate_snippet_editor(&self, editor: &SnippetEditorModal) -> Result<(), String> {
+        crate::snippet::validate_snippet(&editor.to_snippet(), &self.config.snippets, editor.index)
+    }
+
+    /// 保存快捷片段编辑弹窗并写回配置（原子保存）；失败保持编辑框并显示中文错误。
+    pub fn save_snippet(
+        &mut self,
+        mut editor: SnippetEditorModal,
+        cfg_path: &std::path::Path,
+    ) -> Result<(), String> {
+        if let Err(msg) = self.validate_snippet_editor(&editor) {
+            editor.error = Some(msg.clone());
+            editor.editing = false;
+            self.modal = Some(Modal::SnippetEditor(editor));
+            return Err(msg);
+        }
+        let old = self.config.snippets.clone();
+        let snippet = editor.to_snippet();
+        let saved_index = match editor.index {
+            Some(i) if i < self.config.snippets.len() => {
+                self.config.snippets[i] = snippet;
+                i
+            }
+            _ => {
+                self.config.snippets.push(snippet);
+                self.config.snippets.len() - 1
+            }
+        };
+        match self.save_config(cfg_path) {
+            Ok(()) => {
+                self.open_snippet_list_selected(Some(saved_index));
+                self.set_status("快捷片段已保存", StatusKind::Success);
+                Ok(())
+            }
+            Err(e) => {
+                self.config.snippets = old;
+                editor.error = Some(e.clone());
+                editor.editing = false;
+                self.modal = Some(Modal::SnippetEditor(editor));
+                Err(e)
+            }
+        }
+    }
+
+    /// 删除快捷片段并保存配置；失败恢复原列表并提示错误。
+    pub fn delete_snippet(&mut self, index: usize, cfg_path: &std::path::Path) -> Result<(), String> {
+        if index >= self.config.snippets.len() {
+            let msg = "没有可删除的快捷片段".to_string();
+            self.modal = Some(Modal::Snippets(SnippetsModal { selected: 0, error: Some(msg.clone()) }));
+            return Err(msg);
+        }
+        let old = self.config.snippets.clone();
+        self.config.snippets.remove(index);
+        match self.save_config(cfg_path) {
+            Ok(()) => {
+                let selected = if self.config.snippets.is_empty() {
+                    0
+                } else {
+                    index.min(self.config.snippets.len() - 1)
+                };
+                self.modal = Some(Modal::Snippets(SnippetsModal { selected, error: None }));
+                self.set_status("快捷片段已删除", StatusKind::Success);
+                Ok(())
+            }
+            Err(e) => {
+                self.config.snippets = old;
+                self.modal = Some(Modal::Snippets(SnippetsModal { selected: index, error: Some(e.clone()) }));
+                Err(e)
+            }
+        }
+    }
+
+    /// 把指定快捷片段发送到当前活动的 Connected 会话。
+    ///
+    /// 远端开启 bracketed paste 时先发包裹后的 payload，再单独发送 `\r`（若
+    /// `send_newline`）；否则发送 `payload` + `\r`；无活动会话时状态栏提示。
+    pub fn send_snippet_index(&mut self, index: usize) -> Vec<Action> {
+        let Some(snippet) = self.config.snippets.get(index).cloned() else {
+            self.set_status("找不到该快捷片段", StatusKind::Error);
+            return Vec::new();
+        };
+        let Some((session_id, mode)) =
+            self.active_session().filter(|r| r.is_connected()).map(|r| (r.id, r.term.mode()))
+        else {
+            self.set_status("请先连接到一个主机", StatusKind::Info);
+            return Vec::new();
+        };
+        let chunks = crate::snippet::encode_snippet(&snippet.payload, snippet.send_newline, &mode);
+        self.set_status(format!("已发送快捷片段 “{}”", snippet.display_name()), StatusKind::Success);
+        chunks.into_iter().map(|bytes| Action::SendInput { session: session_id, bytes }).collect()
     }
 
     // ---- 凭证体系：主机解析 / 凭证管理 / 编辑与选择 ---------------------
@@ -3358,6 +3596,7 @@ impl App {
                 }
             }
             MenuCommand::Quit => self.request_quit(),
+            MenuCommand::ManageSnippets => self.open_snippet_list(),
             MenuCommand::NewHost => actions.push(Action::NewHost),
             MenuCommand::EditHost => actions.push(Action::EditHost),
             MenuCommand::DeleteHost => actions.push(Action::DeleteHost),
@@ -4401,6 +4640,81 @@ impl App {
                     self.modal = Some(Modal::UrlChooser(c));
                 }
             }
+            Modal::Snippets(mut m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            let acts = self.send_snippet_index(m.selected);
+                            if acts.is_empty() {
+                                self.modal = Some(Modal::Snippets(m));
+                            } else {
+                                actions.extend(acts);
+                            }
+                        }
+                        ModalButton::New => self.open_snippet_editor(None),
+                        ModalButton::Edit => {
+                            if self.config.snippets.is_empty() {
+                                m.error = Some("没有可编辑的快捷片段".to_string());
+                                self.modal = Some(Modal::Snippets(m));
+                            } else {
+                                self.open_snippet_editor(Some(m.selected));
+                            }
+                        }
+                        ModalButton::Delete => {
+                            if self.config.snippets.is_empty() {
+                                m.error = Some("没有可删除的快捷片段".to_string());
+                                self.modal = Some(Modal::Snippets(m));
+                            } else {
+                                actions.push(Action::DeleteSnippet { index: m.selected });
+                                self.modal = Some(Modal::Snippets(m));
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::Snippets(m)),
+                    }
+                } else if let Some(idx) = row {
+                    if idx < self.config.snippets.len() {
+                        m.selected = idx;
+                        m.error = None;
+                        self.modal = Some(Modal::Snippets(m));
+                    } else {
+                        self.modal = Some(Modal::Snippets(m));
+                    }
+                } else {
+                    self.modal = Some(Modal::Snippets(m));
+                }
+            }
+            Modal::SnippetEditor(mut e) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => match self.validate_snippet_editor(&e) {
+                            Ok(()) => actions.push(Action::SaveSnippet { editor: Box::new(e) }),
+                            Err(msg) => {
+                                e.error = Some(msg);
+                                e.editing = false;
+                                self.modal = Some(Modal::SnippetEditor(e));
+                            }
+                        },
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.open_snippet_list_selected(e.index);
+                        }
+                        _ => self.modal = Some(Modal::SnippetEditor(e)),
+                    }
+                } else if let Some(idx) = row {
+                    if idx < SNIPPET_FIELDS.len() {
+                        e.field = idx;
+                        e.editing = false;
+                        if idx == 2 {
+                            e.send_newline = !e.send_newline;
+                        }
+                        self.modal = Some(Modal::SnippetEditor(e));
+                    } else {
+                        self.modal = Some(Modal::SnippetEditor(e));
+                    }
+                } else {
+                    self.modal = Some(Modal::SnippetEditor(e));
+                }
+            }
             Modal::Help => {
                 if button.is_none() {
                     self.modal = Some(Modal::Help);
@@ -4575,6 +4889,9 @@ impl App {
             }
             Intent::OpenUrl => {
                 actions.extend(self.open_url_from_viewport());
+            }
+            Intent::SendSnippet => {
+                self.open_snippet_list();
             }
             Intent::SendPageUp | Intent::SendPageDown => {
                 // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端。
@@ -6147,6 +6464,138 @@ impl App {
                     self.modal = Some(Modal::UrlChooser(c));
                 }
             },
+            Modal::Snippets(mut m) => {
+                let len = self.config.snippets.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        m.selected = m.selected.saturating_sub(1);
+                        m.error = None;
+                        self.modal = Some(Modal::Snippets(m));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 && m.selected + 1 < len {
+                            m.selected += 1;
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::Snippets(m));
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        m.selected = 0;
+                        m.error = None;
+                        self.modal = Some(Modal::Snippets(m));
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        m.selected = len.saturating_sub(1);
+                        m.error = None;
+                        self.modal = Some(Modal::Snippets(m));
+                    }
+                    KeyCode::Char('a') => self.open_snippet_editor(None),
+                    KeyCode::Char('e') => {
+                        if len == 0 {
+                            m.error = Some("没有可编辑的快捷片段".to_string());
+                            self.modal = Some(Modal::Snippets(m));
+                        } else {
+                            self.open_snippet_editor(Some(m.selected));
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if len == 0 {
+                            m.error = Some("没有可删除的快捷片段".to_string());
+                            self.modal = Some(Modal::Snippets(m));
+                        } else {
+                            actions.push(Action::DeleteSnippet { index: m.selected });
+                            self.modal = Some(Modal::Snippets(m));
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if len == 0 {
+                            m.error = Some("没有可发送的快捷片段".to_string());
+                            self.modal = Some(Modal::Snippets(m));
+                        } else {
+                            let acts = self.send_snippet_index(m.selected);
+                            if acts.is_empty() {
+                                // 无活动会话等未发送：保留列表以便重试。
+                                self.modal = Some(Modal::Snippets(m));
+                            } else {
+                                actions.extend(acts);
+                            }
+                        }
+                    }
+                    _ => self.modal = Some(Modal::Snippets(m)),
+                }
+            }
+            Modal::SnippetEditor(mut e) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+                if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                    match self.validate_snippet_editor(&e) {
+                        Ok(()) => actions.push(Action::SaveSnippet { editor: Box::new(e) }),
+                        Err(msg) => {
+                            e.error = Some(msg);
+                            e.editing = false;
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                    }
+                    return actions;
+                }
+                if e.editing {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc => {
+                            e.editing = false;
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(v) = e.field_value_mut() {
+                                v.pop();
+                            }
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        KeyCode::Char(c) if !ctrl && !blocked => {
+                            if let Some(v) = e.field_value_mut() {
+                                v.push(c);
+                            }
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        _ => self.modal = Some(Modal::SnippetEditor(e)),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => self.open_snippet_list_selected(e.index),
+                        KeyCode::Enter => {
+                            if e.field == 2 {
+                                e.send_newline = !e.send_newline;
+                                self.modal = Some(Modal::SnippetEditor(e));
+                            } else if e.field <= 1 {
+                                e.editing = true;
+                                e.error = None;
+                                self.modal = Some(Modal::SnippetEditor(e));
+                            } else {
+                                self.modal = Some(Modal::SnippetEditor(e));
+                            }
+                        }
+                        KeyCode::Up => {
+                            e.field = e.field.saturating_sub(1);
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        KeyCode::Down => {
+                            if e.field + 1 < SNIPPET_FIELDS.len() {
+                                e.field += 1;
+                            }
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        KeyCode::Tab => {
+                            e.field = (e.field + 1) % SNIPPET_FIELDS.len();
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        KeyCode::BackTab => {
+                            e.field = (e.field + SNIPPET_FIELDS.len() - 1) % SNIPPET_FIELDS.len();
+                            self.modal = Some(Modal::SnippetEditor(e));
+                        }
+                        _ => self.modal = Some(Modal::SnippetEditor(e)),
+                    }
+                }
+            }
             Modal::Help => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     self.help_scroll = 0;
@@ -8253,6 +8702,14 @@ pub enum Action {
     /// 删除未被引用的凭证。
     DeleteCredential {
         id: String,
+    },
+    /// 保存快捷命令片段编辑。
+    SaveSnippet {
+        editor: Box<SnippetEditorModal>,
+    },
+    /// 删除快捷命令片段。
+    DeleteSnippet {
+        index: usize,
     },
     /// 提交主密码。
     SubmitMasterPassword {
@@ -12391,5 +12848,262 @@ mod tests {
         // recent 排序立即反映新连接时间。
         a.set_host_sort("recent").unwrap();
         assert_eq!(a.hosts[a.selected_host].id, "h1");
+    }
+    // ---- R8：自定义按键绑定与快捷命令片段 ------------------------------------
+
+    #[test]
+    fn r8_app_loads_keybindings_and_help_keybar_show_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.insert("quit".into(), "z".into());
+        cfg.keybindings.insert("scroll_line_down".into(), "n".into());
+        let mut a = app_with(cfg);
+        assert_eq!(a.key_overrides.len(), 2);
+        a.focus = Focus::Terminal;
+        let items = keymap::key_bar_items(&a);
+        assert!(items.iter().any(|i| i.display == "z" && i.label == "退出"), "{items:?}");
+        assert!(items.iter().any(|i| i.display == "n" && i.label == "向下回滚"), "{items:?}");
+        assert!(!items.iter().any(|i| i.display == "q" || i.display == "j/↓"), "{items:?}");
+        let help = keymap::help_lines(&a, 120).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(help.contains("z 退出"), "{help}");
+        assert!(help.contains("n 向下回滚"), "{help}");
+        // 实际按键：z 退出，q 不再触发退出。
+        let actions = a.handle_key(ch('q'));
+        assert!(actions.is_empty());
+        assert!(!a.quit, "被覆盖的默认键 q 不应再触发退出");
+        a.handle_key(ch('z'));
+        assert!(a.quit, "覆盖键 z 应触发退出");
+
+        // 默认配置不变：默认 App 的绑定仍为 q / j/↓。
+        let d = app();
+        assert!(d.key_overrides.is_empty());
+        let items = keymap::key_bar_items(&d);
+        assert!(items.iter().any(|i| i.display == "q" && i.label == "退出"));
+    }
+
+    #[test]
+    fn r8_invalid_keybindings_and_conflicts_reported_and_ignored() {
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.insert("help".into(), "ctrl+q".into()); // 非法键名
+        cfg.keybindings.insert("quit".into(), "z".into()); // 合法
+        cfg.keybindings.insert("nope".into(), "x".into()); // 未知 intent
+        cfg.keybindings.insert("reconnect".into(), "r".into()); // 与默认 SFTP 重命名冲突? reconnect=r：SFTP r 默认是 rename；冲突
+        let a = app_with(cfg);
+        let status = a.status.clone().expect("应有状态栏错误");
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("help") && status.text.contains("无效"), "{}", status.text);
+        assert!(status.text.contains("nope") && status.text.contains("未知或不可覆盖"), "{}", status.text);
+        assert!(status.text.contains("reconnect") && status.text.contains("冲突"), "{}", status.text);
+        // 合法条目仍然生效，非法/冲突条目被忽略（保留默认键）。
+        assert_eq!(a.key_overrides.len(), 1);
+        assert!(a.key_overrides.contains_key(&keymap::IntentId::Quit));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::Help));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::Reconnect));
+        let items = keymap::key_bar_items(&a);
+        assert!(items.iter().any(|i| i.display == "z" && i.label == "退出"), "{items:?}");
+        assert!(items.iter().any(|i| i.display == "?" && i.label == "帮助"), "{items:?}");
+    }
+
+    #[test]
+    fn r8_invalid_snippets_on_load_reported_in_status() {
+        let mut cfg = AppConfig::default();
+        cfg.snippets.push(Snippet::new("", "x"));
+        let a = app_with(cfg);
+        let status = a.status.clone().expect("应提示片段校验错误");
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("快捷片段名称不能为空"), "{}", status.text);
+
+        let mut cfg = AppConfig::default();
+        cfg.snippets.push(Snippet::new("dup", "a"));
+        cfg.snippets.push(Snippet::new("dup", "b"));
+        let a = app_with(cfg);
+        assert!(a.status.as_ref().unwrap().text.contains("重复"), "{:?}", a.status);
+    }
+
+    #[test]
+    fn r8_save_config_validates_keybindings_and_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.insert("quit".into(), "z".into());
+        cfg.keybindings.insert("help".into(), "ctrl+q".into());
+        let mut a = app_with(cfg);
+        a.set_config_path(&path);
+        let err = a.save_config(&path).unwrap_err();
+        assert!(err.contains("help") && err.contains("无效"), "{err}");
+        let status = a.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(path.exists(), "配置应已写出（仅忽略非法按键条目）");
+        assert!(a.key_overrides.contains_key(&keymap::IntentId::Quit), "其余条目生效");
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::Help));
+
+        // 片段非法同样报错。
+        a.config.keybindings.clear();
+        a.config.snippets.push(Snippet::new("bad", "a\0b"));
+        let err = a.save_config(&path).unwrap_err();
+        assert!(err.contains("NUL"), "{err}");
+        // 清理后保存成功。
+        a.config.snippets.clear();
+        a.save_config(&path).unwrap();
+        assert!(a.status.as_ref().unwrap().text.contains("") || a.status.is_some());
+    }
+
+    #[test]
+    fn r8_snippet_crud_validation_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut a = app();
+        a.set_config_path(&cfg_path);
+        a.open_snippet_list();
+        assert!(matches!(a.modal, Some(Modal::Snippets(_))));
+        a.open_snippet_editor(None);
+        let mut editor = match a.modal.take() {
+            Some(Modal::SnippetEditor(e)) => e,
+            other => panic!("应打开片段编辑框：{other:?}"),
+        };
+        editor.name = "uptime".into();
+        editor.payload = "uptime -p".into();
+        assert!(editor.send_newline);
+        assert!(editor.editing);
+        // 校验空名称。
+        let mut bad = editor.clone();
+        bad.name = "  ".into();
+        let err = a.save_snippet(bad, &cfg_path).unwrap_err();
+        assert!(err.contains("名称不能为空"), "{err}");
+        match a.modal.as_ref() {
+            Some(Modal::SnippetEditor(ed)) => assert!(ed.error.as_deref().unwrap().contains("名称不能为空")),
+            other => panic!("校验失败应保留编辑框：{other:?}"),
+        }
+        assert!(a.config.snippets.is_empty());
+        // 从编辑框保存。
+        a.save_snippet(editor, &cfg_path).unwrap();
+        assert_eq!(a.config.snippets.len(), 1);
+        assert_eq!(a.config.snippets[0].name, "uptime");
+        assert_eq!(a.config.snippets[0].payload, "uptime -p");
+        assert!(matches!(a.modal, Some(Modal::Snippets(_))));
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.snippets.len(), 1);
+        assert_eq!(saved.snippets[0].payload, "uptime -p");
+        assert!(saved.snippets[0].send_newline);
+
+        // 重名拒绝。
+        a.open_snippet_editor(None);
+        let mut dup = match a.modal.take() {
+            Some(Modal::SnippetEditor(e)) => e,
+            _ => panic!("missing editor"),
+        };
+        dup.name = "uptime".into();
+        dup.payload = "x".into();
+        let err = a.save_snippet(dup.clone(), &cfg_path).unwrap_err();
+        assert!(err.contains("重复"), "{err}");
+        // NUL 拒绝。
+        dup.name = "other".into();
+        dup.payload = "a\0b".into();
+        let err = a.save_snippet(dup, &cfg_path).unwrap_err();
+        assert!(err.contains("NUL"), "{err}");
+
+        // 编辑已有片段（改内容 + 关闭回车）；编辑自身允许保持同名。
+        a.open_snippet_editor(Some(0));
+        let mut ed = match a.modal.take() {
+            Some(Modal::SnippetEditor(e)) => e,
+            _ => panic!("missing editor"),
+        };
+        assert_eq!(ed.name, "uptime");
+        assert_eq!(ed.payload, "uptime -p");
+        ed.payload = "uptime".into();
+        ed.send_newline = false;
+        a.save_snippet(ed.clone(), &cfg_path).unwrap();
+        assert_eq!(a.config.snippets.len(), 1);
+        assert_eq!(a.config.snippets[0].payload, "uptime");
+        assert!(!a.config.snippets[0].send_newline);
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert!(!saved.snippets[0].send_newline);
+
+        // 删除并持久化。
+        a.delete_snippet(0, &cfg_path).unwrap();
+        assert!(a.config.snippets.is_empty());
+        assert!(AppConfig::load(&cfg_path).unwrap().snippets.is_empty());
+        assert!(matches!(a.modal, Some(Modal::Snippets(_))));
+    }
+
+    #[test]
+    fn r8_snippet_send_without_session_and_keyboard_open() {
+        let mut cfg = AppConfig::default();
+        cfg.snippets.push(Snippet::new("ls", "ls -la"));
+        let mut a = app_with(cfg);
+        let acts = a.send_snippet_index(0);
+        assert!(acts.is_empty());
+        let status = a.status.clone().unwrap();
+        assert!(status.text.contains("请先连接到一个主机"), "{}", status.text);
+
+        // 命令模式 S 打开片段列表；终端模式 S 不打开本地列表。
+        a.status = None;
+        a.focus = Focus::Terminal;
+        let acts = a.handle_key(ch('S'));
+        assert!(acts.is_empty());
+        assert!(matches!(a.modal, Some(Modal::Snippets(_))), "S 应打开快捷片段列表");
+        a.modal = None;
+        a.mode = Mode::Terminal;
+        let acts = a.handle_key(ch('S'));
+        assert!(acts.is_empty());
+        assert!(a.modal.is_none(), "终端模式 S 不应打开本地片段列表");
+    }
+
+    #[test]
+    fn r8_snippet_list_keyboard_flows() {
+        let mut cfg = AppConfig::default();
+        cfg.snippets.push(Snippet::new("ls", "ls"));
+        cfg.snippets.push(Snippet::new("pwd", "pwd"));
+        let mut a = app_with(cfg);
+        a.open_snippet_list();
+        a.handle_key(ch('j'));
+        match a.modal.as_ref() {
+            Some(Modal::Snippets(m)) => assert_eq!(m.selected, 1),
+            other => panic!("{other:?}"),
+        }
+        a.handle_key(ch('k'));
+        a.handle_key(ch('a'));
+        match a.modal.as_ref() {
+            Some(Modal::SnippetEditor(e)) => {
+                assert!(e.index.is_none());
+                assert!(e.editing, "新建片段应直接进入名称编辑");
+            }
+            other => panic!("a 应打开新建编辑框：{other:?}"),
+        }
+        // 输入名称 → Enter 结束编辑 → ↓ 到内容字段 → Enter 编辑 → 输入内容。
+        a.handle_key(ch('h'));
+        a.handle_key(ch('i'));
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        a.handle_key(ch('x'));
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // 关闭回车
+        match a.modal.as_ref() {
+            Some(Modal::SnippetEditor(e)) => {
+                assert_eq!(e.name, "hi");
+                assert_eq!(e.payload, "x");
+                assert!(!e.send_newline);
+            }
+            other => panic!("{other:?}"),
+        }
+        let actions = a.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(actions.as_slice(), [Action::SaveSnippet { editor }] if editor.name == "hi" && editor.payload == "x" && !editor.send_newline),
+            "{actions:?}"
+        );
+        // 列表 d 产生删除动作；e 打开编辑框。
+        a.modal = Some(Modal::Snippets(SnippetsModal { selected: 1, error: None }));
+        let actions = a.handle_key(ch('d'));
+        assert!(matches!(actions.as_slice(), [Action::DeleteSnippet { index: 1 }]), "{actions:?}");
+        a.modal = Some(Modal::Snippets(SnippetsModal { selected: 1, error: None }));
+        a.handle_key(ch('e'));
+        match a.modal.as_ref() {
+            Some(Modal::SnippetEditor(e)) => {
+                assert_eq!(e.index, Some(1));
+                assert_eq!(e.name, "pwd");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
