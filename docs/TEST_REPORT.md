@@ -1181,3 +1181,71 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 2. **R12 滚轮与响铃**：单批上限 12 步按累计原始滚轮步数裁剪（`min(steps,12) × wheel_scroll_lines` 行），而非限制最终行数；滚轮批次在静默窗口到点后的主循环 tick 应用（循环 tick 约 60ms，因此最多比静默窗口多等一个 tick）；`wheel_gesture_quiet_ms=0` 时边界立即输出；非法 `wheel_scroll_lines`/`wheel_gesture_quiet_ms` 在启动状态栏报中文错误并在 App 内回退默认值（不重写 `config.general` 字段）；原代码只有终端区滚轮，本阶段补充了模态列表/侧栏/SFTP/帮助的滚轮移动以兼容“滚轮滚动列表”语义；响铃 1 秒节流为“显示后 1 秒内只消费不重复显示”，首次立即显示，禁用时仍消费清除标志；`poll_bell` 遍历全部会话避免非活动会话响铃丢失。
 3. **R11 URL**：`o` 为全局命令模式绑定（任意焦点可用，侧栏/SFTP 提示栏与帮助同步显示，终端模式不触发）；视口多个 URL 使用新增 `Modal::UrlChooser` 复用 `ScrollWindow` 与行点击；Ctrl+左键仅在命令模式终端区域且未发生 Drag 事件、释放位置与按下单元格一致时打开，拖动保持文本选区；模态/菜单/终端模式不触发；`WTUI_OPENER` 仅作为程序路径（不解析附带参数）；`find_url_spans` 返回全部出现位置供点击命中，`find_urls` 按 URL 全局去重保留首次出现；清理尾部标点/不配对括号，仅剩 scheme 的结果被丢弃；不识别 OSC 8 超链接、裸域名或 `ftp://`；opener 失败/非零退出/超时回退复制原始 URL 到现有剪贴板，状态/错误文本清理 ANSI/控制字符；`open_url_with_plan` 以 10ms 间隔轮询 `try_wait` 实现非阻塞有界等待（默认 2s，超时 kill+wait）；`WTUI_OPENER` 环境变量测试单元测试内部用 `tokio::sync::Mutex` 串行。
 4. **未实现（留阶段 4+）**：R9 CLI、`--proxy` 命令行、R15 macOS 真机清单、R8 自定义键/片段、R7 凭据与导出、R13 分组排序、R10 WindTerm 导入等；阶段 3 未新增 pty_smoke 专用步骤（保持既有全部 PASS），相关逻辑由单元/界面/真实进程测试覆盖。
+
+---
+
+## 19. 阶段 4（R13 主机组织 / R8 键位与片段 / R7 凭据与配置维护 / R10 WindTerm 导入逻辑）变更与测试
+
+实现日期：2026-12-18。阶段 4 按 R13 → R8 → R7 → R10 顺序实现（每项独立 commit 落在 master，未 push），不含阶段 5 R9 CLI 重构。总测试数由阶段 3 的 461 增至 **535（+74）**。
+
+### 19.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| R13 配置 / 模型 | `HostConfig` 新增 `group` / `tags` / `favorite`（serde default + skip 空值）；`GeneralConfig.host_sort`（默认 `"manual"`，skip 默认，校验 `manual/name/recent`）；`parse_tags` 逗号分隔 trim 去空保序去重；`HostDraft` 增加分组/标签/收藏字段（`HOST_FIELDS` 14 项，编辑器 Enter/Space 切换收藏） |
+| R13 App / 侧栏 / 排序过滤 | `host_matches_filter`：空白分词，含任意 `group:`/`tag:`/`is:` 前缀即按 AND 逐 token（`group:` 精确忽略大小写、`tag:` 任一标签精确、`is:fav` 仅收藏、普通 token 子串匹配名称/地址/有效用户名/备注/分组/标签）；无前缀保持整串 trim 子串；`filtered_host_indices` 收藏置顶 + `manual/name/recent` 稳定排序；`visible_hosts` 视图映射与 `rebuild_visible_hosts`/`set_host_sort`；`delete_host` 同步删除引用转发规则并保存；`mark_host_connected` 更新 `last_connected_at` 并在 SSH Ready 时保存；侧栏渲染 `★`、`[分组]`、`#标签` 并按 Unicode 宽度截断；鼠标/键盘选中按可见顺序映射回真实下标；非法 `host_sort` 启动状态栏报错并回退 `manual` |
+| R8 配置 / 片段模型 | `AppConfig.keybindings: BTreeMap<String,String>`（`[keybindings]`，空不写出）与 `snippets: Vec<Snippet>`（`[[snippets]]`，空不写出）；新增 `src/snippet.rs`：`Snippet { name, payload, send_newline=true }`、`validate_snippet(s)`（名称非空唯一、内容无 NUL）、`encode_snippet`（bracketed paste 先包裹 payload 再单独 `\r`；普通模式 payload+可选 `\r`）、`display_name`/`preview` |
+| R8 keymap / 菜单 / App / UI | `Intent::SendSnippet` / `IntentId::SendSnippet("send_snippet")` 加入 `ALL`，全局绑定 `S`；`parse_keybindings` 解析 intent/键名并按顺序做冲突检测，未知/非法/冲突忽略并中文错误；`IntentId::parse` 支持 `set_password`/`set_key_passphrase`/`focus_next`/`focus_prev`/`enter_terminal`/`filter` 别名；`context_for` 覆盖新模态；会话菜单新增「快捷命令片段…」；`Modal::Snippets`/`SnippetEditor` 列表与三字段编辑（名称/内容/发送回车）支持键盘/鼠标/滚动窗口、新建/编辑/删除/发送、持久化失败回滚；`S` 打开列表，`Enter` 发送到当前活动 Connected 会话，无会话提示「请先连接到一个主机」；启动/保存时校验并状态栏报告非法绑定/片段；提示栏/帮助/README 同步 |
+| R7.1 主机密钥确认 | `HostKeyConfirmModal` + `hostkey_queue`：`HostKeyMismatch`（目标/跳板，带名称/旧指纹/新指纹）标记 Failed 后入队并在无模态框时逐个展示；`trust_host_key_mismatch` 校验 known_hosts 仍等于旧指纹（否则报已过期）→ 更新并保存配置（失败回滚）→ 标记该 SessionId 已信任 → 新 attempt Pending 并返回 `Action::ReconnectTrusted` 重连一次；`decline_host_key_mismatch` 保持 Failed；同 SessionId 再次不匹配不再弹框；主循环调用 `show_next_hostkey_confirm`；UI 渲染指纹/警告/角色与队列，鼠标按钮可点击 |
+| R7.2 修改主密码 | 菜单「主机 → 修改主密码…」；`ChangeMasterPasswordModal` 三字段（旧/新/确认）掩码；`open_change_master_password` 阻止未启用/锁定；`submit_change_master_password` 校验旧密码、新密码非空且两次一致；`Vault::change_master_password` 用新随机 salt + Argon2id 重加密，写同目录 0600 `vault.bin.tmp` + fsync → 旧文件 `.bak` 0600 → rename → fsync 目录，失败清理临时文件并保留原文件，内存旧密钥清零；成功状态栏「主密码已修改」；模态 UI/键盘/鼠标完整 |
+| R7.3 自动锁定 | `GeneralConfig.vault_auto_lock_secs`（默认 0，校验 ≤86400，非法回退 0 并状态栏报错）；`Clock` trait + `SystemClock` 注入；任意键/鼠标/粘贴 `touch_activity` 刷新；主循环 `check_auto_lock`；`lock_vault` 丢弃 vault（zeroize）、清空全部会话 `SessionCreds` 并标记 `creds_cleared_by_lock`、关闭凭据/密码/代理/改密模态框并把凭据请求重新排队、保留无关模态框用于解锁后恢复、显示 `Modal::Locked`（掩码输入主密码）；活 SSH 会话不断开；`submit_vault_unlock` 解锁后恢复模态框并显示排队凭据请求；锁定期间禁止打开凭据管理/选择/主机密码编辑/私钥口令设置/修改主密码/导出/导入；`show_next_credential_request` 锁定期间不显示；`on_ssh_disconnected` 主机密钥队列与 `r7_integration` 验证真实会话保持 |
+| R7.4 加密导出/导入 | 新增 `src/export.rs`：`EXPORT_MAGIC = "WTEX1"`、`ExportPayload`（配置/凭据/转发）、`ExportedCredential`/`ExportPayload`/`PendingExport`/`PendingImport` Debug 脱敏；Argon2id + ChaCha20-Poly1305 外层加密，默认与限制参数（m≤256MiB、t≤10、p≤4）、16 MiB 上限、tamper/magic/长度校验；`write_export_file` 0600 临时文件+fsync+`.bak`+rename+清理；`read_export_file` 大小校验；`plan_merge` 合并规则（凭据 id 新增/覆盖、重名 `原名 (imported N)`、主机覆盖与悬空引用清理、`proxy_url` userinfo 拒绝、proxy_jump 缺失/自引用/循环/多跳清理报告、转发按 id 合并/无效 host_id 跳过、known_hosts 导入优先计数、general 字段与 `SECURITY_FIELDS` 报告、keybindings/snippets 整体替换）；`atomic_commit`/`atomic_commit_with_fault` 多文件 0600 临时文件+`.bak` 顺序 rename 失败回滚与清理；App 导出/导入模态框（路径/导出密码/确认/导入密码，掩码与 `Zeroizing<String>`）、覆盖确认、合并确认框 `confirm_text()`、确认后原子提交 config/vault/forwards 并 `apply_merged_config`；未启用 vault 导出仅配置+转发、含凭据包导入要求 vault 已解锁；导入无配置路径报错 |
+| R10 `src/windterm.rs` | 新增 `HostCandidate`、`ImportSummary`、`MAX_WINDTERM_INPUT_BYTES = 16 MiB`、`parse_windterm_sessions(text) -> (Vec<HostCandidate>, Vec<String>)`、`parse_windterm_file`、`import_into_config<C: AsRef<[HostCandidate]>>(cfg, candidates) -> ImportSummary`；递归扫描兼容数组/对象键/嵌套 `profiles/*/terminal/user.sessions` 等形状；缺失字段默认并中文警告、类型异常容错不崩溃、未知字段只报字段名；只提取名称/地址/端口/用户名/认证方式/私钥路径；**敏感字段（password/passwd/passphrase/passcode/secret/credential/encrypted/cipher/token/密码/口令/加密等）绝不读取值、不解密、不复制**，仅计数并在警告与摘要提示「请绑定 wtui 凭证」；host+port+user 去重；导入生成新 `windterm-<纳秒>-<序号>` id 不覆盖已有主机并报告已存在/重复/无效/敏感字段计数；输入超 16 MiB/Bad JSON/嵌套深度/会话数上限安全处理；CLI 子命令留待阶段 5 R9 |
+| 安全 / 兼容 | 所有秘密输入掩码且不落配置/日志/状态栏/错误；导出凭据明文仅在外层 AEAD 与已解锁内存；临时文件 0600；R7/R8/R13/R10 均无新增外部依赖；旧配置缺省字段全部兼容；`S` 新绑定遵循既有 keymap 优先级，提示栏/帮助覆盖同步；R10 不写任何日志 |
+
+### 19.2 新增测试明细（+74，合计 535）
+
+按套件增量：**lib 293 → 356（+63）**、**mouse_menu 37 → 40（+3）**、**ui_tests 45 → 51（+6）**、新增 **r7_integration 2 个（+2）**；bin 与其他集成套件数量不变。
+
+* **R13（+13）**
+  * `src/config.rs`（2）：`r13_host_group_tags_favorite_roundtrip_and_defaults`、`r13_host_sort_defaults_roundtrip_and_validation`。
+  * `src/app.rs`（9）：`r13_parse_tags_trims_drops_empty_and_dedupes`、`r13_host_draft_roundtrip_and_editor_fields`、`r13_sidebar_filter_prefixes_and_old_behavior`、`r13_sidebar_filter_matches_credential_effective_username`、`r13_visible_hosts_sorting_favorites_and_stability`、`r13_invalid_host_sort_in_config_falls_back_to_manual_with_error_status`、`r13_sorted_view_keyboard_navigation_and_enter_use_original_mapping`、`r13_delete_host_removes_referencing_forwards_and_saves`、`r13_mark_host_connected_updates_timestamp_and_saves_config_only`。
+  * `tests/ui_tests.rs`（2）：`r13_sidebar_renders_favorite_group_tags_and_truncates_safely`、`r13_sidebar_sorted_view_row_click_maps_to_original_host`。
+* **R8（+19）**
+  * `src/snippet.rs`（5）：`snippet_serde_defaults_and_roundtrip`、`snippet_validation_rejects_empty_duplicate_and_nul`、`encode_snippet_bracketed_sends_wrap_then_separate_cr`、`encode_snippet_plain_sends_payload_and_optional_cr`、`snippet_preview_sanitizes_control_chars`。
+  * `src/keymap.rs`（1）：`r8_parse_keybindings_valid_invalid_conflicts_and_aliases`。
+  * `src/config.rs`（1）：`r8_app_config_keybindings_and_snippets_roundtrip`。
+  * `src/app.rs`（7）：`r8_app_loads_keybindings_and_help_keybar_show_overrides`、`r8_invalid_keybindings_and_conflicts_reported_and_ignored`、`r8_invalid_snippets_on_load_reported_in_status`、`r8_save_config_validates_keybindings_and_snippets`、`r8_snippet_crud_validation_and_persistence`、`r8_snippet_send_without_session_and_keyboard_open`、`r8_snippet_list_keyboard_flows`。
+  * `tests/mouse_menu.rs`（2）：`r8_snippet_list_and_editor_are_clickable`、`r8_session_menu_snippet_item_opens_list`。
+  * `tests/ui_tests.rs`（3）：`r8_snippet_list_and_editor_render_with_scroll_window`、`r8_key_bar_and_help_include_snippet_and_override_keys`、`r8_snippet_send_chunks_follow_bracketed_paste_and_newline`。
+* **R7（+34）**
+  * `src/config.rs`（1）：`r7_vault_auto_lock_config_defaults_roundtrip_and_validation`。
+  * `src/export.rs`（8）：`r7_export_container_roundtrip_and_no_plaintext_secrets`、`r7_export_rejects_tampering_argon2_limits_and_oversize`、`r7_export_file_roundtrip_is_0600_and_cleans_tmp`、`r7_merge_credentials_rename_and_references`、`r7_merge_clears_proxy_jump_cycles_missing_and_rejects_userinfo_proxy_url`、`r7_merge_forwards_known_hosts_general_and_replacements`、`r7_atomic_commit_backup_rollback_and_cleanup`、`r7_vault_encode_with_merged_entries_roundtrip`。
+  * `src/vault.rs`（2）：`r7_change_master_password_rotates_and_creates_0600_bak`、`r7_change_master_password_failure_cleans_temp_and_keeps_original`。
+  * `src/app.rs`（19）：`r7_host_key_mismatch_modal_shows_role_label_and_fingerprints`、`r7_host_key_trust_updates_saves_reconnects_once_and_second_mismatch_fails_without_modal`、`r7_host_key_trust_checks_current_known_hosts_is_still_expected`、`r7_host_key_mismatch_cancel_marks_failed`、`r7_change_master_password_requires_vault_and_validates_inputs`、`r7_change_master_password_modal_keyboard_flow`、`r7_host_menu_has_change_master_password_entry`、`r7_auto_lock_fires_on_timeout_clears_vault_and_session_creds`、`r7_auto_lock_input_resets_timer_and_unlock_restores`、`r7_auto_lock_closes_credential_modal_and_queues_requests_for_unlock`、`r7_auto_lock_requeues_proxy_auth_and_manual_password_modals`、`r7_auto_lock_disabled_without_vault_or_when_zero_and_invalid_config`、`r7_credential_manager_and_change_password_require_unlock`、`r7_export_import_roundtrip_to_another_directory_vault_and_references`、`r7_export_no_vault_only_config_and_forwards_and_import_requires_vault_for_credentials`、`r7_export_overwrite_confirm_and_cancel_and_import_cancel_clears_pending`、`r7_import_commit_failure_rolls_back_and_cleans_temps`、`r7_import_dangling_refs_cleaned_and_general_security_changes_reported`、`r7_export_import_modals_validate_and_mask`。
+  * `tests/mouse_menu.rs`（1）：`r7_host_key_confirm_and_export_modals_clickable`。
+  * `tests/ui_tests.rs`（1）：`r7_host_key_confirm_locked_and_export_modals_render_masked`。
+  * `tests/r7_integration.rs`（2，真实 TestSshd）：`r7_host_key_mismatch_trust_updates_known_hosts_and_reconnects_successfully`、`r7_auto_lock_keeps_live_ssh_session_connected`。
+* **R10（+8）**
+  * `src/windterm.rs`（8）：`r10_parse_normal_sessions_array_and_auth_mapping`、`r10_parse_nested_profiles_and_session_map`、`r10_parse_missing_fields_and_type_anomalies_warn_without_panic`、`r10_parse_unknown_fields_warn_without_values`、`r10_parse_dedupes_by_host_port_user`、`r10_sensitive_fields_skipped_counted_never_leak`、`r10_oversized_input_and_bad_json_rejected_gracefully`、`r10_import_into_config_generates_ids_dedupes_and_preserves_existing`。
+* **既有测试更新**：`tests/mouse_menu.rs` 主机编辑器行数 11→14、主机菜单项数 7→10（新增修改主密码/导出/导入）、会话菜单项数 4→5（快捷命令片段）；`src/keymap.rs` 绑定表新增全局 `S` 后提示栏宽度断言由 400 调至 600、`tests/ui_tests.rs` 终端提示栏宽度由 140 调至 220；`src/export.rs` / 合并测试期望按实际跳过计数校正。测试夹具全部为合成 JSON/临时文件/临时 sshd，敏感值均为一次性伪随机串，不写真实用户目录。
+
+### 19.3 阶段 4 验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **535 passed / 0 failed**（356 lib + 16 bin + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 51 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd 已启动；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过） |
+
+阶段 4 新增测试拆分：R13 13 + R8 19 + R7 34 + R10 8 = **74 个**（461 → 535，≥60 目标）。
+
+### 19.4 与方案的差异 / 遗留
+
+1. **R13**：`host_sort` 仅提供配置字段与 `App::set_host_sort` API，未增加菜单/快捷键切换 UI；收藏在所有排序模式下始终置顶，分组仅作侧栏展示与过滤元数据（不折叠、不参与分组排序）；标签为逗号分隔、区分大小写的保序去重文本；`group:`/`tag:` 精确匹配（忽略大小写），`is:` 仅支持 `is:fav`，含任意前缀 token 即启用 AND 分词，否则保持旧整串子串；`last_connected_at` 随 Ready 更新并在保存配置时写出（仅 `last_connected_at` 变化也会保存）；删除主机在确认框显示将删除的转发规则数，`delete_host` 同时移除规则并停止运行中的转发，分别保存配置与 `forwards.toml`（若删除主机后某规则仍失败会返回错误但主机已删除的边界未做跨文件事务回滚）。
+2. **R8**：`[keybindings]` 只覆盖 `IntentId::ALL` 中 45 个命令模式 intent（另接受 6 个别名），模态/菜单/终端不可覆盖；无按键绑定图形设置界面，需编辑 `config.toml`；非法/未知/冲突条目按映射顺序逐个解析并忽略，状态栏合并报告中文错误；片段编辑器的文本输入为单行交互（`Enter` 结束编辑，不支持在弹窗内输入换行），配置文件中允许换行但禁止 NUL；发送仅针对当前活动且 Connected 会话，无会话提示并保留列表；`S` 新全局绑定位于 `GLOBAL_COMMAND`（priority 2）。
+3. **R7**：主机密钥信任每次 SessionId 最多重连一次，第二次不匹配直接失败不弹框；取消信任会以 `HostKeyMismatch` 标 Failed 并保留错误；`known_hosts` 过期（当前值不等于展示旧值）或保存失败拒绝更新并回滚内存；修改主密码只支持已解锁且启用的 vault，`.bak` 为同目录 `<文件名>.bak` 并覆盖旧备份；自动锁定检查在主循环 tick（约 60ms）执行，锁定后活跃 SSH 连接不打断、仅清内存凭据并排队凭据请求，`--no-vault`/未启用 vault 不启用；导出/导入的 WTEX1 容器包含 `config`（含 hosts/known_hosts/keybindings/snippets）、凭据条目与转发规则，不含运行期状态；未启用 vault 导出仅配置/转发；含凭据导入要求本地 vault 已启用且解锁；导入需要显式配置路径（无路径报错），多文件原子提交失败回滚并清理临时文件；合并时 `proxy_url` 含 userinfo 拒绝该主机、转发无效 `host_id` 跳过并报告、`known_hosts` 冲突导入覆盖计数、keybindings/snippets 整体替换；`general` 安全相关字段变化仅在确认框列出并随合并覆盖。
+4. **R10**：基于公开已知 WindTerm 会话 JSON 结构的假设（支持数组、`sessions` 数组/对象映射、嵌套 `profiles/*/terminal/user.sessions`、字符串内嵌 JSON 等变体），未用真实 WindTerm 导出样本校准，全部为合成夹具测试；本阶段只提供 `src/windterm.rs` 解析/合并纯函数与单元测试，**`wtui import windterm` CLI 子命令留待阶段 5（R9）接入**，TUI 未加菜单入口（按任务为可选项）；认证方式映射识别 password/publickey/privatekey/key/key_or_password（含对象 `type/method`），未知/非字符串按密码处理并警告；敏感字段（含中文键名与 `pass`/`pw`/`pwd`）只计数并跳过，值不读入候选/警告/摘要/配置；去重键为小写 host + port + 去空白 username；导入生成 `windterm-<纳秒>-<序号>` 唯一 id 不覆盖已有主机，候选内/已存在重复分别计数；超大输入（>16 MiB）直接拒绝并警告。
+5. **文档与清理**：README 已更新 R7/R8/R13/R10 功能、配置示例（`host_sort`/`vault_auto_lock_secs`/分组标签收藏/`[keybindings]`/`[[snippets]]`）、完整 `IntentId` 列表、过滤语法与安全说明；`docs/ROADMAP.md` 追加阶段 4 实现记录；`.tmp` 临时规格文件已删除（不入库）。阶段 5 待办：R9 CLI 重构与 WindTerm 导入子命令、R15 macOS 清单等。

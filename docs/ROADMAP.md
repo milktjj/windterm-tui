@@ -398,3 +398,37 @@ async fn server_channel_open_forwarded_tcpip(&mut self, channel: Channel<Msg>, c
 3. R11：`o` 为全局命令模式绑定（任意焦点可用，终端模式不触发，侧栏/SFTP 提示栏/帮助同步显示）；`WTUI_OPENER` 只作为程序路径，不支持附带参数；不会识别 OSC 8 超链接、裸域名或 `ftp://`；`find_url_spans` 保留全部出现位置供点击命中，`find_urls` 全局按 URL 去重保留首次出现；多 URL 列表使用新增 `Modal::UrlChooser`（复用 `ScrollWindow` 与行点击）；打开失败回退剪贴板复制原始 URL（不修改 URL 本身），状态文本清理 ANSI/控制字符；`ssh://`/`sftp://`/`mailto:` 依赖系统 opener 配置。
 4. 提示栏宽度策略：81–120 列隐藏 priority 3 的低优先级项（如 g/G/End），以在 120 列终端同时显示 `? 帮助`、`f 搜索回滚`、`o 打开 URL` 等新键；更宽时显示全部，≤80 列保持仅 priority 1。
 5. 测试新增 52 个（409 → 461），`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release`、`scripts/pty_smoke.py --binary target/release/wtui` 全部通过。
+
+---
+
+## 12. 阶段 4 实现记录（2026-12-18）
+
+阶段 4 按 R13 → R8 → R7 → R10 顺序实现（每项独立 commit 落在 master，未 push），不含阶段 5 R9 CLI 重构；完整测试明细与验收实跑结果见 `docs/TEST_REPORT.md` §19。
+
+| 顺序 | Commit | 条目 |
+| --- | --- | --- |
+| 1 | `7b448c1` | R13 主机分组/标签/收藏、排序视图与过滤增强（`host_matches_filter` 前缀语法、`host_sort`、删除主机联动清理转发规则、`last_connected_at`） |
+| 2 | `12bcd87` | R8 自定义按键绑定（`[keybindings]` / `parse_keybindings`）与快捷命令片段（`src/snippet.rs`、`[[snippets]]`、`S`/会话菜单、列表/编辑模态框） |
+| 3 | `a05c682` | R7 凭据与配置维护：主机密钥变更确认与信任重连、修改主密码、空闲自动锁定、WTEX1 加密导出/导入与合并/多文件原子回滚 |
+| 4 | `2db1b60` | R10 WindTerm 会话数据容错解析与导入逻辑模块（`src/windterm.rs`，CLI 子命令留待 R9） |
+| 5 | 文档提交（随本文件落盘） | README / TEST_REPORT / ROADMAP 更新与 `.tmp` 清理 |
+
+**已实现要点**
+
+- **R13**：`HostConfig` 新增 `group` / `tags` / `favorite`（默认省略不写出）；主机编辑器 14 字段（收藏按 `Enter`/`Space` 切换，标签逗号分隔 trim/去空/保序去重）；侧栏渲染 `★`、`[group]`、`#tag` 并安全截断；`general.host_sort`（`manual` 默认 / `name` / `recent`，非法值启动状态栏报错回退 `manual`），收藏始终置顶、稳定排序、显示顺序映射回原始主机下标；过滤支持空白分词 AND：`group:`/`tag:`/`is:fav` 前缀与普通 token 子串（名称/地址/有效用户名/备注/分组/标签），无前缀 token 保持旧整串 trim 子串；`last_connected_at` 在 SSH Ready 更新并保存；删除主机时同步删除引用它的转发规则、停止/清理运行期并在确认框显示数量。
+- **R8**：`[keybindings]` 稳定 IntentId（含 6 个别名）→ 键名解析为 `KeyOverrides`，非法/未知/冲突条目忽略并在状态栏报中文错误；覆盖作用于命令模式并同步提示栏/帮助。新增 `IntentId::SendSnippet` 与全局 `S`（打开片段列表）。`src/snippet.rs` 校验名称非空唯一、payload 无 NUL，`encode_snippet` 按远端 bracketed paste 状态先包裹 payload 再单独发送 `\r`（或普通模式 payload+`\r`）。`[[snippets]]` 列表/编辑模态框（滚动窗口、键盘/鼠标、新建/编辑/删除/发送、持久化失败回滚、启动/保存校验）；无活动 Connected 会话提示「请先连接到一个主机」。
+- **R7**：
+  - *主机密钥变更确认*：目标/跳板 `HostKeyMismatch` 入队并在无模态框时逐个显示旧/新指纹与角色名称；信任前校验 `known_hosts` 仍等于旧值，更新并保存（失败回滚），标记后以新 attempt 自动重连一次；同 SessionId 再次不匹配不再弹框；取消保持 Failed；提供 `Action::ReconnectTrusted` 接线。
+  - *修改主密码*：菜单入口 + 三字段掩码模态框；校验旧密码/新密码非空且两次一致；`Vault::change_master_password` 新随机 salt Argon2id 重加密，0600 临时文件 + fsync + `.bak` + 原子 rename + 目录 fsync，失败清理并保留原文件，内存旧密钥清零。
+  - *空闲自动锁定*：`general.vault_auto_lock_secs`（0..=86400，0 关闭），可注入 `Clock`，任意键/鼠标/粘贴刷新计时；超时清空内存 vault 与全部 `SessionCreds`、关闭敏感模态框并重排队凭据请求、保留无关模态框与活跃 SSH 会话、显示掩码主密码解锁模态框；解锁恢复并继续凭据请求；锁定期间阻止凭据/改密/导出/导入入口；`--no-vault` 或无 vault 不启用。
+  - *加密导出/导入*：`src/export.rs` WTEX1（magic/版本、Argon2id 参数与上限 m≤256MiB/t≤10/p≤4、salt/nonce、ChaCha20-Poly1305 外层；凭据明文仅在 AEAD 与已解锁内存）；16 MiB 上限、篡改/长度/magic 校验；导出 0600 临时文件 + fsync + `.bak` + rename，覆盖确认，无 vault 仅配置+转发；导入需解锁 vault（含凭据包要求本地启用并解锁），生成合并计划并在确认框汇总（凭据新增/覆盖/重名 `原名 (imported N)`、主机覆盖、悬空引用清理、`proxy_url` userinfo 拒绝、proxy_jump 缺失/自引用/循环/多跳清理、转发按 id 合并/无效 host_id 跳过、known_hosts 导入覆盖计数、general 与安全字段变化报告、keybindings/snippets 整体替换）；确认后多文件 0600 临时文件 + `.bak` 顺序 rename，失败回滚并清理临时文件，成功应用运行期配置/转发/vault。
+- **R10**：新增 `src/windterm.rs`：`parse_windterm_sessions` / `parse_windterm_file` / `import_into_config` / `ImportSummary`；容错解析 WindTerm 公开已知会话 JSON 结构（数组、`sessions` 数组/对象映射、嵌套 `profiles/*/terminal/user.sessions`、字符串内嵌 JSON 等）；缺失字段默认、类型异常容错、未知字段只报字段名；只提取 name/host/port/username/认证方式/私钥路径并映射 `HostConfig`；**绝不读取/导入/解密密码、口令、加密字段**，检测到仅计数并警告与摘要提示「请绑定 wtui 凭证」；16 MiB 输入上限、嵌套深度/会话数上限；host+port+user 去重；导入生成新 `windterm-<纳秒>-<序号>` id 不覆盖已有主机，报告已存在/候选重复/无效/敏感字段计数；不记录敏感原文。8 个合成夹具单测覆盖正常、嵌套、缺字段、类型异常、未知字段、重复、敏感字段不落盘/不泄露与超大输入拒绝。
+- **文档与质量**：README 更新 R7/R8/R13/R10 功能、配置示例、完整 IntentId 列表与别名、过滤语法、安全说明、测试计数与项目结构；`docs/TEST_REPORT.md` 追加 §19；阶段 4 测试新增 74 个（461→535）；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release`、`python3 scripts/pty_smoke.py --binary target/release/wtui` 全部通过；`.tmp` 规格临时文件已删除。
+
+**实现差异 / 遗留（详见 `docs/TEST_REPORT.md` §19.4）**
+
+1. R13：`host_sort` 仅配置字段/API，无菜单/快捷键切换 UI；收藏始终置顶，分组不折叠/不参与分组排序；`is:` 仅支持 `is:fav`；`group:`/`tag:` 精确匹配（忽略大小写），无前缀 token 保持旧整串子串；标签逗号分隔、区分大小写保序去重；删除主机分别保存配置与转发规则，未做跨文件事务回滚。
+2. R8：`[keybindings]` 仅可覆盖命令模式 45 个 `IntentId`（另 6 个别名），模态/菜单/终端不可覆盖，无按键图形设置界面；非法/未知/冲突按配置顺序忽略并状态栏报错；片段编辑器为单行交互（不支持弹窗内换行输入），配置允许换行但禁止 NUL；发送仅限活动且 Connected 会话。
+3. R7：主机密钥每个 SessionId 最多信任重连一次，二次不匹配直接失败；自动锁定按主循环 tick（约 60ms）检查、不清断活跃 SSH、仅清内存凭据并排队请求；导出/导入需显式配置路径导入提交，`.bak` 会覆盖旧备份；未启用 vault 仅导出配置/转发，含凭据导入要求本地 vault 已启用且解锁；general 安全字段变化仅展示并覆盖；`proxy_url` 含 userinfo 拒绝该主机而非整包失败。
+4. R10：基于公开已知结构假设与合成夹具，未用真实 WindTerm 导出样本校准；本阶段只做解析/合并模块与单测，**`wtui import windterm` CLI 子命令留待阶段 5 R9**，TUI 未添加菜单入口（可选）；不支持 WindTerm 凭据解密（一律跳过计数）；超大输入与坏 JSON 返回中文警告与空候选。
+5. 阶段 5 待办：R9 CLI 重构（非交互连接/导入命令，接入 WindTerm 导入子命令、`--proxy` 等）、R15 macOS 真机清单等；阶段 4 未新增 pty_smoke 专用步骤（保持既有全 PASS，新功能由单元/界面/真实 sshd 集成测试覆盖）。
