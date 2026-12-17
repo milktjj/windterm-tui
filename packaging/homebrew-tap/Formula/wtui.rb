@@ -5,8 +5,8 @@
 class Wtui < Formula
   desc "WindTerm-like TUI SSH client with SFTP and encrypted credential vault"
   homepage "https://github.com/milktjj/windterm-tui"
-  url "https://github.com/milktjj/windterm-tui/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "1ed512b926983bd8d569933372cc5ddf00fc55dfb2b7763dc8433f09d9d3d858"
+  url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-src.tar.gz"
+  sha256 "f743874854c7da40a9f4c2efed2faf2bbf6f8367f93de4f7f969b8fbf17cc32d"
   license "MIT"
   head "https://github.com/milktjj/windterm-tui.git", branch: "master"
 
