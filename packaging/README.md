@@ -15,6 +15,12 @@ GitHub Actions 自动构建发布的 workflow 位于 `.github/workflows/release.
 GITHUB_REPO=https://github.com/milktjj/windterm-tui packaging/update-formula.sh 0.1.0
 ```
 
+## 配置文件位置
+
+安装后默认配置位于 `$XDG_CONFIG_HOME/windterm-tui/`（非空时）或 `$HOME/.config/windterm-tui/`（macOS 同样），
+包含 `config.toml`、`vault.bin`；`forwards.toml` 也在同一配置根目录。可用 `--config <PATH>` 指定配置文件
+（其父目录作为配置根目录，路径需有非空文件名且不能以 `/` 结尾或指向目录）和 `--vault <PATH>` 显式覆盖凭据库路径。
+
 ## 发布流程概览
 
 1. 确认 `Cargo.toml` 版本号（当前 `0.1.0`）并提交。

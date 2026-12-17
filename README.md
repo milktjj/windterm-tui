@@ -86,8 +86,8 @@ cargo build                 # 调试版：target/debug/wtui
 
 | 参数 | 说明 |
 | --- | --- |
-| `--config <PATH>` | 指定配置文件，默认 `~/.config/windterm-tui/config.toml` |
-| `--vault <PATH>` | 指定凭据库，默认 `~/.config/windterm-tui/vault.bin` |
+| `--config <PATH>` | 指定配置文件；显式指定时其**父目录**作为配置根目录（无父目录时用 `.`；路径须有非空文件名，不能以 `/` 结尾或指向目录；文件本身可以尚不存在）。未指定时见下方配置位置规则 |
+| `--vault <PATH>` | 指定凭据库；默认 `<配置根目录>/vault.bin` |
 | `--no-vault` | 不使用凭据库，也不提示主密码（只能私钥认证或手动输入密码） |
 | `--verbose` | 打开日志（输出到 stderr） |
 
@@ -95,13 +95,23 @@ cargo build                 # 调试版：target/debug/wtui
 
 ## 2. 配置位置
 
-| 文件 | 内容 | 权限 |
-| --- | --- | --- |
-| `~/.config/windterm-tui/config.toml` | 主机列表、通用设置、**已知主机密钥指纹**（**不含任何密码**） | 0600 |
-| `~/.config/windterm-tui/vault.bin` | 加密后的命名凭证（名称、用户名、密码 / 私钥口令） | 0600 |
+配置根目录按以下规则确定（**跨平台统一**，macOS 同样使用 `~/.config`，不使用 macOS 的 Application Support）：
+
+1. 显式 `--config <PATH>`：取其父目录（`parent()` 为空时用当前目录 `.`）；
+   路径必须有非空文件名，不能以 `/` 结尾或指向目录，否则启动时报中文错误；配置文件本身允许尚不存在。
+2. 否则若环境变量 `XDG_CONFIG_HOME` 非空：`$XDG_CONFIG_HOME/windterm-tui`；
+3. 否则直接读取 `HOME` 环境变量：`$HOME/.config/windterm-tui`（macOS 相同）；
+4. `XDG_CONFIG_HOME` 与 `HOME` 都缺失/为空时返回清晰错误（可用 `--config` 绕过）。
+
+| 文件 | 默认位置 | 内容 | 权限 |
+| --- | --- | --- | --- |
+| 配置文件 | `<配置根目录>/config.toml` | 主机列表、通用设置、**已知主机密钥指纹**（**不含任何密码**） | 0600 |
+| 凭据库 | `--vault` 显式指定，否则 `<配置根目录>/vault.bin` | 加密后的命名凭证（名称、用户名、密码 / 私钥口令） | 0600 |
+| 端口转发规则 | `<配置根目录>/forwards.toml`（阶段 0 仅定义路径/常量，功能属 R4） | 转发规则（R4） | 0600 |
 
 **配置与凭据分开存放**：配置文件里只有主机元数据与一个凭据条目 id（`credential_ref` /
-`key_passphrase_ref`），真正的秘密只在加密后的 `vault.bin` 里。
+`key_passphrase_ref`），真正的秘密只在加密后的 `vault.bin` 里。测试与 `scripts/pty_smoke.py`
+使用临时 `XDG_CONFIG_HOME` / `HOME`（或 `--config` / `--vault` 指向临时目录），绝不写入真实用户目录。
 
 ### 命名凭证模型（v1 新格式）
 
@@ -151,6 +161,13 @@ scroll_line_keys = ["alt+up", "alt+down"]
 # 是否把上面的回滚键同时发给远端（false = 只在本地回滚）。
 send_scrollback_to_remote = false
 
+# 连接超时（秒，仅 TCP 建连 / SSH 握手；≥1，默认 15）。
+connect_timeout_secs = 15
+
+# 保活参数（默认值 30 / 3；阶段 0 仅保存字段，保活行为在 R2 启用）。
+keepalive_interval_secs = 30
+keepalive_max_misses = 3
+
 [known_hosts]
 "10.0.0.1:22" = "SHA256:xxxxxx"
 
@@ -175,9 +192,13 @@ note = "生产机"
 <修饰键>+<主键>
 ```
 
-* 修饰键：`ctrl` / `control`、`alt` / `opt` / `option`、`shift`、`super` / `cmd` / `command` / `meta`，可组合；
+* 修饰键：`ctrl` / `control`、`alt` / `opt` / `option`、`shift`、`super` / `cmd` / `command` / `meta`，可组合；**修饰键名不区分大小写**（`CTRL` 与 `ctrl` 等价）；
 * 主键：单个字母（`u`）、`space`、或功能键名（`up` `down` `left` `right` `home` `end` `pgup` `pgdn` `enter` `tab` `esc` `backspace` `insert` `delete` `f1`–`f12`）；
-* **字母不区分大小写**：`"CTRL+U"` 与 `"ctrl+u"` 等价。
+* **字母按键区分大小写**（有意变更）：大写写法（`R`、`shift+r`，两者规范化为同一个大写 chord）只匹配“大写语义事件”
+  （`Char('A'..='Z')` 或小写字母 + SHIFT）；小写写法（`r`）只匹配小写且不带 SHIFT 的按键。例如 `"ctrl+r"` 与 `"CTRL+R"` 现在是不同的键；
+* 非字母按键（符号、数字、功能键）按最终字符/KeyCode 精确比较并忽略 SHIFT 位（如 `?` 命中带 Shift 上报的 `?`），
+  除 Shift 外的 Ctrl/Alt/Super 修饰键仍精确相等；
+* 旧配置里的 `scrollback_keys` / `scroll_line_keys` 如有大写字母，现在按 **Shift+该字母（大写）** 解释；默认键组均为小写不受影响。
 
 配置非法时**回退到默认值**，并在状态栏给出明确的错误提示，不会导致程序无法启动；
 回滚键组里非法的条目会被跳过，其余条目照常生效。
@@ -234,9 +255,10 @@ SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡�
 | `q` | 退出程序（存在活动 / 连接中 / 待认证会话时先弹出确认框，见 4.9） |
 | `b` | 显示 / 隐藏主机侧栏 |
 | `s` | 显示 / 隐藏 SFTP 浏览器 |
-| `R` | 重连当前会话 |
-| `X` | 断开当前会话 |
-| `I` | 导入 `~/.ssh/config` |
+| `R` | 重连当前会话（对已断开 / 失败记录新建 attempt 并清空终端） |
+| `X` | 断开当前会话（保留记录与只读终端内容，状态栏显示断开原因） |
+| `w` | 关闭当前会话（移除记录并清理任务 / SFTP 面板） |
+| `I` | 导入 `~/.ssh/config`（成功后保存配置） |
 | `C` | 打开**凭证管理**（新建 / 编辑 / 重命名 / 删除凭证） |
 | `[` / `]` | 上一个 / 下一个会话 |
 | `Esc` | 向当前会话发送原始 ESC 字节 `0x1b` |
@@ -421,6 +443,7 @@ send_scrollback_to_remote = false
 * 同一组里页级优先于行级；
 * 组里的键**不发给远端**（除非 `send_scrollback_to_remote = true`）；
 * 组里的键只写**键名**即可（`pgup` / `home` / `up` / `down`），也可以带修饰键（`alt+up`、`shift+pgup`）；
+* 字母按键区分大小写：大写字母按 Shift+大写键解释（`R` 等价 `shift+r`），小写字母只匹配无 Shift 的小写键；修饰键名仍不区分大小写（详见第 3 节“按键配置语法”）；
 * 非法条目会被跳过，并在状态栏提示错误，其余条目照常生效；
 * 想让某个键回到“发给远端”的行为，把它从两组里删掉即可。
 
@@ -505,7 +528,7 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 命令模式 / 焦点按键由该表统一解析并派发；提示栏与帮助弹窗也由同一张表生成。字母按键区分大小写
 （`p` 与 `P`、`a` 与 `A` 不同），SFTP 焦点下 `h` 覆盖为隐藏文件开关；命令模式忽略 `Ctrl`/`Alt`/`Cmd` 组合；
 既有键位行为（含大小写区分、焦点例外、终端模式除 Esc / 回滚键 / 复制粘贴外全部发给远端）保持完全兼容。
-绑定表内置，目前不提供用户自定义改键（回滚键组仍可在 `config.toml` 配置）。
+绑定表内置；阶段 0 已实现统一匹配器、稳定英文 `IntentId`、`KeyOverrides` 覆盖解析与冲突检测脚手架（默认无覆盖时输出与既有完全一致），配置文件解析与设置界面留待 R8；回滚键组仍可在 `config.toml` 配置。
 
 #### 动态快捷键提示栏
 
@@ -552,8 +575,10 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 
 行为约定：
 
-* 列表展示命名凭证为 **`名称（用户名）`**（旧格式条目没有用户名时只显示名称），只列出**有密码**的凭证；
-  当前主机绑定的凭证会**排在最前并默认选中**，但只是光标默认位置，**绝不自动发送**。
+* 列表展示命名凭证为 **`名称（用户名）`**（旧格式条目没有用户名时只显示名称）：密码请求只列出**有密码**的凭证，
+  私钥口令请求只列出**有私钥口令**的凭证；当前主机绑定的凭证会**排在最前并默认选中**，但只是光标默认位置，**绝不自动发送**。
+* 每跳认证/口令/代理请求通过结构化 `CredentialRequest`（含 `request_id / session_id / attempt / role / kind / host_label`）
+  进入 App 侧队列，一次只显示一个弹窗；取消或关闭会话会丢弃该会话的所有排队请求并取消等待中的连接，不会污染其它会话。
 * **绝不自动发送**密码：必须由用户用 `↑`/`↓` + `Enter`，或**鼠标单击某一行**显式选择（单击行即确认发送该凭据）。
 * 列表最后一项是 **“手动输入密码…”**（现场输入，不落盘；输入框以 `*` 掩码显示）。
 * `Esc` 取消本次选择。
@@ -561,15 +586,24 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * **协议层认证**：用户选中凭证后，若凭证的 `username` 非空，认证会使用该用户名（优先于 `host.username`），
   同时使用凭证密码；手动输入时仍用 `host.username`。
 * **远端 shell 提示**：选中的密码会连同回车一起发往当前会话。
-* 私钥口令优先取主机绑定凭证里的 `key_passphrase`，否则回退旧的 `host.key_passphrase_ref`。
+* 私钥口令优先取主机绑定凭证里的 `key_passphrase`，否则回退旧的 `host.key_passphrase_ref`；取用/输入的秘密以
+  `Zeroizing<String>` 存入 `SessionCreds`（供后续重连复用），不会写入配置或日志。私钥需要口令而当前没有可用口令时会请求
+  `KeyPassphrase`；凭据等待没有 300 秒硬超时，取消会话即中止。
 
 ---
 
 ## 6. 主机密钥策略（TOFU）
 
-* 第一次连接某台主机时记录其 **SHA256 指纹**（写入 `config.toml` 的 `[known_hosts]`）。
-* 之后每次连接都会比对：**不一致则拒绝连接**并在状态栏给出清晰提示（含期望值与实际值）。
-* 不会静默降级，也不会在失败时崩溃。
+* 每一跳（目标主机；R1 的跳板机同样）在认证成功进入就绪阶段时发出结构化的
+  `HostKeyAccepted` 事件，携带 `session_id`、`attempt`、角色、`host:port`、presented 指纹与结论
+  （`Accepted` = 首次 TOFU 接受 / `Matched` = 与已知一致）；跳板事件带目标会话的 `session_id` 与 `Jump` 角色。
+* 首次连接某台主机时记录其 **SHA256 指纹**（按 `host:port` 写入 `config.toml` 的 `[known_hosts]`）。
+* App 收到 `HostKeyAccepted` 后更新内存 `config.known_hosts` 与主机的 `last_connected_at`，
+  并通过**显式配置路径**合并保存**一次** `config.toml`（`--config` 的路径由 App 持有；没有配置路径的测试
+  构造会静默跳过保存而不崩溃）。从 `~/.ssh/config` 导入主机后也会保存配置。
+* 之后每次连接都会比对：**不一致则拒绝连接**并分类为 `SshFailure::HostKeyMismatch`（含角色、host:port、
+  期望值与实际值），状态栏给出清晰中文提示。
+* 不会静默降级，也不会在失败时崩溃；错误显示会脱敏且不包含任何密码/口令。
 
 ---
 
@@ -618,10 +652,14 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 
 * 主密码只用于派生密钥，**从不落盘、不进日志**。
 * 凭据以 AEAD 加密存放，文件权限 0600；配置与凭据分文件存放。
-* 所有错误信息都不包含密码内容；`ConnectRequest` / `CredentialReply` / `Vault` 的 `Debug` 实现都对密码做了脱敏；
-  测试里使用的都是一次性字符串。
+* 所有错误信息都不包含密码内容；`ConnectRequest` / `CredentialAnswer` / `SessionCreds` / `SshFailure` / `Vault`
+  的 `Debug`/显示实现都对密码与口令做了脱敏；测试里使用的都是一次性随机密码。
 * 界面上的密码/私钥口令输入（凭证编辑、手动密码、私钥口令）一律以 `*` 掩码显示；凭证列表只显示“已存/未存”。
-* 主机密钥采用 TOFU 并在不一致时**拒绝连接**。
+* 主机密钥采用 TOFU 并在不一致时**拒绝连接**；认证成功后的接受事件通过结构化事件回传并合并保存一次配置。
+* 会话凭据（`CredentialAnswer.secret`、`SessionCreds` 的密码 / 口令 / 代理密码）仅保存在内存的 `Zeroizing<String>`
+  中，关闭/丢弃时清零；凭据选择弹窗与请求队列不会自动读取或发送未选择过的密码。
+* 握手阶段底层流包装为 `GuardedStream`：连接超时或取消会唤醒并关闭底层 socket，避免 russh 内部任务残留；
+  凭据等待不设 300 秒硬超时，由会话取消中止。
 * 程序不会把密码写进 shell 历史、日志或崩溃信息。
 * 已知不足：TOFU 只在**首次**连接时无人值守，之后需要人工确认（当前实现是自动比对并拒绝，
   不提供“更新指纹”的交互入口，更新需手工编辑 `config.toml` 的 `[known_hosts]`）。
@@ -631,7 +669,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 ## 9. 已知限制
 
 * 只支持 SSH-2（本项目未实现 SSH-1）。
-* 主机密钥的“更新/信任新指纹”没有图形化入口，需要手动编辑配置文件。
+* 主机密钥的“更新/信任新指纹”没有图形化入口，需要手动编辑配置文件；首次连接与指纹一致时自动写入/校验，不一致时拒绝连接。
 * SFTP 的本地文件选择是**输入路径**（TUI 下没有文件选择器），下载默认落到 `~/Downloads`。
 * 剪贴板**读取**没有 OSC 52 这样的兜底：在没有 `pbcopy`/`pbpaste`、`wl-paste`、`xclip`、`xsel` 的
   环境里（例如无显示的 SSH 会话）粘贴会明确报错；复制仍可用 OSC 52 兜底。
@@ -649,11 +687,14 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 窗口尺寸变化后需要一帧才同步到远端（最多 60 ms）。
 * 状态栏临时消息会自动过期（Info/Success 约 4 秒、Error 约 8 秒），过期后只保留固定字段与快捷键提示，不保留消息历史；需要复查的长错误请留意或重新触发。
 * `PgUp`/`PgDn`/`Home` 在终端模式下默认被本地回滚占用（见 4.2、4.6）；命令模式终端焦点下 `PgUp`/`PgDn` 会直接发给远端，也可用配置改键或让它们同时发给远端。
-* 快捷键绑定表内置，暂不支持在 `config.toml` 中自定义命令模式按键（可配置的仍只有回滚键组）。
+* 快捷键绑定表内置，阶段 0 只提供覆盖解析与冲突检测脚手架；`config.toml` 的 `[keybindings]` 配置解析与设置界面留到 R8（当前可配置的仍只有回滚键组）。
+* 保活与自动重连字段（`keepalive_*` / `connect_timeout_secs`）已加入配置并用于连接超时；保活行为、自动重连与重连状态迁移留到 R2（阶段 0 非主动断开会进入 `Failed` 并保留错误供 `R` 手动重试）。
+* 会话模型已支持多会话记录（`Pending / Authenticating / Connected / Reconnecting / Disconnected / Failed`）
+  与只读保留内容，但可见会话栏与数字切换等 UI 留到 R3；阶段 0 仍以单个活动会话视图呈现。
 * 动态快捷键提示栏受终端宽度限制：≤80 列只显示高优先级项并省略其余，较窄时剩余提示以 `…` 截断；完整键位可随时按 `?` 查看。
 * 列表过滤是不区分大小写的子串匹配（不支持正则 / 模糊匹配）；过滤输入只作用于侧栏主机列表与 SFTP 文件列表，终端焦点按 `/` 只给提示不开启过滤；列表过滤不改变主机 / 文件顺序。
 * 上下文帮助按行滚动，若窗口极窄导致长说明自动折行，滚动位置以折行后的行数计；帮助为只读，且当前打开的菜单 / 模态框不参与上下文帮助生成。
-* 退出确认只统计存活会话和本进程正在连接 / 待认证的会话；已断开但仍保留在列表中的会话不计入。
+* 退出确认统计 `Pending / Authenticating / Connected / Reconnecting` 记录；`Disconnected` / `Failed` 记录不计入。
 
 ---
 
@@ -664,21 +705,26 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部单元测试 + 集成测试（229 个）
-cargo test --lib              # 仅单元测试（150 个，含 keymap 绑定表 / 过滤 / 退出确认 / 帮助滚动等）
-cargo test --test ssh_integration     # SSH 连接 / 渲染 / resize / 主机密钥（5 个）
+cargo test                    # 全部测试（282 个：单元 197 + 集成 85）
+cargo test --lib              # 库单元测试（192 个，含路径规则 / 会话状态 / GuardedStream / keymap 覆盖与冲突等）
+cargo test --bin wtui         # 主程序单元测试（5 个：会话关闭/断开/重连/导入保存/凭据存储）
+cargo test --test ssh_integration     # SSH 连接 / key 认证 / resize / 主机密钥 / GuardedStream 超时取消 / 事件模型（8 个）
 cargo test --test sftp_integration    # SFTP 上传 / 下载 / 目录操作（2 个）
-cargo test --test password_prompt     # 密码认证 + 远端提示弹窗 + 命名凭证/旧 host_id 凭据认证（6 个）
-cargo test --test ui_tests            # ratatui TestBackend 界面断言 + 双击 + 模式 + 状态栏 + 凭证 + key bar/帮助/过滤/退出确认（31 个）
-cargo test --test mouse_menu          # 菜单条 / 右键上下文菜单 / 弹窗可点击控件 + 凭证 + 过滤后鼠标映射/退出确认点击（35 个）
-cargo clippy --all-targets     # 静态检查（0 warning）
+cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭证/旧 host_id 凭据认证（6 个）
+cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + key bar/帮助/过滤/退出确认（34 个）
+cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认点击（35 个）
+cargo clippy --all-targets -- -D warnings   # 静态检查（0 warning）
 cargo fmt --check              # 格式检查
-python3 scripts/pty_smoke.py   # 真实二进制的 PTY 冒烟测试（含鼠标点击菜单条、b/l/a 单键流程、退出确认 y）
+cargo build --release
+python3 scripts/pty_smoke.py --binary target/release/wtui   # 真实二进制 PTY 冒烟测试
 ```
 
 集成测试会在**临时目录**里启动一个独立的 `/usr/sbin/sshd`（临时主机密钥、临时
-`authorized_keys`、临时配置、`127.0.0.1` 高位随机端口），**不会修改系统 sshd 配置**，
-测试结束后进程与临时文件全部清理。密码认证用例会临时创建一个系统用户，测完立即删除。
+`authorized_keys`、临时配置含 `AllowTcpForwarding yes` / `Subsystem sftp`、`127.0.0.1` 高位随机端口；
+端口启动失败自动换端口重试最多 5 次），**不会修改系统 sshd 配置**，测试结束后进程与临时文件全部清理。
+密码认证用例会临时创建带随机后缀的系统用户与一次性随机密码，经 `TestUser` 的 `Drop` 删除用户/家目录；
+`tests/common` 还提供监听 `127.0.0.1:0` 的 echo/普通 TCP 服务辅助。PTY 冒烟脚本也使用临时
+`HOME` / `XDG_CONFIG_HOME`，绝不写真实用户目录。
 
 ---
 
@@ -694,16 +740,20 @@ src/
   menu.rs        顶部菜单条与右键上下文菜单的菜单定义（命令 / 文案）
   config.rs      配置（TOML）
   vault.rs       凭据保险库（Argon2id + ChaCha20-Poly1305）
-  ssh.rs         SSH 连接、认证、主机密钥 TOFU
+  ssh.rs         SSH 连接核心（GuardedStream / connect_over_stream / 直连）、认证、主机密钥 TOFU 与结构化事件
+  session.rs     会话记录、状态机（Pending/Authenticating/Connected/Reconnecting/Disconnected/Failed）与凭据模型
   sftp.rs        SFTP 后台任务与文件操作
   term.rs        alacritty_terminal 集成、脏行渲染、颜色/样式映射、鼠标选区
   keys.rs        按键 → 远端字节序列编码器（含 bracketed paste）
-  keybind.rs     可配置按键的解析 / 匹配（回滚键组）
+  keybind.rs     按键解析与唯一匹配器（大小写语义 / KeyChord / 回滚键组）
   clipboard.rs   剪贴板后端抽象（trait）+ pbcopy / wl-copy / xclip / OSC 52
   ssh_config.rs  ~/.ssh/config 解析与导入
   prompt.rs      终端外的主密码输入（不回显）
+docs/
+  ROADMAP.md     功能路线图与实现方案（v3.1 草案 + 阶段 0 实现状态）
+  TEST_REPORT.md 功能点测试报告
 tests/
-  common/mod.rs  临时 sshd 测试夹具
+  common/mod.rs  临时 sshd / TestUser（随机用户+一次性密码）/ echo 服务夹具
   ssh_integration.rs / sftp_integration.rs / password_prompt.rs / ui_tests.rs
   mouse_menu.rs  菜单条 / 右键上下文菜单 / 弹窗可点击控件 / 凭证管理·编辑·选择鼠标测试 / resize 命中测试
 scripts/

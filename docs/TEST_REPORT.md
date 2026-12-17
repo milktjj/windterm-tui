@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui` |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-17（item 10 最新一轮） |
+| 测试时间 | 2026-12-18（阶段 0 最新一轮） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（229 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
+| 总体结论 | **全部通过（282 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败）** |
 
 ---
 
@@ -33,21 +33,24 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 229 个测试
+cargo test                        # 282 个测试
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
 ### 测试夹具说明（重要）
 
 * SSH 相关测试**不修改系统 sshd 配置**。`tests/common/mod.rs` 会在**临时目录**（`tempfile`）里：
-  * 用 `ssh-keygen` 生成**临时主机密钥**与**临时客户端密钥**；
-  * 写一份**临时 `sshd_config`**（`StrictModes no`、`UsePAM no`、`LogLevel ERROR`）；
-  * 用 `/usr/sbin/sshd -D -f <临时配置>` 启动一个**独立实例**，监听 `127.0.0.1` 的**高位随机端口**（由内核分配空闲端口）；
+  * 用 `ssh-keygen` 生成**临时主机密钥**与**临时客户端密钥**（权限 0600）并生成 `authorized_keys`（0600）；
+  * 写一份**临时 `sshd_config`**（`StrictModes no`、`UsePAM no`、`LogLevel ERROR`、显式
+    `AllowTcpForwarding yes`、`GatewayPorts no`、`Subsystem sftp /usr/lib/openssh/sftp-server`，配置权限 0600）；
+  * 用 `/usr/sbin/sshd -D -f <临时配置>` 启动一个**独立实例**，监听 `127.0.0.1` 的**高位随机端口**
+    （选空闲端口 → 启动 → 失败换端口重试，最多 5 次）；
   * 测试结束（`Drop`）时杀掉进程并删除整个临时目录。
-* 密码认证用例会**临时创建一个系统用户**（`useradd` + `chpasswd`），测试结束立刻 `userdel -r` 删除；
-  清理逻辑会先结束该用户的残留进程再删账号，并兜底删除 `/tmp/<user>` 家目录
-  （已实测：跑完 `cargo test --test password_prompt` 后 `getent passwd` 与 `/tmp` 下均无残留）。
-* 测试口令是一次性字符串 `wtui-once-9f2b7c`，**不出现在任何日志、报错或 git 历史里**。
+* 密码认证用例通过 `TestUser::create` 创建**带随机后缀的临时系统用户**（`useradd` + `chpasswd` 经 stdin），
+  并为每个用例生成**一次性随机测试密码**（`/dev/urandom`，不写日志）；`TestUser` 在 `Drop` 时先结束该用户残留进程、
+  `userdel -r` 删除账号再兜底删除 `/tmp/<user>` 家目录（阶段 0 实跑后 `getent passwd` 与 `/tmp` 无残留）。
+* `tests/common` 还提供监听 `127.0.0.1:0` 的 `bind_loopback_listener` 与 `EchoServer` 辅助（Drop 关闭监听线程）。
+* 测试口令与密码不会出现在任何日志、报错或测试快照里。
 
 ---
 
@@ -57,10 +60,10 @@ python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 | --- | --- | --- | --- | --- |
 | 1.1 | 调试构建 | `cargo build` | ✅ 通过 | 无 error |
 | 1.2 | 发布构建 | `cargo build --release` | ✅ 通过 | `Finished 'release' profile [optimized] target(s) in 36.77s`，产物 `target/release/wtui`（13 MB） |
-| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 229 passed / 0 failed（见 §5 汇总与 §13 最新一轮） |
-| 1.4 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | **0 warning**（本轮修复 `field_reassign_with_default`、`unused_mut` 等；见 §12.3） |
-| 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；输出为空 |
-| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py` | ✅ 通过 | 见 §4（调试版通过，覆盖 SGR 鼠标菜单、无 leader 单键 `b`/`l`/`a`/`g`、新建主机保存、命令/终端模式切换、远端输出与有活动会话时 `q` 退出确认 `y`，PASS-0a–PASS-4） |
+| 1.3 | 单元 + 集成测试 | `cargo test` | ✅ 通过 | 282 passed / 0 failed（见 §14 阶段 0 最新一轮） |
+| 1.4 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | **0 warning**（阶段 0 最新实跑；仅 Cargo.toml 既有 manifest warning） |
+| 1.5 | 格式检查 | `cargo fmt --check` | ✅ 通过 | 配置 `rustfmt.toml`：`max_width = 110`、`use_small_heuristics = "Max"`；阶段 0 后输出为空 |
+| 1.6 | 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 通过 | 见 §4 与 §14（release 版本通过；临时 `HOME`/`XDG_CONFIG_HOME` 隔离；PASS-0a–PASS-4） |
 | 1.7 | **跨平台可编译**（macOS 分支） | 把 `cfg(target_os = "macos")` 临时改成 `linux` 后 `cargo check --all-targets` | ✅ 通过 | macOS 的 `pbcopy`/`pbpaste` 分支在 Linux 上也能编译（无未使用/未定义符号）；本机没有 macOS 目标链，未做真机测试（见 §7.9） |
 
 ---
@@ -885,3 +888,68 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 * 提示栏窄终端（≤80 列）只保留高优先级项并省略其余；完整键位需按 `?` 查看。
 * 列表过滤仅支持不区分大小写的子串匹配，不支持正则 / 模糊匹配；终端焦点不支持过滤。
 * 上下文帮助按折行后的行数滚动，窗口极窄时滚动步进按折行行计算；帮助为只读，菜单 / 模态框不参与上下文帮助生成。
+
+---
+
+## 14. 阶段 0（基础修复与骨架）变更与测试
+
+实现日期：2026-12-18。代码基线：master `6bac466`。本轮只实现路线图阶段 0（S0-1 … S0-6），
+不包含 R1–R14 的功能 UI/逻辑；原有 229 个测试全部迁移保留并通过，本轮后共 **282 个自动化测试**。
+
+### 14.1 改动摘要
+
+| 条目 | 实现内容 |
+| --- | --- |
+| S0-1 路径规则 | 删除 `src/lib.rs` `/tmp` 硬编码；`--config` 父目录（无父目录 `.`、须有非空文件名、拒绝尾 `/` 与目录）/ `XDG_CONFIG_HOME` 非空 / 直接读 `HOME`（`$HOME/.config/windterm-tui`，macOS 同样）优先级与中文错误；`vault.bin` 显式优先否则 `<配置根目录>/vault.bin`；`forwards.toml` 路径常量/函数；README/打包文档/`pty_smoke.py` 路径隔离 |
+| S0-2 主机密钥与事件 | `SshEvent` 重构为 `HostKeyAccepted / Ready / Output / CredentialRequest / Disconnected`（全部带 `session_id + attempt`）；`HostKeyAccepted` 在每跳认证成功时发出，携带 presented fingerprint 与 `Accepted/Matched`；`SshFailure` 完整枚举、中文脱敏 `Display`；`ClientHandler::disconnected` 映射 Keepalive/Inactivity/IO/ReceivedDisconnect 并经去重终态器回传；App 收到后更新 `known_hosts` 与 `last_connected_at`，通过显式配置路径合并保存一次；`~/.ssh/config` 导入后保存；无配置路径静默跳过 |
+| S0-3 会话记录与状态机 | 新增 `src/session.rs`：`SessionId=u64`、`SessionState`、`SessionRecord`（`term` 从 `SshSession` 移入）、`SessionConn`、`SessionCreds`（Zeroizing）；`connecting` 删除改为记录派生；`X` 主动断开（≤2s close→取消任务/流→Disconnected 保留内容）；`w` 关闭移除记录并清理任务/SFTP；`R` 对 Live 先关闭、对 Failed/Disconnected 新 attempt（清空终端）；`Output` 仅在当前 attempt 且合理状态写入；凭据队列 `VecDeque` 一次一个模态框、取消会话丢弃请求；终端区占位（连接中/等待认证/重连中/已断开/失败+错误+`R 重试`）与只读保留 |
+| S0-4 连接核心 | 拆分 `connect_direct` / `connect_over_stream` / `connect_with_options`；`GuardedStream` 同时 poll 取消与 deadline 定时器并在触发时 shutdown 底层流；握手超时/取消覆盖无 banner 与 banner 后卡 kex；移除 300s 凭据硬超时，凭据队列取消中止；`CredentialAnswer`、`SessionCreds` 使用 `Zeroizing`；`GeneralConfig` 新增 `connect_timeout_secs=15`、`keepalive_interval_secs=30`、`keepalive_max_misses=3` |
+| S0-5 按键匹配与覆盖 | `keybind.rs` 唯一匹配器（`effective_upper/lower`、非字母忽略 Shift、非 Shift 修饰键精确相等）、`KeySpec` 保留字母大小写、`shift+r`→大写规范化、`KeyChord`；`keymap.rs` 删除 `spec_matches`、迁移大写静态绑定与 `Ctrl+Shift+C/V`；新增 `IntentId`、`KeyOverrides`、`ResolvedBinding`、`resolve_bindings`/`resolve_table` 与同上下文冲突检测；提示栏/帮助/命令派发消费解析结果 |
+| S0-6 测试夹具 | `tests/common`：sshd 显式 `AllowTcpForwarding yes` / `GatewayPorts no` / `Subsystem sftp`、密钥/配置 0600、端口失败最多重试 5 次；`TestUser` 随机用户名后缀 + 一次性随机密码（`/dev/urandom`）且 Drop 清理；`127.0.0.1:0` listener 与 echo server 辅助；集成测试同步到新事件模型 |
+
+### 14.2 新增 / 更新测试明细（+53，合计 282）
+
+**测试套件计数（实跑）**
+
+| 套件 | 数量 | 说明 |
+| --- | --- | --- |
+| `cargo test --lib` | **192** | 原 150 + 42（路径规则、会话/事件、GuardedStream、按键语义与覆盖冲突等） |
+| `cargo test --bin wtui` | **5** | 原 0 + 5（会话关闭/断开/重连、导入保存、vault 口令存入 SessionCreds） |
+| `tests/ssh_integration.rs` | **8** | 原 5 + 3（GuardedStream 超时/取消、事件模型端到端、连接失败单次终态） |
+| `tests/sftp_integration.rs` | **2** | 迁移到新事件模型 |
+| `tests/password_prompt.rs` | **6** | 迁移到 `CredentialRequest`/`CredentialAnswer`、随机 TestUser/密码 |
+| `tests/ui_tests.rs` | **34** | 原 31 + 3（Pending/Auth/Reconnecting 占位、Disconnected 只读+原因、Failed 占位+错误+`R 重试`） |
+| `tests/mouse_menu.rs` | **35** | 迁移到新凭据目标/会话记录（原行为全部保留） |
+| **合计** | **282** | 原 229 全部保留通过 |
+
+**主要新增用例**
+
+* `src/lib.rs`（11）：`explicit_config_uses_parent_directory_as_root`、`relative_config_without_parent_uses_dot`、`relative_config_in_subdirectory_uses_that_parent`、`explicit_vault_wins_over_derived_vault`、`config_with_trailing_slash_is_rejected`、`config_pointing_at_directory_is_rejected`、`config_without_filename_is_rejected`、`config_file_may_not_exist_yet`、`xdg_config_home_nonempty_wins_over_home`、`xdg_empty_or_missing_falls_back_to_home`、`missing_home_and_xdg_returns_clear_error`。
+* `src/config.rs`（+2）：`connection_timeout_and_keepalive_defaults_roundtrip`、`last_connected_at_is_ignored_for_equality_and_serialized_when_set`。
+* `src/session.rs`（3）：记录初始状态/空终端、`SessionCreds` Debug 脱敏、状态/退出确认口径。
+* `src/ssh.rs`（+7）：`failure_display_is_chinese_and_sanitized`、`credential_answer_debug_masks_secret`、`attempt_terminator_fires_only_once`、`tcp_accept_without_banner_times_out_and_closes_socket`、`stalled_kex_after_banner_times_out_and_closes_socket`、`stalled_kex_cancellation_closes_socket_and_exits_internal_task`、`credential_request_has_no_hard_timeout_and_cancels_on_drop`。
+* `src/keybind.rs`：大小写真值表（`r`/`R`/`shift+r` × 4 事件形态加 4×2 effective 真值表）、`boundary_ctrl_r_and_question_mark`（`"CTRL+R"`/`"Ctrl+shift+r"`/`"?"`）、`modifier_names_are_case_insensitive_but_letters_are_not`、`key_chords_normalize_and_restrict_modifiers`。
+* `src/keymap.rs`（+4）：`intent_ids_are_unique_stable_and_cover_command_bindings`、`resolve_bindings_default_matches_static_tables`、`overrides_replace_all_aliases_in_keybar_help_and_matching`、`override_conflicts_detected_against_defaults_and_other_overrides`、`static_uppercase_bindings_use_canonical_chords_and_clipboard_matches_both_forms`；重复键检查改为语义冲突检查。
+* `src/app.rs`：`host_key_accepted_updates_known_hosts_and_saves_once_with_explicit_path`、`host_key_accepted_without_config_path_skips_save_without_crashing`、`output_and_disconnected_follow_attempt_and_state_rules`、`pending_session_removal_aborts_task_clamps_active_and_cleans_sftp`、`credential_queue_cancelled_on_session_removal_and_next_request_shown_after_modal`、`removing_pending_record_aborts_task_cancels_stream_and_ignores_late_events`、`pending_cancel_and_close_key_emit_expected_actions`、`reconnect_key_enabled_for_failed_and_disconnected_records`、`key_overrides_affect_command_mode_dispatch`、`ctrl_shift_lowercase_c_and_v_trigger_copy_and_paste`、`credential_request_none_cancels_and_records_credentials`；凭据弹窗/回环测试迁移到 `CredentialAnswer`。
+* `src/main.rs`（5）：`close_session_removes_pending_record_and_cleans_up`、`disconnect_keeps_record_with_readonly_state`、`reconnect_resets_attempt_and_term_for_failed_record`、`do_connect_stores_vault_key_passphrase_in_session_creds_for_reconnect`、`import_ssh_config_persists_to_explicit_config_path`。
+* `tests/ssh_integration.rs`（+3）：`echo_server_helper_roundtrips_and_shuts_down`、`event_model_persists_host_key_and_marks_remote_close_failed`、`connect_failure_emits_single_structured_disconnected`；`host_key_tofu_records_then_rejects_mismatch` 验证 `HostKeyAccepted(Accepted)`→`Known` 再连 `Matched`→错误指纹 `HostKeyMismatch`。
+* `tests/ui_tests.rs`（+3）：`pending_and_authenticating_empty_terminals_show_centered_placeholders`、`disconnected_session_keeps_content_read_only_and_shows_reason`、`failed_empty_terminal_shows_error_and_retry_hint`。
+
+### 14.3 阶段 0 验收实跑结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **282 passed / 0 failed**（192 lib + 5 bin + 35 mouse + 6 password + 2 sftp + 8 ssh + 34 ui） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 clippy warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过（输出为空） |
+| 发布构建 | `cargo build --release` | ✅ 通过 |
+| PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 通过：PASS-0a/0b/1/1b/1c/2/2b/2c/3/4（临时 HOME/XDG_CONFIG_HOME 与 `--config/--vault` 隔离，无真实用户目录写入） |
+
+### 14.4 与方案的差异 / 遗留
+
+1. `GuardedStream` 取消错误使用 `ErrorKind::ConnectionAborted`（超时 `TimedOut`）：方案示例的 `Interrupted` 会被 tokio `read_exact` 自动重试，导致 russh 内部任务忙循环无法退出；实测改为 `ConnectionAborted` 后超时/取消均立即关闭 socket 并退出任务。
+2. 阶段 0 SFTP 仍为现有单例面板（`SessionRecord` 无 `sftp_gen`）；每会话 `SftpRuntime` / generation 属 R5（§7.2）。
+3. 阶段 0 新增 `w` 关闭会话（移除记录/任务/SFTP）与 `X` 断开保留只读记录的区分；R3 的会话栏、数字切换与 `w` 确认框留待 R3。
+4. `HostConfig.last_connected_at` 已加入并忽略相等比较；`GeneralConfig` 保活字段已加入但保活/自动重连行为留 R2（阶段 0 非主动断落 `Failed`，可 `R` 手动重连）。
+5. `[keybindings]` 配置解析与设置 UI 留 R8；阶段 0 只提供统一匹配器、`IntentId`、`KeyOverrides`、`resolve_bindings` 与冲突检测脚手架（默认空覆盖输出与既有完全一致）。
+6. 已知既有 Cargo manifest 提示：`Cargo.toml` 的 `package.homepage` 与 `package.repository` 相同产生 cargo warning（非 clippy 失败），本轮未改动依赖清单。
