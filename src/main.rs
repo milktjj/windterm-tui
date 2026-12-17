@@ -673,19 +673,40 @@ fn do_connect(
         app.set_status("找不到该主机", StatusKind::Error);
         return;
     };
+    // 校验并解析跳板机（不存在 / 自引用 / 循环 / 多跳都给出中文错误）。
+    let jump_cfg = match windterm_tui::config::resolve_proxy_jump(&app.hosts, &host_cfg) {
+        Ok(j) => j,
+        Err(msg) => {
+            app.set_status(msg, StatusKind::Error);
+            return;
+        }
+    };
     // 绑定凭证的用户名（非空时）优先于 host.username；私钥口令优先取绑定凭证里的。
     let host = app.prepare_host_for_connect(&host_cfg);
     let key_passphrase = app.key_passphrase_for_host(&host_cfg);
+    let prepared_jump = jump_cfg.map(|j| {
+        let prepared = app.prepare_host_for_connect(&j);
+        (prepared, app.key_passphrase_for_host(&j))
+    });
     let session_id = app.create_session_record(host.clone());
     if let Some(rec) = app.record_by_id_mut(session_id) {
         rec.creds.key_passphrase = key_passphrase.map(Zeroizing::new);
         if let Some(pw) = password {
             rec.creds.password = Some(Zeroizing::new(pw));
         }
+        if let Some((jump_host, jump_kp)) = prepared_jump {
+            rec.jump_host = Some(jump_host);
+            rec.creds.jump_key_passphrase = jump_kp.map(Zeroizing::new);
+        }
     }
-    app.set_status(format!("正在连接 {} ...", host.target()), StatusKind::Info);
-    let creds = app.record_by_id(session_id).map(|r| r.creds.clone()).unwrap_or_default();
-    spawn_connect_task(app, session_id, 1, host, creds, ssh_tx);
+    let via = match app.record_by_id(session_id).and_then(|r| r.jump_host.as_ref()) {
+        Some(j) => format!("{}（经跳板机 {}）", host.target(), j.display_name()),
+        None => host.target(),
+    };
+    app.set_status(format!("正在连接 {via} ..."), StatusKind::Info);
+    let (creds, jump_host) =
+        app.record_by_id(session_id).map(|r| (r.creds.clone(), r.jump_host.clone())).unwrap_or_default();
+    spawn_connect_task(app, session_id, 1, host, jump_host, creds, ssh_tx);
 }
 
 /// 为已有会话记录启动一次连接尝试（首次或重连）。
@@ -694,10 +715,20 @@ fn spawn_connect_task(
     session_id: SessionId,
     attempt: u32,
     host: windterm_tui::config::HostConfig,
+    jump_host: Option<windterm_tui::config::HostConfig>,
     creds: SessionCreds,
     ssh_tx: &mpsc::UnboundedSender<SshEvent>,
 ) {
     let known = app.config.known_hosts.get(&host.known_hosts_key()).cloned();
+    let jump = jump_host.map(|j| {
+        let known_fingerprint = app.config.known_hosts.get(&j.known_hosts_key()).cloned();
+        ssh::JumpConnect {
+            host: j,
+            password: creds.jump_password.clone(),
+            key_passphrase: creds.jump_key_passphrase.clone(),
+            known_fingerprint,
+        }
+    });
     let timeout_secs = app.config.general.connect_timeout_secs.max(1);
     let (cols, rows) = app
         .record_by_id(session_id)
@@ -711,6 +742,7 @@ fn spawn_connect_task(
         host,
         password: creds.password.clone(),
         key_passphrase: creds.key_passphrase.clone(),
+        jump,
         cols: cols.max(20),
         rows: rows.max(5),
     };
@@ -819,13 +851,13 @@ async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent
     app.drop_credential_requests_for(id);
     app.clear_sftp_for_session(id);
     let (cols, rows) = app.term_size;
-    let (host, creds, attempt) = {
+    let (host, jump_host, creds, attempt) = {
         let rec = &mut app.sessions[idx];
         rec.start_new_attempt(cols.max(20), rows.max(5));
-        (rec.host.clone(), rec.creds.clone(), rec.attempt)
+        (rec.host.clone(), rec.jump_host.clone(), rec.creds.clone(), rec.attempt)
     };
     app.set_status(format!("正在重连 {} ...", host.target()), StatusKind::Info);
-    spawn_connect_task(app, id, attempt, host, creds, ssh_tx);
+    spawn_connect_task(app, id, attempt, host, jump_host, creds, ssh_tx);
 }
 
 /// 打开 / 关闭 SFTP 面板。
@@ -1005,29 +1037,33 @@ fn import_ssh_config(app: &mut App, cfg_path: &std::path::Path) {
 fn import_ssh_config_from(app: &mut App, path: &std::path::Path, cfg_path: &std::path::Path) {
     match windterm_tui::ssh_config::parse_file(path) {
         Ok(entries) => {
-            let hosts = windterm_tui::ssh_config::to_host_configs(&entries);
-            if hosts.is_empty() {
+            let before = app.hosts.len();
+            let summary = windterm_tui::ssh_config::import_entries(&entries, &mut app.hosts);
+            if summary.added == 0
+                && summary.updated == 0
+                && summary.created_jumps.is_empty()
+                && summary.skipped.is_empty()
+                && app.hosts.len() == before
+            {
                 app.set_status("~/.ssh/config 里没有可导入的主机", StatusKind::Info);
                 return;
             }
-            let mut added = 0;
-            for h in hosts {
-                if app.hosts.iter().any(|e| e.host == h.host && e.port == h.port && e.username == h.username)
-                {
-                    continue;
-                }
-                app.hosts.push(h);
-                added += 1;
-            }
-            if added > 0 {
+            let changed = app.hosts.len() != before || summary.updated > 0;
+            let line = summary.summary_line();
+            if changed {
                 match app.save_config(cfg_path) {
                     Ok(()) => {
-                        app.set_status(format!("已从 ~/.ssh/config 导入 {added} 个主机"), StatusKind::Success)
+                        let kind = if summary.added == 0 && summary.updated == 0 {
+                            StatusKind::Info
+                        } else {
+                            StatusKind::Success
+                        };
+                        app.set_status(line, kind);
                     }
                     Err(e) => app.set_status(e, StatusKind::Error),
                 }
             } else {
-                app.set_status(format!("已从 ~/.ssh/config 导入 {added} 个主机"), StatusKind::Success);
+                app.set_status(line, StatusKind::Info);
             }
         }
         Err(e) => app.set_status(format!("读取 ~/.ssh/config 失败: {e}"), StatusKind::Error),
@@ -1150,5 +1186,42 @@ mod tests {
         assert_eq!(saved.hosts[0].host, "192.0.2.10");
         assert_eq!(saved.hosts[0].port, 2222);
         assert_eq!(saved.hosts[0].username, "alice");
+    }
+
+    #[test]
+    fn import_ssh_config_with_jump_creates_jump_entry_and_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_cfg = dir.path().join("ssh_config");
+        std::fs::write(
+            &ssh_cfg,
+            "Host jump\n  HostName 10.9.0.1\n  Port 2200\n  User ops\n             Host web db\n  HostName 10.9.0.2\n  User deploy\n  ProxyJump jump\n             Host wild *.example.com\n  HostName 10.9.0.3\n  ProxyJump ops@10.9.0.1:2200\n             Host bad\n  HostName 10.9.0.4\n  ProxyJump a,b\n             Host pc\n  HostName 10.9.0.5\n  ProxyCommand nc %h %p\n",
+        )
+        .unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut app = App::new(AppConfig::default(), None);
+        import_ssh_config_from(&mut app, &ssh_cfg, &cfg_path);
+        // web/db 共享跳板机；wild 也引用同一跳板机；bad/pc 被跳过。
+        let names: Vec<&str> = app.hosts.iter().map(|h| h.name.as_str()).collect();
+        assert!(
+            names.contains(&"jump")
+                && names.contains(&"web")
+                && names.contains(&"db")
+                && names.contains(&"wild"),
+            "names={names:?} status={:?}",
+            app.status.as_ref().map(|s| s.text.clone())
+        );
+        assert!(!names.contains(&"bad") && !names.contains(&"pc"));
+        let web = app.hosts.iter().find(|h| h.name == "web").unwrap();
+        let db = app.hosts.iter().find(|h| h.name == "db").unwrap();
+        let jump_id = web.proxy_jump.as_deref().expect("web 应有跳板机");
+        assert_eq!(db.proxy_jump.as_deref(), Some(jump_id));
+        let jump = app.hosts.iter().find(|h| h.id == jump_id).unwrap();
+        assert_eq!((jump.host.as_str(), jump.port, jump.username.as_str()), ("10.9.0.1", 2200, "ops"));
+        let status = app.status.as_ref().unwrap().text.clone();
+        assert!(status.contains("跳过"), "{status}");
+        // 导入后保存配置。
+        let saved = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved.hosts.len(), app.hosts.len());
+        assert!(saved.hosts.iter().any(|h| h.proxy_jump.as_deref() == Some(jump_id)));
     }
 }

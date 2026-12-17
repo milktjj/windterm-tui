@@ -40,6 +40,7 @@ async fn password_authentication_succeeds_with_correct_password() {
         host,
         password: Some(Zeroizing::new(user.password.clone())),
         key_passphrase: None,
+        jump: None,
         cols: 80,
         rows: 24,
     };
@@ -63,6 +64,7 @@ async fn password_authentication_fails_with_wrong_password() {
         host,
         password: Some(Zeroizing::new("definitely-wrong".to_string())),
         key_passphrase: None,
+        jump: None,
         cols: 80,
         rows: 24,
     };
@@ -80,7 +82,14 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     let mut session_host = host_for(&sshd);
     session_host.credential_ref = Some("cred-z".into());
     let record_host = session_host.clone();
-    let req = ConnectRequest { host: session_host, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest {
+        host: session_host,
+        password: None,
+        key_passphrase: None,
+        jump: None,
+        cols: 80,
+        rows: 24,
+    };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     // 准备一个带凭据的保险库。
@@ -211,7 +220,14 @@ async fn bound_named_credential_authenticates_with_credential_username_and_passw
     let record_host = prepared.clone();
     app.sessions.push(SessionRecord::new(1, record_host, 80, 24));
     app.active = Some(0);
-    let req = ConnectRequest { host: prepared, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest {
+        host: prepared,
+        password: None,
+        key_passphrase: None,
+        jump: None,
+        cols: 80,
+        rows: 24,
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
     let connect_task = tokio::spawn(ssh::connect(req, None, tx, 1));
 
@@ -306,7 +322,14 @@ async fn legacy_host_id_credential_still_authenticates_with_host_username() {
     let record_host = prepared.clone();
     app.sessions.push(SessionRecord::new(1, record_host, 80, 24));
     app.active = Some(0);
-    let req = ConnectRequest { host: prepared, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest {
+        host: prepared,
+        password: None,
+        key_passphrase: None,
+        jump: None,
+        cols: 80,
+        rows: 24,
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
     let connect_task = tokio::spawn(ssh::connect(req, None, tx, 1));
     let request = loop {

@@ -217,6 +217,7 @@ fn host_editor_modal_renders_fields() {
         is_new: false,
         error: None,
         credential_name: None,
+        jump_name: None,
     }));
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
@@ -237,7 +238,7 @@ async fn remote_output_is_drawn_on_screen() {
     host.private_key_path = Some(sshd.client_key.display().to_string());
 
     let record_host = host.clone();
-    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest { host, password: None, key_passphrase: None, jump: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     let cfg = AppConfig::default();
@@ -336,6 +337,7 @@ fn host_editor_error_is_rendered() {
         is_new: false,
         error: Some("主机地址不能为空".into()),
         credential_name: None,
+        jump_name: None,
     }));
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
@@ -355,7 +357,7 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     host.private_key_path = Some(sshd.client_key.display().to_string());
 
     let record_host = host.clone();
-    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest { host, password: None, key_passphrase: None, jump: None, cols: 80, rows: 24 };
     let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
 
     let mut cfg = AppConfig::default();

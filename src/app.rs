@@ -16,7 +16,7 @@ use ratatui::layout::{Position, Rect};
 use regex::Regex;
 
 use crate::clipboard::{ClipboardBackend, SystemClipboard};
-use crate::config::{AppConfig, AuthKind, HostConfig};
+use crate::config::{validate_proxy_jump, AppConfig, AuthKind, HostConfig};
 use crate::keybind::{parse_specs, KeySpec};
 use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
@@ -194,6 +194,8 @@ pub struct HostEditorModal {
     pub error: Option<String>,
     /// 当前绑定凭证的显示名（仅用于编辑器展示，不影响保存）。
     pub credential_name: Option<String>,
+    /// 当前选择的跳板机显示名（仅用于展示，不影响保存）。
+    pub jump_name: Option<String>,
 }
 
 impl HostEditorModal {
@@ -211,6 +213,7 @@ impl HostEditorModal {
                 note: String::new(),
                 key_passphrase_ref: None,
                 credential_ref: None,
+                proxy_jump: None,
                 last_connected_at: 0,
             },
             field: 0,
@@ -218,6 +221,7 @@ impl HostEditorModal {
             is_new: true,
             error: None,
             credential_name: None,
+            jump_name: None,
         }
     }
 
@@ -230,6 +234,7 @@ impl HostEditorModal {
             is_new: false,
             error: None,
             credential_name,
+            jump_name: None,
         }
     }
 
@@ -239,6 +244,14 @@ impl HostEditorModal {
             "（无）".to_string()
         } else {
             self.credential_name.clone().unwrap_or_else(|| "（已绑定）".to_string())
+        }
+    }
+
+    /// 跳板机字段的展示值：未设置显示「（无）」，否则显示跳板机名称或 id。
+    pub fn jump_display(&self) -> String {
+        match self.draft.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => "（无）".to_string(),
+            Some(id) => self.jump_name.clone().unwrap_or_else(|| id.to_string()),
         }
     }
 }
@@ -393,6 +406,22 @@ pub struct CredentialChooserModal {
     pub selected: usize,
 }
 
+/// 主机编辑器里的跳板机选择项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpChooserItem {
+    pub label: String,
+    /// `None` 表示不使用跳板机。
+    pub host_id: Option<String>,
+}
+
+/// 主机编辑器打开跳板机选择列表时的模态框（保留主机编辑器现场）。
+#[derive(Debug, Clone)]
+pub struct JumpChooserModal {
+    pub host_editor: Box<HostEditorModal>,
+    pub items: Vec<JumpChooserItem>,
+    pub selected: usize,
+}
+
 /// 主机编辑框的字段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDraft {
@@ -408,6 +437,8 @@ pub struct HostDraft {
     pub key_passphrase_ref: Option<String>,
     /// 登录密码在凭据库中的条目 id（编辑已有主机时必须保留）。
     pub credential_ref: Option<String>,
+    /// 跳板机主机 id（同配置内引用）。
+    pub proxy_jump: Option<String>,
     /// 最近成功连接时间（编辑保存时保留）。
     pub last_connected_at: u64,
 }
@@ -426,6 +457,7 @@ impl HostDraft {
             note: h.note.clone().unwrap_or_default(),
             key_passphrase_ref: h.key_passphrase_ref.clone(),
             credential_ref: h.credential_ref.clone(),
+            proxy_jump: h.proxy_jump.clone(),
             last_connected_at: h.last_connected_at,
         }
     }
@@ -443,6 +475,11 @@ impl HostDraft {
         }
         if self.username.trim().is_empty() && self.credential_ref.is_none() {
             return Err("用户名不能为空".to_string());
+        }
+        if let Some(jump_id) = self.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !self.id.trim().is_empty() && jump_id == self.id {
+                return Err("跳板机不能引用自身（循环）".to_string());
+            }
         }
         Ok(())
     }
@@ -467,15 +504,24 @@ impl HostDraft {
             key_passphrase_ref: self.key_passphrase_ref.clone(),
             credential_ref: self.credential_ref.clone(),
             note: if self.note.is_empty() { None } else { Some(self.note.clone()) },
+            proxy_jump: self
+                .proxy_jump
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             last_connected_at: self.last_connected_at,
         }
     }
 }
 
 /// 字段名列表（用于渲染与导航）。
-pub const HOST_FIELDS: [&str; 8] = ["名称", "主机", "端口", "用户名", "认证方式", "私钥路径", "备注", "凭证"];
+pub const HOST_FIELDS: [&str; 9] =
+    ["名称", "主机", "端口", "用户名", "认证方式", "私钥路径", "备注", "凭证", "跳板机"];
 /// 主机编辑器「凭证」字段下标。
 pub const HOST_CREDENTIAL_FIELD: usize = 7;
+/// 主机编辑器「跳板机」字段下标。
+pub const HOST_JUMP_FIELD: usize = 8;
 
 /// 文本输入框的目标。
 #[derive(Debug)]
@@ -533,6 +579,7 @@ pub enum Modal {
     CredentialManager(CredentialManagerModal),
     CredentialEditor(CredentialEditorModal),
     CredentialChooser(CredentialChooserModal),
+    JumpChooser(JumpChooserModal),
     Confirm(ConfirmModal),
     TextInput(TextInputModal),
     Help,
@@ -1291,6 +1338,10 @@ impl App {
         if host.name.trim().is_empty() {
             host.name = host.host.clone();
         }
+        // 校验跳板机引用（不存在 / 自引用 / 多跳 / 循环）。
+        validate_proxy_jump(&self.hosts, &host).inspect_err(|msg| {
+            self.set_status(msg.clone(), StatusKind::Error);
+        })?;
         let idx = if is_new {
             host.id = generate_host_id(&self.hosts);
             self.hosts.push(host);
@@ -1709,6 +1760,81 @@ impl App {
             error: None,
             return_to: CredentialReturn::HostPassword { host_id: host_id.to_string() },
         }));
+        self.force_redraw = true;
+    }
+
+    /// 校验主机编辑器草稿（包含跳板机引用校验），中文错误。
+    pub fn validate_host_draft(&self, draft: &HostDraft, is_new: bool) -> Result<(), String> {
+        draft.validate()?;
+        let mut host = draft.to_host();
+        if is_new {
+            // 新主机尚未分配 id；跳板机引用不可能指向自己。
+            host.id = "\u{0}new-host".to_string();
+        }
+        validate_proxy_jump(&self.hosts, &host)
+    }
+
+    /// 打开主机编辑器的跳板机选择列表（“无” + 已有主机）。
+    pub fn open_jump_chooser(&mut self, mut editor: HostEditorModal) {
+        let mut items = vec![JumpChooserItem { label: "无（直连）".to_string(), host_id: None }];
+        let mut selected = 0usize;
+        let current = editor.draft.proxy_jump.clone();
+        let self_id = editor.draft.id.clone();
+        for h in &self.hosts {
+            if !self_id.is_empty() && h.id == self_id {
+                continue;
+            }
+            if current.as_deref() == Some(h.id.as_str()) {
+                selected = items.len();
+            }
+            let suffix = if h.proxy_jump.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                "（已配置跳板机，不可用）"
+            } else {
+                ""
+            };
+            items.push(JumpChooserItem {
+                label: format!("{}（{}）{suffix}", h.display_name(), self.effective_target(h)),
+                host_id: Some(h.id.clone()),
+            });
+        }
+        editor.editing = false;
+        self.modal =
+            Some(Modal::JumpChooser(JumpChooserModal { host_editor: Box::new(editor), items, selected }));
+        self.force_redraw = true;
+    }
+
+    /// 激活跳板机选择列表里的一项。
+    pub fn activate_jump_chooser_item(&mut self, chooser: JumpChooserModal, idx: usize) {
+        let Some(item) = chooser.items.get(idx).cloned() else {
+            self.modal = Some(Modal::JumpChooser(chooser));
+            return;
+        };
+        let mut editor = *chooser.host_editor;
+        match &item.host_id {
+            None => {
+                editor.draft.proxy_jump = None;
+                editor.jump_name = None;
+                editor.error = None;
+                self.modal = Some(Modal::HostEditor(editor));
+            }
+            Some(id) => {
+                if let Some(jump) = self.hosts.iter().find(|h| &h.id == id) {
+                    if jump.proxy_jump.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                        editor.error = Some(format!(
+                            "跳板机 “{}” 自身不能再配置跳板机（不支持多跳）",
+                            jump.display_name()
+                        ));
+                        self.modal = Some(Modal::HostEditor(editor));
+                        self.force_redraw = true;
+                        return;
+                    }
+                    editor.jump_name = Some(jump.display_name());
+                }
+                editor.draft.proxy_jump = Some(id.clone());
+                editor.error = None;
+                self.modal = Some(Modal::HostEditor(editor));
+            }
+        }
         self.force_redraw = true;
     }
 
@@ -2240,7 +2366,7 @@ impl App {
             Modal::HostEditor(mut h) => {
                 if let Some(b) = button {
                     match b {
-                        ModalButton::Confirm => match h.draft.validate() {
+                        ModalButton::Confirm => match self.validate_host_draft(&h.draft, h.is_new) {
                             Ok(()) => {
                                 actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
                             }
@@ -2261,6 +2387,11 @@ impl App {
                         h.field = idx;
                         h.editing = false;
                         self.open_credential_chooser(h);
+                    } else if idx == HOST_JUMP_FIELD {
+                        // 点击「跳板机」字段：直接打开跳板机选择列表。
+                        h.field = idx;
+                        h.editing = false;
+                        self.open_jump_chooser(h);
                     } else if idx < HOST_FIELDS.len() {
                         // 单击字段行：切换选中字段并结束文本编辑（按 Enter 再进入编辑）。
                         h.field = idx;
@@ -2374,6 +2505,22 @@ impl App {
                     self.activate_chooser_item(c, idx);
                 } else {
                     self.modal = Some(Modal::CredentialChooser(c));
+                }
+            }
+            Modal::JumpChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.modal = Some(Modal::HostEditor(*c.host_editor));
+                        }
+                        _ => {
+                            self.modal = Some(Modal::JumpChooser(c));
+                        }
+                    }
+                } else if let Some(idx) = row {
+                    self.activate_jump_chooser_item(c, idx);
+                } else {
+                    self.modal = Some(Modal::JumpChooser(c));
                 }
             }
             Modal::TextInput(t) => match button {
@@ -3106,7 +3253,7 @@ impl App {
 
                 // Ctrl+S 在编辑和非编辑状态下都保存（不得把 's' 插入字段）。
                 if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
-                    match h.draft.validate() {
+                    match self.validate_host_draft(&h.draft, h.is_new) {
                         Ok(()) => {
                             actions.push(Action::SaveHost { draft: h.draft.clone(), is_new: h.is_new });
                             // 保存成功：模态框关闭（self.modal 不再放回）。
@@ -3156,6 +3303,9 @@ impl App {
                             } else if h.field == HOST_CREDENTIAL_FIELD {
                                 // 凭证字段：打开凭证选择列表（已有凭证 / 新建凭证 / 不使用）。
                                 self.open_credential_chooser(h);
+                            } else if h.field == HOST_JUMP_FIELD {
+                                // 跳板机字段：打开跳板机选择列表（已有主机 / 无）。
+                                self.open_jump_chooser(h);
                             } else {
                                 h.editing = true;
                                 h.error = None;
@@ -3365,6 +3515,28 @@ impl App {
                     self.modal = Some(Modal::CredentialChooser(c));
                 }
             },
+            Modal::JumpChooser(mut c) => match key.code {
+                KeyCode::Esc => {
+                    self.modal = Some(Modal::HostEditor(*c.host_editor));
+                }
+                KeyCode::Up => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::JumpChooser(c));
+                }
+                KeyCode::Down => {
+                    if c.selected + 1 < c.items.len() {
+                        c.selected += 1;
+                    }
+                    self.modal = Some(Modal::JumpChooser(c));
+                }
+                KeyCode::Enter => {
+                    let idx = c.selected;
+                    self.activate_jump_chooser_item(c, idx);
+                }
+                _ => {
+                    self.modal = Some(Modal::JumpChooser(c));
+                }
+            },
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
@@ -3482,14 +3654,21 @@ impl App {
     /// 目标（协议认证主机 / shell 会话）当前绑定的凭证 id（用于选择列表置顶）。
     pub fn bound_credential_for_target(&self, target: &CredentialTarget) -> Option<String> {
         match target {
-            CredentialTarget::ProtocolAuth { request } => self
-                .record_by_id(request.session_id)
-                .and_then(|r| r.host.credential_ref.clone())
-                .or_else(|| {
-                    self.record_by_id(request.session_id)
-                        .and_then(|r| self.hosts.iter().find(|h| h.id == r.host_id))
-                        .and_then(|h| h.credential_ref.clone())
-                }),
+            CredentialTarget::ProtocolAuth { request } => match request.role {
+                Role::Jump => self
+                    .record_by_id(request.session_id)
+                    .and_then(|r| r.jump_host.clone())
+                    .and_then(|h| h.credential_ref),
+                Role::Proxy => None,
+                Role::Target => self
+                    .record_by_id(request.session_id)
+                    .and_then(|r| r.host.credential_ref.clone())
+                    .or_else(|| {
+                        self.record_by_id(request.session_id)
+                            .and_then(|r| self.hosts.iter().find(|h| h.id == r.host_id))
+                            .and_then(|h| h.credential_ref.clone())
+                    }),
+            },
             CredentialTarget::ShellPrompt { session } => {
                 self.record_by_id(*session).and_then(|r| r.host.credential_ref.clone())
             }
@@ -3562,12 +3741,19 @@ impl App {
             request.answer(None);
             return;
         }
-        let title = match request.kind {
-            CredentialKind::Password => "选择密码（SSH 认证）",
-            CredentialKind::KeyPassphrase => "选择私钥口令（SSH 认证）",
-            CredentialKind::ProxyPassword => "选择代理密码",
+        let title = if request.role == Role::Jump {
+            match request.kind {
+                CredentialKind::KeyPassphrase => format!("选择私钥口令（{}）", request.host_label),
+                _ => format!("选择密码（{}）", request.host_label),
+            }
+        } else {
+            match request.kind {
+                CredentialKind::Password => "选择密码（SSH 认证）".to_string(),
+                CredentialKind::KeyPassphrase => "选择私钥口令（SSH 认证）".to_string(),
+                CredentialKind::ProxyPassword => "选择代理密码".to_string(),
+            }
         };
-        self.open_credential_picker(CredentialTarget::ProtocolAuth { request }, title);
+        self.open_credential_picker(CredentialTarget::ProtocolAuth { request }, &title);
     }
 
     /// 打开凭据选择弹窗。
@@ -3607,14 +3793,21 @@ impl App {
                     let attempt = request.attempt;
                     if let Some(rec) = self.record_by_id_mut(session_id) {
                         if rec.attempt == attempt {
-                            match kind {
-                                CredentialKind::Password => {
+                            let role = request.role;
+                            match (role, kind) {
+                                (Role::Jump, CredentialKind::KeyPassphrase) => {
+                                    rec.creds.jump_key_passphrase = Some(answer.secret.clone());
+                                }
+                                (Role::Jump, _) => {
+                                    rec.creds.jump_password = Some(answer.secret.clone());
+                                }
+                                (_, CredentialKind::Password) => {
                                     rec.creds.password = Some(answer.secret.clone());
                                 }
-                                CredentialKind::KeyPassphrase => {
+                                (_, CredentialKind::KeyPassphrase) => {
                                     rec.creds.key_passphrase = Some(answer.secret.clone());
                                 }
-                                CredentialKind::ProxyPassword => {
+                                (_, CredentialKind::ProxyPassword) => {
                                     rec.creds.proxy_user =
                                         answer.username.clone().filter(|u| !u.trim().is_empty());
                                     rec.creds.proxy_password = Some(answer.secret.clone());
@@ -3659,32 +3852,74 @@ impl App {
         fingerprint: &str,
         verdict: HostKeyAcceptVerdict,
     ) -> Option<Result<String, String>> {
-        let record_host_id = {
+        let (record_host_id, record_jump_id, record_jump_label) = {
             let rec = self.record_by_id(session_id)?;
             if rec.attempt != attempt || rec.user_closed {
                 return None;
             }
-            rec.host_id.clone()
+            (
+                rec.host_id.clone(),
+                rec.jump_host.as_ref().map(|h| h.id.clone()),
+                rec.jump_host.as_ref().map(|h| h.display_name()),
+            )
         };
         let key = format!("{host}:{port}");
         self.config.known_hosts.insert(key, fingerprint.to_string());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        // 更新内存中的主机最近连接时间（目标跳与记录主机一致时）。
-        let is_record_host =
-            self.record_by_id(session_id).is_some_and(|r| r.host.host == host && r.host.port == port);
-        if is_record_host || role == Role::Target {
-            if let Some(rec) = self.record_by_id_mut(session_id) {
-                rec.host.last_connected_at = now;
-                if let Some(h) = self.hosts.iter_mut().find(|h| h.id == record_host_id) {
+        // 更新内存中的主机最近连接时间：跳板与目标分别更新各自的 host 条目。
+        match role {
+            Role::Jump => {
+                if let Some(rec) = self.record_by_id_mut(session_id) {
+                    if let Some(jh) = rec.jump_host.as_mut() {
+                        if jh.host == host && jh.port == port {
+                            jh.last_connected_at = now;
+                        }
+                    }
+                }
+                let updated = if let Some(jid) = record_jump_id.as_deref() {
+                    if let Some(h) = self.hosts.iter_mut().find(|h| h.id == jid) {
+                        if h.host == host && h.port == port {
+                            h.last_connected_at = now;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !updated {
+                    if let Some(h) = self.hosts.iter_mut().find(|h| h.host == host && h.port == port) {
+                        h.last_connected_at = now;
+                    }
+                }
+            }
+            Role::Target | Role::Proxy => {
+                let is_record_host =
+                    self.record_by_id(session_id).is_some_and(|r| r.host.host == host && r.host.port == port);
+                if is_record_host || role == Role::Target {
+                    if let Some(rec) = self.record_by_id_mut(session_id) {
+                        rec.host.last_connected_at = now;
+                        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == record_host_id) {
+                            h.last_connected_at = now;
+                        }
+                    }
+                } else if let Some(h) = self.hosts.iter_mut().find(|h| h.host == host && h.port == port) {
                     h.last_connected_at = now;
                 }
             }
-        } else if let Some(h) = self.hosts.iter_mut().find(|h| h.host == host && h.port == port) {
-            h.last_connected_at = now;
         }
-        let status = match verdict {
+        let summary = match verdict {
             HostKeyAcceptVerdict::Accepted => format!("首次连接，已记录主机密钥指纹 {fingerprint}"),
             HostKeyAcceptVerdict::Matched => format!("主机密钥校验通过（{fingerprint}）"),
+        };
+        let status = if role == Role::Jump {
+            let label = record_jump_label.unwrap_or_else(|| "跳板机".to_string());
+            format!("跳板机 {label}：{summary}")
+        } else {
+            summary
         };
         match self.save_config_if_known() {
             Ok(()) => Some(Ok(status)),
@@ -3708,7 +3943,9 @@ impl App {
         }
         let name = self.sessions[idx].host_label.clone();
         let target = self.sessions[idx].host.target();
-        self.sessions[idx].attach_live(session, None);
+        let mut session = session;
+        let jump = session.take_jump();
+        self.sessions[idx].attach_live(session, jump);
         if self.active.is_none() {
             self.active = Some(idx);
         }
@@ -3809,6 +4046,7 @@ impl HostEditorModal {
             5 => self.draft.private_key_path.clone(),
             6 => self.draft.note.clone(),
             HOST_CREDENTIAL_FIELD => self.credential_display(),
+            HOST_JUMP_FIELD => self.jump_display(),
             _ => String::new(),
         }
     }
@@ -3824,6 +4062,7 @@ impl HostEditorModal {
             5 => self.draft.private_key_path.clone(),
             6 => self.draft.note.clone(),
             HOST_CREDENTIAL_FIELD => self.credential_display(),
+            HOST_JUMP_FIELD => self.jump_display(),
             _ => String::new(),
         }
     }
@@ -4480,6 +4719,7 @@ mod tests {
             is_new: false,
             error: None,
             credential_name: None,
+            jump_name: None,
         };
         // 字段 5 = 私钥路径，字段 6 = 备注。
         m.field = 5;
@@ -4505,7 +4745,9 @@ mod tests {
         h.private_key_path = Some("/k".into());
         h.credential_ref = Some("cred-id".into());
         h.key_passphrase_ref = Some("pass-id".into());
+        h.proxy_jump = Some("jump-id".into());
         let draft = HostDraft::from_host(&h);
+        assert_eq!(draft.proxy_jump.as_deref(), Some("jump-id"));
         assert_eq!(draft.port, "2222");
         assert_eq!(draft.credential_ref.as_deref(), Some("cred-id"));
         assert_eq!(draft.key_passphrase_ref.as_deref(), Some("pass-id"));
@@ -5459,6 +5701,7 @@ mod tests {
             note: String::new(),
             key_passphrase_ref: None,
             credential_ref: None,
+            proxy_jump: None,
             last_connected_at: 0,
         };
         assert!(d.validate().unwrap_err().contains("用户名"));
@@ -6351,5 +6594,120 @@ mod tests {
         a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(a.modal.is_none());
         assert_eq!(a.help_scroll, 0);
+    }
+
+    #[test]
+    fn host_editor_jump_chooser_selects_none_and_existing_host() {
+        let mut a = app();
+        a.hosts[0].name = "alpha".into();
+        a.hosts[1].name = "beta".into();
+        let mut m = HostEditorModal::for_new_host("root");
+        m.draft.host = "10.0.0.9".into();
+        m.draft.name = "target".into();
+        m.field = HOST_JUMP_FIELD;
+        m.editing = false;
+        a.modal = Some(Modal::HostEditor(m));
+        // Enter 打开选择列表：“无” + 两台已有主机。
+        let actions = a.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        match a.modal.as_ref() {
+            Some(Modal::JumpChooser(c)) => {
+                assert_eq!(c.items.len(), 3);
+                assert_eq!(c.items[0].host_id, None);
+                assert_eq!(c.items[1].host_id.as_deref(), Some("h1"));
+            }
+            other => panic!("期望跳板机选择弹窗：{other:?}"),
+        }
+        // 选第三项 beta（无 → h1 → h2）。
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert_eq!(h.draft.proxy_jump.as_deref(), Some("h2"));
+                assert_eq!(h.jump_name.as_deref(), Some("beta"));
+                assert_eq!(h.field_value_at(HOST_JUMP_FIELD), "beta");
+            }
+            other => panic!("应回到主机编辑框：{other:?}"),
+        }
+        // 再次打开选择“无”（当前选中 h2，向上两次回到“无”）。
+        let _ = a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Up));
+        a.handle_key(key(KeyCode::Up));
+        a.handle_key(key(KeyCode::Enter));
+        match a.modal.as_ref() {
+            Some(Modal::HostEditor(h)) => {
+                assert!(h.draft.proxy_jump.is_none());
+                assert_eq!(h.field_value_at(HOST_JUMP_FIELD), "（无）");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_host_rejects_invalid_jump_references_with_chinese_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut a = app();
+        a.hosts[0].username = "root".into();
+        a.hosts[1].username = "root".into();
+        // 自引用。
+        let mut d = HostDraft::from_host(&a.hosts[0]);
+        d.proxy_jump = Some("h1".into());
+        assert!(a.validate_host_draft(&d, false).unwrap_err().contains("自身"));
+        assert!(a.save_host(d, false, &path).unwrap_err().contains("自身"));
+        // 不存在。
+        let mut d = HostDraft::from_host(&a.hosts[0]);
+        d.proxy_jump = Some("nope".into());
+        let err = a.save_host(d, false, &path).unwrap_err();
+        assert!(err.contains("找不到跳板机"), "{err}");
+        // 跳板机自身已有跳板机（多跳）。
+        a.hosts[1].proxy_jump = Some("h1".into()); // h2 -> h1；h1 尚未配置
+        let mut d = HostDraft::from_host(&a.hosts[0]);
+        d.proxy_jump = Some("h2".into());
+        let err = a.save_host(d, false, &path).unwrap_err();
+        assert!(err.contains("多跳") || err.contains("循环"), "{err}");
+        // 合法引用保存并持久化。
+        a.hosts[1].proxy_jump = None;
+        let mut d = HostDraft::from_host(&a.hosts[0]);
+        d.proxy_jump = Some("h2".into());
+        let idx = a.save_host(d, false, &path).unwrap();
+        assert_eq!(idx, 0);
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.hosts[0].proxy_jump.as_deref(), Some("h2"));
+    }
+
+    #[tokio::test]
+    async fn jump_credential_prompt_title_and_storage_use_jump_role() {
+        let mut a = app();
+        let host = HostConfig::new("h1", "alpha", "10.0.0.1");
+        let id = a.create_session_record(host);
+        let mut jump = HostConfig::new("j", "jumphost", "10.0.0.2");
+        jump.username = "ops".into();
+        a.record_by_id_mut(id).unwrap().jump_host = Some(jump);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let req = CredentialRequest {
+            request_id: 9,
+            session_id: id,
+            attempt: 1,
+            role: Role::Jump,
+            host_label: "跳板机 jumphost".into(),
+            kind: CredentialKind::Password,
+            username_hint: Some("ops".into()),
+            reply: tx,
+        };
+        a.enqueue_credential_request(req);
+        let target = match a.modal.take() {
+            Some(Modal::Credentials(c)) => {
+                assert!(c.title.contains("跳板机") && c.title.contains("jumphost"), "{}", c.title);
+                c.target
+            }
+            other => panic!("期望凭据弹窗：{other:?}"),
+        };
+        let answer = CredentialAnswer { username: None, secret: zeroize::Zeroizing::new("jump-pw".into()) };
+        a.apply_credential(target, Some(answer)).await;
+        let rec = a.record_by_id(id).unwrap();
+        assert_eq!(rec.creds.jump_password.as_ref().map(|s| s.as_str()), Some("jump-pw"));
+        assert!(rec.creds.password.is_none(), "跳板密码不应写入目标密码字段");
     }
 }

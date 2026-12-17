@@ -861,6 +861,20 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             (" 选择凭证 ".to_string(), lines)
         }
+        Modal::JumpChooser(c) => {
+            let mut lines = Vec::new();
+            for (i, item) in c.items.iter().enumerate() {
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                lines.push(Line::from(format!("{marker}{}", item.label)));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 或单击行确认  Esc/取消 返回主机编辑",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 选择跳板机 ".to_string(), lines)
+        }
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
@@ -997,6 +1011,14 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 }
             }
             Modal::CredentialChooser(c) => {
+                for i in 0..c.items.len() {
+                    if i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::JumpChooser(c) => {
                 for i in 0..c.items.len() {
                     if i as u16 >= content_height {
                         break;

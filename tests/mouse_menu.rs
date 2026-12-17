@@ -647,9 +647,10 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         is_new: false,
         error: None,
         credential_name: None,
+        jump_name: None,
     }));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 8, "8 个字段行都应可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 9, "9 个字段行都应可点");
     let field_user = row_rect(&app, 3);
     let actions = click_rect(&mut app, field_user);
     assert!(actions.is_empty());
@@ -682,6 +683,7 @@ fn host_editor_modal_rows_and_save_cancel_buttons_are_clickable() {
         is_new: false,
         error: None,
         credential_name: None,
+        jump_name: None,
     }));
     let _ = render(&mut app, 100, 24);
     let cancel = button_rect(&app, ModalButton::Cancel);
@@ -1067,7 +1069,7 @@ fn host_editor_credential_row_click_opens_chooser_and_mouse_selects() {
     let host = HostConfig::new("new", "web", "10.0.0.9");
     app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&host, None)));
     let _ = render(&mut app, 100, 24);
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 8, "8 个字段行可点");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 9, "9 个字段行可点");
     let cred_row = row_rect(&app, 7);
     let actions = click_rect(&mut app, cred_row);
     assert!(actions.is_empty());
@@ -1276,4 +1278,36 @@ fn quit_confirmation_buttons_are_clickable() {
     let actions = click_rect(&mut app, ok);
     assert!(matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::Quit)]));
     assert!(app.quit, "点击确定按钮应确认退出");
+}
+
+#[test]
+fn host_editor_jump_row_click_opens_chooser_and_mouse_selects() {
+    let mut app = app_with_hosts();
+    let host = HostConfig::new("new", "web", "10.0.0.9");
+    app.modal = Some(Modal::HostEditor(HostEditorModal::for_new_host("root")));
+    if let Some(Modal::HostEditor(h)) = app.modal.as_mut() {
+        h.draft = HostDraft::from_host(&host);
+        h.is_new = true;
+        h.editing = false;
+    }
+    let _ = render(&mut app, 100, 24);
+    let jump_row = row_rect(&app, 8);
+    let actions = click_rect(&mut app, jump_row);
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::JumpChooser(_))), "点击跳板机行应打开选择列表");
+    let text = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(text.contains("无（直连）"), "选择列表缺少无：\n{text}");
+    assert!(text.contains("beta"), "选择列表缺少已有主机：\n{text}");
+    // 行 0 = 无，行 1 = alpha(h1)，行 2 = beta(h2)。
+    let row2 = row_rect(&app, 2);
+    let actions = click_rect(&mut app, row2);
+    assert!(actions.is_empty());
+    match app.modal.as_ref() {
+        Some(Modal::HostEditor(h)) => {
+            assert_eq!(h.draft.proxy_jump.as_deref(), Some("h2"));
+            assert_eq!(h.jump_name.as_deref(), Some("beta"));
+            assert_eq!(h.field_value_at(8), "beta");
+        }
+        other => panic!("点击跳板机行应回到主机编辑器：{other:?}"),
+    }
 }

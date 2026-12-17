@@ -82,6 +82,9 @@ pub struct HostConfig {
     /// 备注。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 跳板机主机 id（引用同一配置中的另一台主机；跳板机自身不得再配置跳板机）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
     /// 最近一次成功建立连接的 Unix 时间戳（秒）；0 表示从未连接。
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub last_connected_at: u64,
@@ -99,6 +102,7 @@ impl PartialEq for HostConfig {
             && self.key_passphrase_ref == other.key_passphrase_ref
             && self.credential_ref == other.credential_ref
             && self.note == other.note
+            && self.proxy_jump == other.proxy_jump
     }
 }
 
@@ -138,6 +142,7 @@ impl HostConfig {
             key_passphrase_ref: None,
             credential_ref: None,
             note: None,
+            proxy_jump: None,
             last_connected_at: 0,
         }
     }
@@ -151,6 +156,59 @@ impl HostConfig {
     pub fn known_hosts_key(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+
+    /// 展示名称（空名称时回退为 `user@host:port` 或 `host`）。
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            if self.host.trim().is_empty() {
+                self.id.clone()
+            } else {
+                self.target()
+            }
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// 校验候选主机配置里的 `proxy_jump` 引用（中文错误）。
+///
+/// 规则：
+/// * 不能引用自身（自引用 / 循环）；
+/// * 引用的主机必须存在；
+/// * 被引用的跳板机自身不得再配置 `proxy_jump`（阶段 1 仅支持单跳，拒绝多跳 / 循环）；
+/// * 不允许 `A → B → A` 形式的循环。
+pub fn validate_proxy_jump(hosts: &[HostConfig], host: &HostConfig) -> Result<(), String> {
+    let Some(jump_id) = host.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !host.id.trim().is_empty() && jump_id == host.id {
+        return Err("跳板机不能引用自身（循环）".to_string());
+    }
+    let Some(jump) = hosts.iter().find(|h| h.id == jump_id) else {
+        return Err(format!("找不到跳板机主机：{jump_id}"));
+    };
+    if let Some(next) = jump.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !host.id.trim().is_empty() && next == host.id {
+            return Err("跳板机引用形成循环（不支持循环跳板）".to_string());
+        }
+        return Err(format!("跳板机 “{}” 自身不能再配置跳板机（不支持多跳）", jump.display_name()));
+    }
+    Ok(())
+}
+
+/// 解析并校验某台主机的跳板机配置，返回跳板机主机的克隆。
+pub fn resolve_proxy_jump(hosts: &[HostConfig], host: &HostConfig) -> Result<Option<HostConfig>, String> {
+    validate_proxy_jump(hosts, host)?;
+    let Some(jump_id) = host.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    hosts
+        .iter()
+        .find(|h| h.id == jump_id)
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| format!("找不到跳板机主机：{jump_id}"))
 }
 
 /// 通用设置。
@@ -383,6 +441,57 @@ mod tests {
         assert!(text.contains("last_connected_at = 12345"));
         let zero = HostConfig::new("id", "n", "h");
         assert!(!toml::to_string_pretty(&zero).unwrap().contains("last_connected_at"));
+    }
+
+    #[test]
+    fn proxy_jump_validation_rejects_self_missing_cycle_and_multi_hop() {
+        let mut target = HostConfig::new("t", "target", "10.0.0.1");
+        let jump = HostConfig::new("j", "jump", "10.0.0.2");
+        let hosts = vec![target.clone(), jump.clone()];
+        assert!(validate_proxy_jump(&hosts, &target).is_ok());
+        assert_eq!(resolve_proxy_jump(&hosts, &target).unwrap(), None);
+
+        target.proxy_jump = Some("t".into());
+        let err = validate_proxy_jump(&hosts, &target).unwrap_err();
+        assert!(err.contains("自身") && err.contains("循环"), "{err}");
+
+        target.proxy_jump = Some("missing".into());
+        let err = validate_proxy_jump(&hosts, &target).unwrap_err();
+        assert!(err.contains("找不到跳板机"), "{err}");
+
+        // 多跳：跳板机自身也配置了 proxy_jump。
+        let mut multi_jump = jump.clone();
+        multi_jump.proxy_jump = Some("another".into());
+        let hosts2 = vec![target.clone(), multi_jump];
+        target.proxy_jump = Some("j".into());
+        let err = validate_proxy_jump(&hosts2, &target).unwrap_err();
+        assert!(err.contains("多跳"), "{err}");
+
+        // 循环 A -> B -> A。
+        let mut a = HostConfig::new("a", "a", "10.0.0.1");
+        let mut b = HostConfig::new("b", "b", "10.0.0.2");
+        a.proxy_jump = Some("b".into());
+        b.proxy_jump = Some("a".into());
+        let err = validate_proxy_jump(&[a.clone(), b.clone()], &a).unwrap_err();
+        assert!(err.contains("循环"), "{err}");
+
+        // 正常单跳可解析。
+        let mut ok_target = HostConfig::new("t", "target", "10.0.0.1");
+        ok_target.proxy_jump = Some("j".into());
+        let resolved = resolve_proxy_jump(&hosts, &ok_target).unwrap().unwrap();
+        assert_eq!(resolved.id, "j");
+    }
+
+    #[test]
+    fn proxy_jump_roundtrips_and_is_part_of_equality() {
+        let mut h = HostConfig::new("h", "n", "host");
+        h.proxy_jump = Some("jump-id".into());
+        let text = toml::to_string_pretty(&h).unwrap();
+        assert!(text.contains("proxy_jump = \"jump-id\""), "{text}");
+        let back: HostConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, h);
+        let other = HostConfig::new("h", "n", "host");
+        assert_ne!(back, other);
     }
 
     #[test]

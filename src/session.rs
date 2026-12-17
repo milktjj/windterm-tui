@@ -60,6 +60,8 @@ impl SessionState {
 pub struct SessionCreds {
     pub password: Option<Zeroizing<String>>,
     pub key_passphrase: Option<Zeroizing<String>>,
+    pub jump_password: Option<Zeroizing<String>>,
+    pub jump_key_passphrase: Option<Zeroizing<String>>,
     pub proxy_user: Option<String>,
     pub proxy_password: Option<Zeroizing<String>>,
 }
@@ -69,6 +71,8 @@ impl std::fmt::Debug for SessionCreds {
         f.debug_struct("SessionCreds")
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("key_passphrase", &self.key_passphrase.as_ref().map(|_| "***"))
+            .field("jump_password", &self.jump_password.as_ref().map(|_| "***"))
+            .field("jump_key_passphrase", &self.jump_key_passphrase.as_ref().map(|_| "***"))
             .field("proxy_user", &self.proxy_user)
             .field("proxy_password", &self.proxy_password.as_ref().map(|_| "***"))
             .finish()
@@ -107,6 +111,8 @@ pub struct SessionRecord {
     pub host_label: String,
     /// 连接时使用的主机配置快照（含凭据用户名解析结果）。
     pub host: HostConfig,
+    /// 连接时使用的跳板机配置快照（阶段 1：单跳；重连时复用同一快照）。
+    pub jump_host: Option<HostConfig>,
     pub state: SessionState,
     /// 第几次连接尝试：首次为 1，每次重连 +1。
     pub attempt: u32,
@@ -151,6 +157,7 @@ impl SessionRecord {
             host_id,
             host_label,
             host,
+            jump_host: None,
             state: SessionState::Pending,
             attempt: 1,
             conn: SessionConn::Pending,
@@ -281,12 +288,16 @@ mod tests {
         let creds = SessionCreds {
             password: Some(Zeroizing::new("pw-secret".into())),
             key_passphrase: Some(Zeroizing::new("kp-secret".into())),
+            jump_password: Some(Zeroizing::new("jpw-secret".into())),
+            jump_key_passphrase: Some(Zeroizing::new("jkp-secret".into())),
             proxy_user: Some("proxyuser".into()),
             proxy_password: Some(Zeroizing::new("proxy-secret".into())),
         };
         let dbg = format!("{creds:?}");
         assert!(!dbg.contains("pw-secret"));
         assert!(!dbg.contains("kp-secret"));
+        assert!(!dbg.contains("jpw-secret"));
+        assert!(!dbg.contains("jkp-secret"));
         assert!(!dbg.contains("proxy-secret"));
         assert!(dbg.contains("***"));
     }

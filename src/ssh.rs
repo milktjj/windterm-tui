@@ -67,7 +67,15 @@ pub enum SshFailure {
     /// 代理握手失败（R14）。
     Proxy(String),
     /// 主机密钥与已知记录不一致。
-    HostKeyMismatch { role: Role, host: String, port: u16, expected: String, actual: String },
+    HostKeyMismatch {
+        role: Role,
+        host: String,
+        port: u16,
+        expected: String,
+        actual: String,
+        /// 跳板机的展示名称（跳板 mismatch 提示用）。
+        name: Option<String>,
+    },
     /// 认证失败。
     Auth(String),
     /// 保活超时。
@@ -111,10 +119,13 @@ impl std::fmt::Display for SshFailure {
             SshFailure::Timeout { phase } => write!(f, "连接超时（{}）", sanitize_detail(phase)),
             SshFailure::Connect(msg) => write!(f, "连接失败：{}", sanitize_detail(msg)),
             SshFailure::Proxy(msg) => write!(f, "代理错误：{}", sanitize_detail(msg)),
-            SshFailure::HostKeyMismatch { role, host, port, expected, actual } => write!(
-                f,
-                "主机密钥校验失败：{role} {host}:{port} 指纹不一致（期望 {expected}，实际 {actual}）"
-            ),
+            SshFailure::HostKeyMismatch { role, host, port, expected, actual, name } => {
+                let label = match name.as_deref().filter(|n| !n.trim().is_empty()) {
+                    Some(n) => format!("{role} {n}（{host}:{port}）"),
+                    None => format!("{role} {host}:{port}"),
+                };
+                write!(f, "主机密钥校验失败：{label} 指纹不一致（期望 {expected}，实际 {actual}）")
+            }
             SshFailure::Auth(msg) => write!(f, "认证失败：{}", sanitize_detail(msg)),
             SshFailure::KeepaliveTimeout => f.write_str("保活超时"),
             SshFailure::InactivityTimeout => f.write_str("空闲超时"),
@@ -360,6 +371,7 @@ impl ClientHandler {
                     port: self.port,
                     expected: expected.clone(),
                     actual: actual.clone(),
+                    name: if self.role == Role::Jump { Some(self.host.clone()) } else { None },
                 };
             }
         }
@@ -367,6 +379,14 @@ impl ClientHandler {
             DisconnectReason::ReceivedDisconnect(_) => SshFailure::ConnectionClosed,
             DisconnectReason::Error(e) => map_russh_error(e),
         }
+    }
+}
+
+fn mismatch_name(role: Role, host: &HostConfig) -> Option<String> {
+    if role == Role::Jump {
+        Some(host.display_name())
+    } else {
+        None
     }
 }
 
@@ -683,6 +703,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
 
 // ---- 连接请求与会话 --------------------------------------------------------
 
+/// 跳板机连接参数（阶段 1：单跳）。
+#[derive(Clone)]
+pub struct JumpConnect {
+    pub host: HostConfig,
+    pub password: Option<Zeroizing<String>>,
+    pub key_passphrase: Option<Zeroizing<String>>,
+    pub known_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for JumpConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JumpConnect")
+            .field("host", &self.host.id)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("key_passphrase", &self.key_passphrase.as_ref().map(|_| "***"))
+            .field("known_fingerprint", &self.known_fingerprint)
+            .finish()
+    }
+}
+
 /// 连接请求。
 #[derive(Clone)]
 pub struct ConnectRequest {
@@ -691,6 +731,8 @@ pub struct ConnectRequest {
     pub password: Option<Zeroizing<String>>,
     /// 私钥口令。
     pub key_passphrase: Option<Zeroizing<String>>,
+    /// 跳板机（可选）。
+    pub jump: Option<JumpConnect>,
     /// 初始终端尺寸。
     pub cols: u16,
     pub rows: u16,
@@ -702,6 +744,7 @@ impl std::fmt::Debug for ConnectRequest {
             .field("host", &self.host.id)
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("key_passphrase", &self.key_passphrase.as_ref().map(|_| "***"))
+            .field("jump", &self.jump)
             .field("cols", &self.cols)
             .field("rows", &self.rows)
             .finish()
@@ -732,7 +775,8 @@ impl std::fmt::Debug for ConnectOptions {
     }
 }
 
-/// 跳板机连接的传输句柄（R1 实现完整生命周期；阶段 0 保留类型）。
+/// 跳板机连接的传输句柄：持有跳板 SSH 客户端句柄与底层流取消句柄，
+/// 目标会话关闭 / 失败 / 重连时随 `SshSession` 一起清理。
 pub struct JumpHandle {
     pub handle: Arc<Mutex<Handle<ClientHandler>>>,
     pub cancel: CancelHandle,
@@ -741,6 +785,12 @@ pub struct JumpHandle {
 impl std::fmt::Debug for JumpHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("JumpHandle")
+    }
+}
+
+impl Drop for JumpHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -764,6 +814,8 @@ pub struct SshSession {
     cancel: CancelHandle,
     /// 读取远端输出的后台任务句柄。
     reader_task: Option<tokio::task::AbortHandle>,
+    /// 跳板机句柄（若通过跳板连接）。
+    jump: Option<JumpHandle>,
 }
 
 impl SshSession {
@@ -806,6 +858,11 @@ impl SshSession {
     pub fn cancel_handle(&self) -> CancelHandle {
         self.cancel.clone()
     }
+
+    /// 取出跳板机句柄（交给 `SessionRecord.conn::Live.jump` 保存）。
+    pub fn take_jump(&mut self) -> Option<JumpHandle> {
+        self.jump.take()
+    }
 }
 
 impl Drop for SshSession {
@@ -836,6 +893,7 @@ pub async fn connect_direct(
 }
 
 /// `connect_over_stream` 的上下文参数（凭据、终端尺寸、事件与取消句柄等）。
+#[derive(Clone)]
 pub struct StreamConnectCtx {
     pub session_id: SessionId,
     pub attempt: u32,
@@ -878,6 +936,7 @@ fn classify_connect_error(
             port: host.port,
             expected,
             actual,
+            name: mismatch_name(role, host),
         };
     }
     match err {
@@ -885,6 +944,19 @@ fn classify_connect_error(
         russh::Error::KeepaliveTimeout => SshFailure::KeepaliveTimeout,
         russh::Error::InactivityTimeout => SshFailure::InactivityTimeout,
         _ => SshFailure::Connect(format!("SSH 握手失败：{}", sanitize_detail(&err.to_string()))),
+    }
+}
+
+fn credential_host_label(role: Role, host: &HostConfig) -> String {
+    match role {
+        Role::Jump => format!("跳板机 {}", host.display_name()),
+        Role::Target | Role::Proxy => {
+            if host.name.trim().is_empty() {
+                host.target()
+            } else {
+                host.name.clone()
+            }
+        }
     }
 }
 
@@ -900,7 +972,7 @@ async fn request_credential(
         session_id: ctx.session_id,
         attempt: ctx.attempt,
         role: ctx.role,
-        host_label: if host.name.trim().is_empty() { host.target() } else { host.name.clone() },
+        host_label: credential_host_label(ctx.role, host),
         kind,
         username_hint,
         reply: tx,
@@ -918,20 +990,30 @@ async fn request_credential(
     }
 }
 
-/// 在任意已建立的流上完成 SSH 握手、认证并打开 PTY + shell。
+/// 在已建立的流上完成 SSH 握手与认证，返回客户端句柄（不打开 shell）。
 ///
-/// 直连 TCP、代理流与跳板 `ChannelStream` 都复用本函数。
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_over_stream<S>(
+/// 直连 TCP、代理流、跳板 `ChannelStream` 与跳板本身都复用本函数。
+async fn establish_handle<S>(
     stream: S,
     host: &HostConfig,
     handler: ClientHandler,
     config: Arc<client::Config>,
-    ctx: StreamConnectCtx,
-) -> Result<SshSession, SshFailure>
+    ctx: &StreamConnectCtx,
+) -> Result<Handle<ClientHandler>, SshFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // 任何提前返回都取消并关闭底层流，避免泄露 russh 内部任务。
+    struct CancelOnDrop(Option<CancelHandle>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.0.take() {
+                cancel.cancel();
+            }
+        }
+    }
+    let mut cancel_guard = CancelOnDrop(None);
+
     // 1) SSH 握手（banner + kex），带截止时间与取消；GuardedStream 负责唤醒内部 russh 任务。
     ctx.cancel.set_deadline(Some(Instant::now() + ctx.connect_timeout));
     let guarded = GuardedStream::new(stream, ctx.cancel.clone());
@@ -964,16 +1046,7 @@ where
             return Err(failure);
         }
     };
-    // 认证/开户阶段的提前返回也取消并关闭底层流，避免泄露 russh 内部任务。
-    struct CancelOnDrop(Option<CancelHandle>);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            if let Some(cancel) = self.0.take() {
-                cancel.cancel();
-            }
-        }
-    }
-    let mut cancel_guard = CancelOnDrop(Some(ctx.cancel.clone()));
+    cancel_guard.0 = Some(ctx.cancel.clone());
 
     // 2) 认证：先尝试公钥，再尝试密码；凭据通过事件队列请求，不设硬超时。
     let mut password = ctx.password.clone();
@@ -986,13 +1059,9 @@ where
             let path = expand_tilde(key_path);
             let mut key_result = load_secret_key(&path, key_passphrase.as_ref().map(|s| s.as_str()));
             if key_result.is_err() && key_passphrase.is_none() && host.auth != AuthKind::Password {
-                let answer = request_credential(
-                    &ctx,
-                    host,
-                    CredentialKind::KeyPassphrase,
-                    Some(host.username.clone()),
-                )
-                .await?;
+                let answer =
+                    request_credential(ctx, host, CredentialKind::KeyPassphrase, Some(host.username.clone()))
+                        .await?;
                 match answer {
                     Some(answer) if !answer.secret.is_empty() => {
                         key_passphrase = Some(answer.secret);
@@ -1044,7 +1113,7 @@ where
         }
         if password.is_none() {
             let answer =
-                request_credential(&ctx, host, CredentialKind::Password, Some(auth_username.clone())).await?;
+                request_credential(ctx, host, CredentialKind::Password, Some(auth_username.clone())).await?;
             let Some(answer) = answer else {
                 return Err(SshFailure::Cancelled);
             };
@@ -1092,22 +1161,36 @@ where
         verdict,
     });
 
-    // 4) 打开会话通道，申请 PTY 并启动 shell。
-    let channel: Channel<Msg> = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| SshFailure::Connect(format!("无法打开会话通道: {e}")))?;
+    cancel_guard.0 = None;
+    Ok(handle)
+}
 
-    channel
-        .request_pty(true, "xterm-256color", ctx.cols as u32, ctx.rows as u32, 0, 0, &[])
-        .await
-        .map_err(|e| SshFailure::Connect(format!("申请 PTY 失败: {e}")))?;
-
-    channel.request_shell(true).await.map_err(|e| SshFailure::Connect(format!("启动 shell 失败: {e}")))?;
-
+async fn open_shell_session(
+    handle: Handle<ClientHandler>,
+    host: &HostConfig,
+    ctx: &StreamConnectCtx,
+) -> Result<SshSession, SshFailure> {
+    // 打开会话通道，申请 PTY 并启动 shell。任何错误都取消并关闭底层流。
+    let channel: Channel<Msg> = match handle.channel_open_session().await {
+        Ok(ch) => ch,
+        Err(e) => {
+            ctx.cancel.cancel();
+            return Err(SshFailure::Connect(format!("无法打开会话通道: {e}")));
+        }
+    };
+    if let Err(e) =
+        channel.request_pty(true, "xterm-256color", ctx.cols as u32, ctx.rows as u32, 0, 0, &[]).await
+    {
+        ctx.cancel.cancel();
+        return Err(SshFailure::Connect(format!("申请 PTY 失败: {e}")));
+    }
+    if let Err(e) = channel.request_shell(true).await {
+        ctx.cancel.cancel();
+        return Err(SshFailure::Connect(format!("启动 shell 失败: {e}")));
+    }
     let (mut read_half, writer) = channel.split();
 
-    // 5) 后台读取远端输出；EOF / 取消与 handler.disconnected 共用 terminator 去重。
+    // 后台读取远端输出；EOF / 取消与 handler.disconnected 共用 terminator 去重。
     let reader_events = ctx.events.clone();
     let reader_terminator = ctx.terminator.clone();
     let reader_cancel = ctx.cancel.clone();
@@ -1151,16 +1234,58 @@ where
         }
     });
     let reader_abort = reader_task.abort_handle();
-    cancel_guard.0 = None;
 
     Ok(SshSession {
         id: ctx.session_id,
         host: host.clone(),
         writer,
         handle: Arc::new(Mutex::new(handle)),
-        cancel: ctx.cancel,
+        cancel: ctx.cancel.clone(),
         reader_task: Some(reader_abort),
+        jump: None,
     })
+}
+
+/// 在任意已建立的流上完成 SSH 握手、认证并打开 PTY + shell。
+///
+/// 直连 TCP、代理流与跳板 `ChannelStream` 都复用本函数。
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_over_stream<S>(
+    stream: S,
+    host: &HostConfig,
+    handler: ClientHandler,
+    config: Arc<client::Config>,
+    ctx: StreamConnectCtx,
+) -> Result<SshSession, SshFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let handle = establish_handle(stream, host, handler, config, &ctx).await?;
+    open_shell_session(handle, host, &ctx).await
+}
+
+async fn open_jump_channel(
+    jump_handle: &Arc<Mutex<Handle<ClientHandler>>>,
+    target: &HostConfig,
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> Result<Channel<Msg>, SshFailure> {
+    let guard = jump_handle.lock().await;
+    let fut = guard.channel_open_direct_tcpip(target.host.clone(), target.port as u32, "127.0.0.1", 0);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(SshFailure::Cancelled),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Ok(channel)) => Ok(channel),
+            Ok(Err(e)) => Err(SshFailure::Connect(format!(
+                "无法通过跳板机打开到 {}:{} 的通道：{}",
+                target.host,
+                target.port,
+                sanitize_detail(&e.to_string())
+            ))),
+            Err(_) => Err(SshFailure::Timeout { phase: "跳板通道".into() }),
+        },
+    }
 }
 
 fn classify_connect_timeout(shared: &StdMutex<HostKeyState>, role: Role, host: &HostConfig) -> SshFailure {
@@ -1172,6 +1297,7 @@ fn classify_connect_timeout(shared: &StdMutex<HostKeyState>, role: Role, host: &
             port: host.port,
             expected,
             actual,
+            name: mismatch_name(role, host),
         };
     }
     SshFailure::Timeout { phase: "SSH 握手".into() }
@@ -1191,43 +1317,107 @@ pub async fn connect_with_options(
     let terminator = AttemptTerminator::new(opts.session_id, opts.attempt, opts.events.clone());
     let cancel = opts.cancel.clone().unwrap_or_default();
     let armed = Arc::new(AtomicBool::new(false));
+    let armed_jump = Arc::new(AtomicBool::new(false));
 
     let result = async {
-        // TCP 直连（带连接超时与取消）。
-        let tcp = connect_direct(&host, opts.connect_timeout, &cancel).await?;
-
-        // 握手完成前 handler 不通过 disconnected 发送终态，失败由连接核心分类。
-        let handler = ClientHandler::new(
-            shared.clone(),
-            opts.session_id,
-            opts.attempt,
-            opts.role,
-            host.host.clone(),
-            host.port,
-            terminator.clone(),
-            armed.clone(),
-        );
         let config = Arc::new(client::Config {
             inactivity_timeout: Some(Duration::from_secs(600)),
             ..Default::default()
         });
-        let ctx = StreamConnectCtx {
+
+        let make_target_ctx = |shared: Arc<StdMutex<HostKeyState>>| StreamConnectCtx {
             session_id: opts.session_id,
             attempt: opts.attempt,
-            role: opts.role,
+            role: Role::Target,
             cols: req.cols,
             rows: req.rows,
             events: opts.events.clone(),
             terminator: terminator.clone(),
             cancel: cancel.clone(),
-            shared: shared.clone(),
+            shared,
             password: req.password.clone(),
             key_passphrase: req.key_passphrase.clone(),
             connect_timeout: opts.connect_timeout,
         };
-        let session = connect_over_stream(tcp, &host, handler, config, ctx).await?;
-        armed.store(true, Ordering::SeqCst);
-        Ok::<SshSession, SshFailure>(session)
+
+        if let Some(jump) = req.jump.as_ref() {
+            if jump.host.id == host.id {
+                return Err(SshFailure::Other("跳板机不能引用自身（循环）".into()));
+            }
+            if jump.host.proxy_jump.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                return Err(SshFailure::Other("跳板机自身不能再配置跳板机（不支持多跳）".into()));
+            }
+            // 先连接跳板机（同一连接核心，认证提示 role=Jump）。
+            let jump_stream = connect_direct(&jump.host, opts.connect_timeout, &cancel).await?;
+            let jump_shared = Arc::new(StdMutex::new(HostKeyState {
+                expected: jump.known_fingerprint.clone(),
+                presented: None,
+                verdict: None,
+            }));
+            let jump_handler = ClientHandler::new(
+                jump_shared.clone(),
+                opts.session_id,
+                opts.attempt,
+                Role::Jump,
+                jump.host.host.clone(),
+                jump.host.port,
+                terminator.clone(),
+                armed_jump.clone(),
+            );
+            let jump_ctx = StreamConnectCtx {
+                session_id: opts.session_id,
+                attempt: opts.attempt,
+                role: Role::Jump,
+                cols: req.cols,
+                rows: req.rows,
+                events: opts.events.clone(),
+                terminator: terminator.clone(),
+                cancel: cancel.clone(),
+                shared: jump_shared,
+                password: jump.password.clone(),
+                key_passphrase: jump.key_passphrase.clone(),
+                connect_timeout: opts.connect_timeout,
+            };
+            let jump_inner =
+                establish_handle(jump_stream, &jump.host, jump_handler, config.clone(), &jump_ctx).await?;
+            let jump_handle = Arc::new(Mutex::new(jump_inner));
+            let channel = open_jump_channel(&jump_handle, &host, opts.connect_timeout, &cancel).await?;
+            let target_stream = channel.into_stream();
+
+            let handler = ClientHandler::new(
+                shared.clone(),
+                opts.session_id,
+                opts.attempt,
+                Role::Target,
+                host.host.clone(),
+                host.port,
+                terminator.clone(),
+                armed.clone(),
+            );
+            let ctx = make_target_ctx(shared.clone());
+            let mut session = connect_over_stream(target_stream, &host, handler, config, ctx).await?;
+            session.jump = Some(JumpHandle { handle: jump_handle, cancel: cancel.clone() });
+            armed_jump.store(true, Ordering::SeqCst);
+            armed.store(true, Ordering::SeqCst);
+            Ok::<SshSession, SshFailure>(session)
+        } else {
+            // TCP 直连（带连接超时与取消）。
+            let tcp = connect_direct(&host, opts.connect_timeout, &cancel).await?;
+            let handler = ClientHandler::new(
+                shared.clone(),
+                opts.session_id,
+                opts.attempt,
+                Role::Target,
+                host.host.clone(),
+                host.port,
+                terminator.clone(),
+                armed.clone(),
+            );
+            let ctx = make_target_ctx(shared.clone());
+            let session = connect_over_stream(tcp, &host, handler, config, ctx).await?;
+            armed.store(true, Ordering::SeqCst);
+            Ok::<SshSession, SshFailure>(session)
+        }
     }
     .await;
 
@@ -1325,6 +1515,7 @@ mod tests {
             port: 22,
             expected: "SHA256:a".into(),
             actual: "SHA256:b".into(),
+            name: None,
         };
         let s = f.to_string();
         assert!(s.contains("主机密钥校验失败"), "{s}");
@@ -1371,7 +1562,14 @@ mod tests {
     }
 
     fn test_req(port: u16) -> ConnectRequest {
-        ConnectRequest { host: test_host(port), password: None, key_passphrase: None, cols: 80, rows: 24 }
+        ConnectRequest {
+            host: test_host(port),
+            password: None,
+            key_passphrase: None,
+            jump: None,
+            cols: 80,
+            rows: 24,
+        }
     }
 
     fn test_opts(

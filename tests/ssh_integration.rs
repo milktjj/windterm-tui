@@ -30,7 +30,7 @@ fn host_for(sshd: &TestSshd, auth: AuthKind) -> HostConfig {
 }
 
 fn req_for(host: HostConfig) -> ConnectRequest {
-    ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 }
+    ConnectRequest { host, password: None, key_passphrase: None, jump: None, cols: 80, rows: 24 }
 }
 
 /// 把事件里的远端输出喂给终端，等待出现一整行等于 `needle` 的内容。
@@ -227,6 +227,7 @@ async fn wrong_key_is_rejected() {
         host,
         password: Some(Zeroizing::new("unused".into())),
         key_passphrase: None,
+        jump: None,
         cols: 80,
         rows: 24,
     };
@@ -275,7 +276,7 @@ async fn event_model_persists_host_key_and_marks_remote_close_failed() {
         events: tx.clone(),
         cancel: Some(cancel.clone()),
     };
-    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest { host, password: None, key_passphrase: None, jump: None, cols: 80, rows: 24 };
     let connect_task = tokio::spawn(async move {
         if let Ok(session) = ssh::connect_with_options(req, opts).await {
             let _ = tx.send(SshEvent::Ready { session_id, attempt: 1, session: Box::new(session) });
@@ -396,7 +397,7 @@ async fn connect_failure_emits_single_structured_disconnected() {
         events: tx,
         cancel: None,
     };
-    let req = ConnectRequest { host, password: None, key_passphrase: None, cols: 80, rows: 24 };
+    let req = ConnectRequest { host, password: None, key_passphrase: None, jump: None, cols: 80, rows: 24 };
     let err = ssh::connect_with_options(req, opts).await.expect_err("未监听端口应连接失败");
     assert!(matches!(err, SshFailure::Connect(_)), "{err:?}");
     let mut events = Vec::new();
