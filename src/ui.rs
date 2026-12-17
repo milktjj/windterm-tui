@@ -219,7 +219,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_menu_bar(frame, app, &layout);
     draw_session_bar(frame, app, &layout);
-    draw_key_bar(frame, app, layout.key_bar);
+    if app.search.active {
+        draw_search_bar(frame, app, layout.key_bar);
+    } else {
+        draw_key_bar(frame, app, layout.key_bar);
+    }
     draw_status(frame, app, layout.status);
     draw_menu_dropdown(frame, app, &layout);
 
@@ -533,7 +537,8 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
 
     let (cursor_row, cursor_col, shape) = {
         let term = &app.sessions[session_idx].term;
-        let _info = term.render(frame.buffer_mut(), area, rows.as_deref());
+        let search = if app.search.active { Some(&app.search) } else { None };
+        let _info = term.render_with_search(frame.buffer_mut(), area, rows.as_deref(), search);
         term.cursor_info()
     };
     app.sessions[session_idx].term.reset_damage();
@@ -759,6 +764,53 @@ fn draw_key_bar(frame: &mut Frame, app: &App, area: Rect) {
     let width = area.width as usize;
     if used < width {
         spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(KEY_BAR_BG));
+    frame.render_widget(p, area);
+}
+
+/// 绘制底部搜索输入栏（R6，占用提示栏所在行）。
+fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let prefix = "搜索: ";
+    let mut query_rendered = String::new();
+    let mut inserted_cursor = false;
+    for (i, ch) in app.search.query.chars().enumerate() {
+        if i == app.search.cursor && !inserted_cursor {
+            query_rendered.push('▏');
+            inserted_cursor = true;
+        }
+        query_rendered.push(ch);
+    }
+    if !inserted_cursor {
+        query_rendered.push('▏');
+    }
+    let left = format!("{prefix}{query_rendered}");
+    let right = if app.search.query.is_empty() {
+        "Enter 导航  Esc 退出".to_string()
+    } else {
+        app.search.match_label()
+    };
+    let right_style = if !app.search.query.is_empty() && app.search.matches.is_empty() {
+        Style::default().fg(Color::Red)
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
+    let width = area.width as usize;
+    let right_w = UnicodeWidthStr::width(right.as_str());
+    let show_right = right_w > 0 && right_w + 1 < width;
+    let left_budget = if show_right { width.saturating_sub(right_w + 1) } else { width };
+    let left_shown = truncate_to_width(&left, left_budget);
+    let left_w = UnicodeWidthStr::width(left_shown.as_str());
+    let mut spans: Vec<Span> = vec![Span::styled(left_shown, Style::default().fg(Color::White))];
+    let pad = width.saturating_sub(left_w + if show_right { right_w } else { 0 });
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    if show_right {
+        spans.push(Span::styled(right, right_style));
     }
     let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(KEY_BAR_BG));
     frame.render_widget(p, area);

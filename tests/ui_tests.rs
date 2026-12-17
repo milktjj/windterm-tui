@@ -523,6 +523,23 @@ async fn vim_modes_with_live_session_send_expected_bytes() {
     );
     assert!(app.modal.is_none(), "终端模式 ? 不应打开帮助");
 
+    // R6：终端模式 f 正常发给远端；命令模式终端焦点 f 打开回滚搜索，Esc 退出。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::SendInput { session, bytes }] if *session == session_id && bytes == b"f"
+        ),
+        "终端模式 f 应发给远端：{actions:?}"
+    );
+    assert!(!app.search.active, "终端模式 f 不应打开搜索栏");
+    app.mode = Mode::Command;
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(app.search.active && app.search.editing, "命令模式终端焦点 f 应打开搜索栏");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.search.active);
+
     // 有活动会话时命令模式 q 弹出退出确认框；Esc 取消，Enter 确认。
     app.mode = Mode::Command;
     app.focus = Focus::Terminal;
@@ -1532,4 +1549,82 @@ fn switching_sessions_shows_each_records_terminal_or_placeholder() {
     let text = lines(&render(&mut app, 100, 24)).join("\n");
     assert!(text.contains("ALPHA_TTY_CONTENT"), "切回应恢复原终端内容：\n{text}");
     assert!(!text.contains("BETA_TTY_CONTENT"));
+}
+
+// ---- 阶段 3 R6：终端回滚搜索界面 ------------------------------------------
+
+#[test]
+fn search_bar_highlights_matches_distinguishes_current_and_escape_clears() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"alpha beta alpha\r\ngamma alpha\r\n"), None);
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(app.search.active && app.search.editing);
+    for c in "alpha".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let buf = render(&mut app, 100, 24);
+    let bar = key_bar_line(&buf);
+    assert!(bar.contains("搜索: alpha"), "底部应显示搜索输入栏：{bar:?}");
+    assert!(bar.contains("第 3/3 个匹配"), "搜索栏应显示匹配计数：{bar:?}");
+    let status = status_line(&buf);
+    assert!(status.contains("第 3/3 个匹配"), "状态栏应显示匹配计数：{status}");
+    let area = app.layout.terminal;
+    // 普通匹配（第 1 个）黄底非当前；当前匹配（最底部第 3 个）额外反色 + 粗体。
+    let first = &buf[(area.x, area.y)];
+    assert_eq!(first.bg, Color::Yellow, "普通匹配应为黄色背景");
+    assert!(!first.modifier.contains(ratatui::style::Modifier::REVERSED));
+    let current = &buf[(area.x + 6, area.y + 1)];
+    assert_eq!(current.bg, Color::Yellow, "当前匹配应为黄色背景");
+    assert!(current.modifier.contains(ratatui::style::Modifier::REVERSED), "当前匹配应反色区分");
+    assert!(current.modifier.contains(ratatui::style::Modifier::BOLD));
+
+    // Enter 进入导航态，n 循环到第 1 个匹配，高亮随之变化。
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    let buf = render(&mut app, 100, 24);
+    thread_assert_contains(&key_bar_line(&buf), "第 1/3 个匹配");
+    let area = app.layout.terminal;
+    assert!(buf[(area.x, area.y)].modifier.contains(ratatui::style::Modifier::REVERSED));
+    assert!(!buf[(area.x + 6, area.y + 1)].modifier.contains(ratatui::style::Modifier::REVERSED));
+
+    // Esc 退出清除高亮，恢复提示栏，并强制重绘。
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.force_redraw, "退出搜索应触发整屏重绘");
+    let buf = render(&mut app, 100, 24);
+    let all = lines(&buf).join("\n");
+    assert!(!all.contains("搜索:"), "退出后搜索栏应消失：\n{all}");
+    assert!(
+        key_bar_line(&buf).contains("Enter 进入终端模式"),
+        "退出后应恢复快捷键提示栏：{:?}",
+        key_bar_line(&buf)
+    );
+    let area = app.layout.terminal;
+    assert_ne!(buf[(area.x, area.y)].bg, Color::Yellow, "退出后高亮应被清除");
+    assert_ne!(buf[(area.x + 6, area.y + 1)].bg, Color::Yellow);
+    assert!(!buf[(area.x, area.y)].modifier.contains(ratatui::style::Modifier::REVERSED));
+}
+
+fn thread_assert_contains(text: &str, needle: &str) {
+    assert!(text.contains(needle), "应包含 {needle:?}：{text:?}");
+}
+
+#[test]
+fn search_no_match_shows_hint_in_bar_and_status() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"hello world\r\n"), None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    for c in "zzz".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let buf = render(&mut app, 100, 24);
+    let bar = key_bar_line(&buf);
+    assert!(bar.contains("搜索: zzz"), "{bar:?}");
+    assert!(bar.contains("无匹配"), "搜索栏应提示无匹配：{bar:?}");
+    assert!(status_line(&buf).contains("无匹配"), "状态栏应提示无匹配");
+    // 高亮不应出现在任何单元格。
+    let area = app.layout.terminal;
+    for x in area.x..area.x + 11 {
+        assert_ne!(buf[(x, area.y)].bg, Color::Yellow);
+    }
 }

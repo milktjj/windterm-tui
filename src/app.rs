@@ -27,6 +27,7 @@ use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
 use crate::proxy::ProxyAuth;
+use crate::search::{scroll_delta_to_reveal, search_terminal, SearchState};
 use crate::session::{SessionId, SessionRecord, SessionState};
 use crate::sftp::{SftpEntry, SftpResult, SftpSession};
 use crate::ssh::{
@@ -1288,6 +1289,8 @@ pub struct App {
     pub layout: Layout,
     /// 侧栏主机列表过滤状态（切换焦点保留，Esc 清空）。
     pub sidebar_filter: FilterState,
+    /// 终端回滚搜索状态（R6：底部搜索栏、匹配列表与高亮）。
+    pub search: SearchState,
     /// 帮助弹窗滚动偏移（行）。
     pub help_scroll: usize,
     /// 帮助弹窗当前最大可滚动偏移（每帧绘制时更新）。
@@ -1373,6 +1376,7 @@ impl App {
             quit: false,
             layout: Layout::default(),
             sidebar_filter: FilterState::default(),
+            search: SearchState::default(),
             help_scroll: 0,
             help_max_scroll: 0,
             config_path: None,
@@ -1654,6 +1658,7 @@ impl App {
         self.mouse_anchor = None;
         self.last_prompt = None;
         self.dirty = false;
+        self.search.close();
         self.deactivate_filter_input();
         let new_id = self.sessions[idx].id;
         let live = self.sessions[idx].is_connected();
@@ -1743,6 +1748,7 @@ impl App {
             self.sftp_visible = false;
             self.mouse_anchor = None;
             self.last_prompt = None;
+            self.search.close();
             self.ensure_focus_visible();
         }
         self.force_redraw = true;
@@ -3080,6 +3086,7 @@ impl App {
             }
             MenuCommand::ToggleSftp => actions.push(Action::ToggleSftp),
             MenuCommand::CycleFocus => self.cycle_focus(),
+            MenuCommand::SearchScrollback => self.start_search(),
             MenuCommand::ShowHelp => {
                 self.help_scroll = 0;
                 self.modal = Some(Modal::Help);
@@ -3920,6 +3927,11 @@ impl App {
             return self.handle_filter_key(key);
         }
 
+        // R6：回滚搜索栏打开时，所有按键由搜索状态机消费（不发给远端）。
+        if self.search.active {
+            return self.handle_search_key(key);
+        }
+
         // R5：SFTP 焦点且存在活动传输时，Esc 取消当前传输（不发送 raw ESC）。
         if self.mode == Mode::Command
             && self.focus == Focus::Sftp
@@ -4029,6 +4041,9 @@ impl App {
             }
             Intent::ScrollBottom => {
                 self.scroll_page(KeyCode::End);
+            }
+            Intent::SearchScrollback => {
+                self.start_search();
             }
             Intent::SendPageUp | Intent::SendPageDown => {
                 // 命令模式终端焦点下 PgUp/PgDn 直接作为真实按键发给远端。
@@ -4547,6 +4562,164 @@ impl App {
                 true
             }
             _ => false,
+        }
+    }
+
+    // ---- R6 终端回滚搜索 ------------------------------------------------
+
+    /// 打开底部回滚搜索栏（仅命令模式焦点终端 / 菜单触发；需要当前有会话）。
+    pub fn start_search(&mut self) {
+        if self.active_session().is_none() {
+            self.set_status("没有活动会话", StatusKind::Info);
+            return;
+        }
+        self.search.open();
+        self.mouse_anchor = None;
+        self.force_redraw = true;
+    }
+
+    /// 退出搜索：清除高亮与查询，保留当前滚动位置。
+    pub fn exit_search(&mut self) {
+        if !self.search.active {
+            return;
+        }
+        self.search.close();
+        self.force_redraw = true;
+    }
+
+    /// 重新扫描终端网格并定位到最靠底部（最新）匹配。
+    pub fn refresh_search(&mut self) {
+        if !self.search.active {
+            return;
+        }
+        let Some(rec) = self.active_session() else {
+            self.search.close();
+            self.force_redraw = true;
+            return;
+        };
+        let matches = if self.search.query.is_empty() {
+            Vec::new()
+        } else {
+            search_terminal(&rec.term, &self.search.query)
+        };
+        self.search.set_matches_bottom_most(matches);
+        self.reveal_current_search_match();
+        self.update_search_status();
+        self.force_redraw = true;
+    }
+
+    /// 把当前匹配所在的网格行滚动到视口内。
+    fn reveal_current_search_match(&mut self) {
+        let Some(m) = self.search.current_match() else {
+            return;
+        };
+        if let Some(rec) = self.active_session_mut() {
+            let rows = rec.term.size().1 as usize;
+            let delta = scroll_delta_to_reveal(m.line, rec.term.display_offset(), rows);
+            if delta != 0 {
+                rec.term.scroll_display(delta);
+            }
+        }
+    }
+
+    /// 更新状态栏中的匹配计数提示（无匹配 / 第 k/n 个匹配）。
+    fn update_search_status(&mut self) {
+        if !self.search.active || self.search.query.is_empty() {
+            return;
+        }
+        if self.search.matches.is_empty() {
+            self.set_status("无匹配", StatusKind::Info);
+        } else {
+            self.set_status(self.search.match_label(), StatusKind::Info);
+        }
+    }
+
+    /// 搜索输入态 / 导航态按键处理。
+    fn handle_search_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let blocked = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
+        if self.search.editing {
+            let mut changed = false;
+            match key.code {
+                KeyCode::Esc => {
+                    self.exit_search();
+                    return Vec::new();
+                }
+                KeyCode::Enter => {
+                    if self.search.query.is_empty() {
+                        self.set_status("请输入搜索词", StatusKind::Info);
+                    } else {
+                        self.search.editing = false;
+                        self.update_search_status();
+                        self.force_redraw = true;
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Backspace => {
+                    self.search.backspace();
+                    changed = true;
+                }
+                KeyCode::Delete => {
+                    self.search.delete();
+                    changed = true;
+                }
+                KeyCode::Left => {
+                    self.search.move_left();
+                    self.force_redraw = true;
+                }
+                KeyCode::Right => {
+                    self.search.move_right();
+                    self.force_redraw = true;
+                }
+                KeyCode::Home => {
+                    self.search.move_home();
+                    self.force_redraw = true;
+                }
+                KeyCode::End => {
+                    self.search.move_end();
+                    self.force_redraw = true;
+                }
+                KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'u') => {
+                    self.search.clear();
+                    changed = true;
+                }
+                KeyCode::Char(c) if !ctrl && !blocked => {
+                    self.search.insert_char(c);
+                    changed = true;
+                }
+                _ => {}
+            }
+            if changed {
+                self.refresh_search();
+            }
+            self.force_redraw = true;
+            Vec::new()
+        } else {
+            // 导航态：n 下一个、N 上一个、Esc 退出（清除高亮并保留滚动位置）。
+            match key.code {
+                KeyCode::Esc => {
+                    self.exit_search();
+                }
+                KeyCode::Char('n') if !blocked => {
+                    self.search.next_match();
+                    self.reveal_current_search_match();
+                    self.update_search_status();
+                    self.force_redraw = true;
+                }
+                KeyCode::Char('N') if !blocked => {
+                    self.search.prev_match();
+                    self.reveal_current_search_match();
+                    self.update_search_status();
+                    self.force_redraw = true;
+                }
+                KeyCode::Backspace => {
+                    // 方便回到输入态继续修改查询词。
+                    self.search.editing = true;
+                    self.force_redraw = true;
+                }
+                _ => {}
+            }
+            Vec::new()
         }
     }
 
@@ -10693,5 +10866,170 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // ---- R6 回滚搜索 -------------------------------------------------------
+
+    fn app_with_searchable_term(lines: &[&str]) -> App {
+        let mut a = app();
+        let id = a.create_session_record(HostConfig::new("h1", "alpha", "127.0.0.1"));
+        let mut data = String::new();
+        for l in lines {
+            data.push_str(l);
+            data.push_str("\r\n");
+        }
+        a.record_by_id_mut(id).unwrap().term.feed(data.as_bytes());
+        a.focus = Focus::Terminal;
+        a
+    }
+
+    #[test]
+    fn search_keyboard_state_transitions_input_navigation_and_escape() {
+        let lines: Vec<String> = (0..40).map(|i| format!("row{i} foo")).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let mut a = app_with_searchable_term(&refs);
+
+        // f 打开搜索输入态。
+        let actions = a.handle_key(ch('f'));
+        assert!(actions.is_empty());
+        assert!(a.search.active && a.search.editing, "f 应打开搜索输入栏");
+        assert_eq!(a.search.query, "");
+
+        // 实时增量输入 + 定位到最底部（最新）匹配。
+        for c in "foo".chars() {
+            a.handle_key(ch(c));
+        }
+        assert_eq!(a.search.query, "foo");
+        assert_eq!(a.search.matches.len(), 40);
+        assert_eq!(a.search.current, Some(39), "默认定位到最底部（最新）匹配");
+        let cur = a.search.current_match().unwrap();
+        let rows = a.sessions[0].term.size().1 as usize;
+        let viewport_row = cur.line.0 + a.sessions[0].term.display_offset() as i32;
+        assert!((0..rows as i32).contains(&viewport_row), "匹配行应滚动到视口内：{viewport_row}");
+        assert!(a.sessions[0].term.visible_lines().iter().any(|l| l.contains("row39")), "最新匹配应可见");
+        assert!(a.status.as_ref().is_some_and(|s| s.text.contains("第 40/40 个匹配")));
+
+        // 输入编辑：Backspace / 左右光标 / Ctrl+U 清空。
+        a.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(a.search.query, "fo");
+        a.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        a.handle_key(ch('X'));
+        assert_eq!(a.search.query, "fXo");
+        a.handle_key(ctrl('u'));
+        assert_eq!(a.search.query, "");
+        assert!(a.search.matches.is_empty());
+        for c in "row5".chars() {
+            a.handle_key(ch(c));
+        }
+        // row5 只在历史中 → 触发向上滚动。
+        let offset_after_search = a.sessions[0].term.display_offset();
+        assert!(offset_after_search > 0, "匹配历史行时应向上滚动：{offset_after_search}");
+
+        // Enter 进入导航态；n/N 在单匹配时保持，其他键被搜索状态消费。
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.search.active && !a.search.editing, "Enter 应进入导航态");
+        assert_eq!(a.search.current, Some(0));
+        a.handle_key(ch('n'));
+        assert_eq!(a.search.current, Some(0));
+        a.handle_key(ch('N'));
+        assert_eq!(a.search.current, Some(0));
+        a.handle_key(ch('f'));
+        assert!(a.search.active && !a.search.editing, "导航态按键不应穿透到命令模式");
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!a.search.active);
+    }
+
+    #[test]
+    fn search_navigation_cycles_and_escape_preserves_scroll_and_clears() {
+        let lines: Vec<String> =
+            (0..30).map(|i| if i % 10 == 5 { format!("hit{i}") } else { format!("miss{i}") }).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let mut a = app_with_searchable_term(&refs);
+        a.handle_key(ch('f'));
+        for c in "hit".chars() {
+            a.handle_key(ch(c));
+        }
+        assert_eq!(a.search.matches.len(), 3);
+        assert_eq!(a.search.current, Some(2), "定位到最新匹配 hit25");
+        assert!(a.output_contains_visible("hit25"));
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // n：下一个（循环回最早的 hit5）；N：回到 hit25。
+        a.handle_key(ch('n'));
+        assert_eq!(a.search.current, Some(0));
+        assert!(a.output_contains_visible("hit5"));
+        a.handle_key(ch('N'));
+        assert_eq!(a.search.current, Some(2));
+        assert!(a.output_contains_visible("hit25"));
+        // Esc 退出：清楚查询/匹配，但保留当前滚动位置。
+        let offset = a.sessions[0].term.display_offset();
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!a.search.active);
+        assert!(a.search.matches.is_empty());
+        assert!(a.search.query.is_empty());
+        assert_eq!(a.sessions[0].term.display_offset(), offset, "Esc 应保留滚动位置");
+        assert!(a.force_redraw);
+    }
+
+    impl App {
+        fn output_contains_visible(&self, needle: &str) -> bool {
+            self.active_session().is_some_and(|r| r.term.visible_lines().iter().any(|l| l.contains(needle)))
+        }
+    }
+
+    #[test]
+    fn search_no_match_shows_status_and_keeps_search_open() {
+        let mut a = app_with_searchable_term(&["hello world", "second line"]);
+        a.handle_key(ch('f'));
+        for c in "zzz".chars() {
+            a.handle_key(ch(c));
+        }
+        assert!(a.search.active);
+        assert!(a.search.matches.is_empty());
+        assert_eq!(a.search.match_label(), "无匹配");
+        assert!(a.status.as_ref().is_some_and(|s| s.text.contains("无匹配")), "{:?}", a.status);
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!a.search.editing, "有查询时 Enter 仍进入导航态");
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!a.search.active);
+    }
+
+    #[test]
+    fn search_guard_sftp_f_refreshes_and_terminal_mode_f_is_remote() {
+        // SFTP 焦点 f 仍是刷新，不打开搜索。
+        let mut a = app_with_sftp();
+        a.focus = Focus::Sftp;
+        let actions = a.handle_key(ch('f'));
+        assert!(
+            matches!(actions.as_slice(), [Action::SftpRefresh { session: 7 }]),
+            "SFTP 焦点 f 应触发刷新而不是搜索：{actions:?}"
+        );
+        assert!(!a.search.active, "SFTP 焦点 f 不应打开搜索");
+        let terminal_b = crate::keymap::bindings_for(Context::CommandTerminal)
+            .into_iter()
+            .find(|b| b.display == "f")
+            .expect("终端焦点应有 f 绑定");
+        assert_eq!(terminal_b.intent, Intent::SearchScrollback);
+        let sftp_b = crate::keymap::bindings_for(Context::CommandSftp)
+            .into_iter()
+            .find(|b| b.display == "f")
+            .expect("SFTP 焦点应有 f 绑定");
+        assert_eq!(sftp_b.intent, Intent::SftpRefresh);
+
+        // 终端模式下 f 不进入搜索（无连接时也不产生本地搜索状态）。
+        let mut a2 = app_with_searchable_term(&["hello"]);
+        a2.mode = Mode::Terminal;
+        let actions = a2.handle_key(ch('f'));
+        assert!(actions.is_empty());
+        assert!(!a2.search.active, "终端模式 f 不应打开搜索");
+    }
+
+    #[test]
+    fn search_menu_item_starts_search() {
+        let mut a = app_with_searchable_term(&["hello"]);
+        let idx = crate::menu::menu_item_index(MenuKind::View, MenuCommand::SearchScrollback)
+            .expect("视图菜单应有搜索回滚");
+        let actions = a.activate_menu_item(MenuKind::View, idx);
+        assert!(actions.is_empty());
+        assert!(a.search.active && a.search.editing);
     }
 }

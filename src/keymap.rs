@@ -89,6 +89,7 @@ pub enum Intent {
     ScrollBottom,
     SendPageUp,
     SendPageDown,
+    SearchScrollback,
     // 侧栏 / SFTP 列表
     ListPrev,
     ListNext,
@@ -206,6 +207,7 @@ pub enum IntentId {
     ScrollBottom,
     SendPageUp,
     SendPageDown,
+    SearchScrollback,
     ListPrev,
     ListNext,
     ListFirst,
@@ -253,6 +255,7 @@ impl IntentId {
         IntentId::ScrollBottom,
         IntentId::SendPageUp,
         IntentId::SendPageDown,
+        IntentId::SearchScrollback,
         IntentId::ListPrev,
         IntentId::ListNext,
         IntentId::ListFirst,
@@ -300,6 +303,7 @@ impl IntentId {
             IntentId::ScrollBottom => "scroll_bottom",
             IntentId::SendPageUp => "send_page_up",
             IntentId::SendPageDown => "send_page_down",
+            IntentId::SearchScrollback => "search_scrollback",
             IntentId::ListPrev => "list_prev",
             IntentId::ListNext => "list_next",
             IntentId::ListFirst => "list_first",
@@ -355,6 +359,7 @@ impl Intent {
             Intent::ScrollBottom => IntentId::ScrollBottom,
             Intent::SendPageUp => IntentId::SendPageUp,
             Intent::SendPageDown => IntentId::SendPageDown,
+            Intent::SearchScrollback => IntentId::SearchScrollback,
             Intent::ListPrev => IntentId::ListPrev,
             Intent::ListNext => IntentId::ListNext,
             Intent::ListFirst => IntentId::ListFirst,
@@ -667,6 +672,7 @@ fn has_line_scroll_keys(app: &App) -> bool {
 /// 命令模式全局单键（任意焦点可用）。`h` 在 SFTP 焦点下被 SFTP 绑定覆盖。
 pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('?')], "?", Intent::Help, "帮助", always, always, 1, false),
+    bind(&[ch('f')], "f", Intent::SearchScrollback, "搜索回滚", focus_terminal, has_any_session, 2, false),
     bind(&[ch('q')], "q", Intent::Quit, "退出", always, always, 1, false),
     bind(&[ch('b')], "b", Intent::ToggleSidebar, "开关侧栏", always, always, 1, false),
     bind(&[ch('s')], "s", Intent::ToggleSftp, "开关 SFTP", always, sftp_usable, 1, false),
@@ -1316,9 +1322,11 @@ pub fn bindings_for(ctx: Context) -> Vec<&'static Binding> {
         }
         Context::CommandSftp => {
             let mut out: Vec<&'static Binding> = COMMAND_SFTP.iter().collect();
-            out.extend(
-                GLOBAL_COMMAND.iter().filter(|b| !(b.display == "h" && b.intent == Intent::CycleFocusPrev)),
-            );
+            // SFTP 焦点下：全局 `h` 被隐藏文件开关覆盖，全局 `f`（仅终端焦点显示）被刷新覆盖。
+            out.extend(GLOBAL_COMMAND.iter().filter(|b| {
+                !(b.display == "h" && b.intent == Intent::CycleFocusPrev)
+                    && b.intent != Intent::SearchScrollback
+            }));
             out
         }
         Context::TerminalMode => TERMINAL_MODE.iter().collect(),
@@ -1618,6 +1626,7 @@ const MANUAL_LINES: &[&str] = &[
     "SFTP 上传（u）打开本地浏览器：j/k/g/G 导航，Enter 进入目录或选文件，Space 选中当前文件/目录递归上传，Bksp/. 上级，h 隐藏文件，/ 过滤，p 输入绝对/~ 路径。",
     "SFTP 传输进度显示在面板底部：方向、文件名、字节进度/百分比与「Esc 取消」；SFTP 焦点且有活动传输时 Esc 取消（不发送 ESC）。",
     "覆盖确认：Enter/y 覆盖当前，a 全部覆盖（本批记住），s 全部跳过（本批记住），p/跳过按钮跳过，Esc/n 取消；重命名覆盖同样确认。",
+    "回滚搜索：命令模式终端焦点按 f（菜单「视图→搜索回滚」）打开底部搜索栏；输入实时增量搜索并从最新匹配定位，Enter 进入导航态，n/N 循环下/上一个，Esc 退出并清除高亮（保留滚动位置）；SFTP 焦点 f 仍为刷新。",
 ];
 
 /// 根据当前焦点/模式生成上下文帮助内容。

@@ -9,6 +9,7 @@ pub mod menu;
 pub mod prompt;
 pub mod proxy;
 pub mod scrolling;
+pub mod search;
 pub mod session;
 pub mod sftp;
 pub mod ssh;

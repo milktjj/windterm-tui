@@ -6,11 +6,13 @@
 //! 渲染使用 `Term::damage()` 做脏行优化：只有被标记为损坏的行才会重绘。
 
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
+
+use crate::search::{SearchHighlight, SearchState};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -98,6 +100,21 @@ impl TerminalState {
     /// 当前终端模式。
     pub fn mode(&self) -> TermMode {
         *self.term.mode()
+    }
+
+    /// 访问底层网格（供回滚搜索 / URL 识别扫描使用）。
+    pub fn grid(&self) -> &Grid<Cell> {
+        self.term.grid()
+    }
+
+    /// 列数。
+    pub fn columns(&self) -> usize {
+        self.cols as usize
+    }
+
+    /// 行数。
+    pub fn rows(&self) -> usize {
+        self.rows as usize
     }
 
     /// 当前尺寸。
@@ -301,6 +318,17 @@ impl TerminalState {
     ///
     /// `rows` 为 `None` 时整屏重绘；否则只重绘给定行（脏行优化）。
     pub fn render(&self, buf: &mut Buffer, area: Rect, rows: Option<&[usize]>) -> RenderInfo {
+        self.render_with_search(buf, area, rows, None)
+    }
+
+    /// 渲染终端，并叠加回滚搜索高亮（匹配项黄色背景；当前匹配额外反色 + 粗体）。
+    pub fn render_with_search(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        rows: Option<&[usize]>,
+        search: Option<&SearchState>,
+    ) -> RenderInfo {
         let offset = self.display_offset() as i32;
         let grid = self.term.grid();
         let content = self.term.renderable_content();
@@ -328,9 +356,14 @@ impl TerminalState {
                 let y = area.y + row as u16;
                 let cell = &grid_row[Column(col)];
 
+                let search_hl = search.and_then(|s| s.highlight_at(line_idx, col));
+
                 // 宽字符的占位格：留空，由前一个格子里的宽字符占据两列。
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     buf[(x, y)].reset();
+                    if let Some(kind) = search_hl {
+                        buf[(x, y)].set_style(search_highlight_style(kind));
+                    }
                     continue;
                 }
 
@@ -372,6 +405,11 @@ impl TerminalState {
                     }
                 }
 
+                // 回滚搜索高亮覆盖原样式（普通匹配黄底黑字；当前匹配额外反色 + 粗体）。
+                if let Some(kind) = search_hl {
+                    style = search_highlight_style(kind);
+                }
+
                 let ch = if cell.c == '\0' { ' ' } else { cell.c };
                 buf[(x, y)].set_symbol(&ch.to_string());
                 buf[(x, y)].set_style(style);
@@ -392,6 +430,15 @@ impl TerminalState {
             cursor_shape: shape,
             alt_screen: content.mode.contains(TermMode::ALT_SCREEN),
         }
+    }
+}
+
+/// 搜索高亮样式：普通匹配黄底黑字；当前匹配额外反色 + 粗体以示区别。
+pub fn search_highlight_style(kind: SearchHighlight) -> Style {
+    let base = Style::default().bg(Color::Yellow).fg(Color::Black);
+    match kind {
+        SearchHighlight::Match => base,
+        SearchHighlight::Current => base.add_modifier(Modifier::REVERSED | Modifier::BOLD),
     }
 }
 

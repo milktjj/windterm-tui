@@ -47,6 +47,7 @@ pub enum MenuCommand {
     ToggleSidebar,
     ToggleSftp,
     CycleFocus,
+    SearchScrollback,
     // 帮助
     ShowHelp,
     ShowAbout,
@@ -99,6 +100,7 @@ const VIEW_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "显示/隐藏主机侧栏", command: MenuCommand::ToggleSidebar },
     MenuItemDef { label: "显示/隐藏 SFTP", command: MenuCommand::ToggleSftp },
     MenuItemDef { label: "切换焦点", command: MenuCommand::CycleFocus },
+    MenuItemDef { label: "搜索回滚", command: MenuCommand::SearchScrollback },
 ];
 
 const HELP_ITEMS: &[MenuItemDef] = &[
@@ -198,6 +200,7 @@ mod tests {
         assert!(menu_item_index(MenuKind::View, MenuCommand::ToggleSidebar).is_some());
         assert!(menu_item_index(MenuKind::View, MenuCommand::ToggleSftp).is_some());
         assert!(menu_item_index(MenuKind::View, MenuCommand::CycleFocus).is_some());
+        assert!(menu_item_index(MenuKind::View, MenuCommand::SearchScrollback).is_some());
         assert!(menu_item_index(MenuKind::Help, MenuCommand::ShowHelp).is_some());
         assert!(menu_item_index(MenuKind::Forward, MenuCommand::ManageForwards).is_some());
         assert!(menu_item_index(MenuKind::Forward, MenuCommand::StartAllForwards).is_some());
