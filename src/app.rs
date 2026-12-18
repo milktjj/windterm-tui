@@ -433,7 +433,7 @@ pub struct HostEditorModal {
     pub editing: bool,
     pub is_new: bool,
     pub error: Option<String>,
-    /// 当前绑定凭证的显示名（仅用于编辑器展示，不影响保存）。
+    /// 当前绑定凭证的显示摘要（仅用于编辑器展示，不影响保存）。
     pub credential_name: Option<String>,
     /// 当前选择的跳板机显示名（仅用于展示，不影响保存）。
     pub jump_name: Option<String>,
@@ -455,11 +455,12 @@ impl HostEditorModal {
                 private_key_path: String::new(),
                 note: String::new(),
                 key_passphrase_ref: None,
-                credential_ref: None,
+                credential_refs: Vec::new(),
                 proxy_jump: None,
                 proxy_url: String::new(),
                 proxy_auth_ref: None,
                 group: String::new(),
+                color: None,
                 tags: String::new(),
                 favorite: false,
                 last_connected_at: 0,
@@ -474,7 +475,7 @@ impl HostEditorModal {
         }
     }
 
-    /// 构造“编辑已有主机”弹窗，`credential_name` 为已绑定凭证的显示名。
+    /// 构造“编辑已有主机”弹窗，`credential_name` 为已配对凭证的显示摘要。
     pub fn for_existing(host: &HostConfig, credential_name: Option<String>) -> Self {
         Self {
             draft: HostDraft::from_host(host),
@@ -488,13 +489,48 @@ impl HostEditorModal {
         }
     }
 
-    /// 凭证字段的展示值：已绑定显示凭证名，未绑定显示「（无）」。
+    /// 凭证字段的展示值：多选配对摘要；未配对显示「（未配对）」。
     pub fn credential_display(&self) -> String {
-        if self.draft.credential_ref.is_none() {
-            "（无）".to_string()
+        if self.draft.credential_refs.is_empty() {
+            "（未配对）".to_string()
+        } else if let Some(summary) = self.credential_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            summary.to_string()
+        } else if self.draft.credential_refs.len() == 1 {
+            format!("{}（已配对）", self.draft.credential_refs[0])
         } else {
-            self.credential_name.clone().unwrap_or_else(|| "（已绑定）".to_string())
+            format!("{} 个已配对凭证", self.draft.credential_refs.len())
         }
+    }
+
+    /// 颜色字段展示：三态。
+    pub fn color_display(&self) -> String {
+        match self.draft.color.as_deref() {
+            None => match self.draft.group.trim() {
+                "" => "跟随分组".to_string(),
+                g => format!("跟随分组（{g}）"),
+            },
+            Some(c) if c.eq_ignore_ascii_case("none") => "无颜色".to_string(),
+            Some(c) => format!("■ {c}"),
+        }
+    }
+
+    /// 颜色字段的临时循环编辑（完整颜色选择器在阶段 F 设置批次替换）。
+    fn cycle_host_draft_color(draft: &mut HostDraft) {
+        let palette = crate::config::COLOR_PALETTE;
+        draft.color = match draft.color.as_deref() {
+            None => Some("none".to_string()),
+            Some(v) if v.eq_ignore_ascii_case("none") => Some(palette[0].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("red") => Some(palette[1].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("orange") => Some(palette[2].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("yellow") => Some(palette[3].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("green") => Some(palette[4].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("cyan") => Some(palette[5].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("blue") => Some(palette[6].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("purple") => Some(palette[7].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("magenta") => Some(palette[8].to_string()),
+            Some(v) if v.eq_ignore_ascii_case("pink") => Some(palette[9].to_string()),
+            _ => None,
+        };
     }
 
     /// 跳板机字段的展示值：未设置显示「（无）」，否则显示跳板机名称或 id。
@@ -522,7 +558,7 @@ pub struct CredentialRow {
     pub username: String,
     pub has_password: bool,
     pub has_key_passphrase: bool,
-    /// 引用该凭证的主机数量（credential_ref 或 key_passphrase_ref 指向它）。
+    /// 引用该凭证的主机数量（credential_refs / key_passphrase_ref / proxy_auth_ref）。
     pub ref_count: usize,
 }
 
@@ -662,7 +698,7 @@ pub struct CredentialChooserModal {
     pub host_editor: Box<HostEditorModal>,
     pub items: Vec<CredentialChooserItem>,
     pub selected: usize,
-    /// 是否用于选择代理认证凭证（写入 draft.proxy_auth_ref 而非 credential_ref）。
+    /// 是否用于选择代理认证凭证（写入 draft.proxy_auth_ref 而非登录配对）。
     pub proxy_mode: bool,
 }
 
@@ -695,8 +731,8 @@ pub struct HostDraft {
     pub note: String,
     /// 私钥口令在凭据库中的条目 id（编辑已有主机时必须保留）。
     pub key_passphrase_ref: Option<String>,
-    /// 登录密码在凭据库中的条目 id（编辑已有主机时必须保留）。
-    pub credential_ref: Option<String>,
+    /// 登录凭证多选配对（有序、去重、过滤空串）。
+    pub credential_refs: Vec<String>,
     /// 跳板机主机 id（同配置内引用）。
     pub proxy_jump: Option<String>,
     /// 代理 URL（http:// / socks5://，禁止 userinfo）。
@@ -705,6 +741,8 @@ pub struct HostDraft {
     pub proxy_auth_ref: Option<String>,
     /// 分组名称。
     pub group: String,
+    /// 主机颜色三态：None 跟随分组，Some("none") 显式无，具体颜色值自定义。
+    pub color: Option<String>,
     /// 标签（逗号分隔的输入文本，保存时 trim/去空/去重）。
     pub tags: String,
     /// 收藏开关。
@@ -726,11 +764,12 @@ impl HostDraft {
             private_key_path: h.private_key_path.clone().unwrap_or_default(),
             note: h.note.clone().unwrap_or_default(),
             key_passphrase_ref: h.key_passphrase_ref.clone(),
-            credential_ref: h.credential_ref.clone(),
+            credential_refs: h.normalized_credential_refs(),
             proxy_jump: h.proxy_jump.clone(),
             proxy_url: h.proxy_url.clone(),
             proxy_auth_ref: h.proxy_auth_ref.clone(),
             group: h.group.clone(),
+            color: h.color.clone(),
             tags: h.tags.join(", "),
             favorite: h.favorite,
             last_connected_at: h.last_connected_at,
@@ -748,8 +787,8 @@ impl HostDraft {
             Ok(p) if (1..=65535).contains(&p) => {}
             _ => return Err("端口必须是 1-65535 之间的整数".to_string()),
         }
-        if self.username.trim().is_empty() && self.credential_ref.is_none() {
-            return Err("用户名不能为空".to_string());
+        if self.username.trim().is_empty() && self.credential_refs.is_empty() {
+            return Err("用户名不能为空（或至少配对 1 个带用户名的凭证）".to_string());
         }
         if let Some(jump_id) = self.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !self.id.trim().is_empty() && jump_id == self.id {
@@ -758,6 +797,9 @@ impl HostDraft {
         }
         if !self.proxy_url.trim().is_empty() {
             crate::proxy::parse_proxy_url(&self.proxy_url).map_err(|e| e.to_string())?;
+        }
+        if let Some(color) = self.color.as_deref() {
+            crate::config::normalize_color(color, true)?;
         }
         Ok(())
     }
@@ -780,7 +822,17 @@ impl HostDraft {
                 Some(self.private_key_path.clone())
             },
             key_passphrase_ref: self.key_passphrase_ref.clone(),
-            credential_ref: self.credential_ref.clone(),
+            credential_refs: {
+                let mut refs = Vec::new();
+                for raw in &self.credential_refs {
+                    let id = raw.trim();
+                    if !id.is_empty() && !refs.iter().any(|x: &String| x == id) {
+                        refs.push(id.to_string());
+                    }
+                }
+                refs
+            },
+            credential_ref: None,
             note: if self.note.is_empty() { None } else { Some(self.note.clone()) },
             proxy_jump: self
                 .proxy_jump
@@ -796,6 +848,7 @@ impl HostDraft {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             group: self.group.trim().to_string(),
+            color: self.color.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             tags: parse_tags(&self.tags),
             favorite: self.favorite,
             last_connected_at: self.last_connected_at,
@@ -816,7 +869,7 @@ pub fn parse_tags(raw: &str) -> Vec<String> {
 }
 
 /// 字段名列表（用于渲染与导航）。
-pub const HOST_FIELDS: [&str; 14] = [
+pub const HOST_FIELDS: [&str; 15] = [
     "名称",
     "主机",
     "端口",
@@ -824,11 +877,12 @@ pub const HOST_FIELDS: [&str; 14] = [
     "认证方式",
     "私钥路径",
     "备注",
-    "凭证",
+    "登录凭证",
     "跳板机",
     "代理 URL",
     "代理凭证",
     "分组",
+    "颜色",
     "标签",
     "收藏",
 ];
@@ -840,7 +894,7 @@ pub const HOST_USERNAME_FIELD: usize = 3;
 pub const HOST_AUTH_FIELD: usize = 4;
 pub const HOST_KEY_PATH_FIELD: usize = 5;
 pub const HOST_NOTE_FIELD: usize = 6;
-/// 主机编辑器「凭证」字段下标。
+/// 主机编辑器「登录凭证」字段下标。
 pub const HOST_CREDENTIAL_FIELD: usize = 7;
 /// 主机编辑器「跳板机」字段下标。
 pub const HOST_JUMP_FIELD: usize = 8;
@@ -850,10 +904,12 @@ pub const HOST_PROXY_URL_FIELD: usize = 9;
 pub const HOST_PROXY_CRED_FIELD: usize = 10;
 /// 主机编辑器「分组」字段下标。
 pub const HOST_GROUP_FIELD: usize = 11;
+/// 主机编辑器「颜色」字段下标。
+pub const HOST_COLOR_FIELD: usize = 12;
 /// 主机编辑器「标签」字段下标。
-pub const HOST_TAGS_FIELD: usize = 12;
+pub const HOST_TAGS_FIELD: usize = 13;
 /// 主机编辑器「收藏」字段下标。
-pub const HOST_FAVORITE_FIELD: usize = 13;
+pub const HOST_FAVORITE_FIELD: usize = 14;
 
 /// 文本输入框的目标。
 #[derive(Debug)]
@@ -1711,6 +1767,8 @@ pub struct App {
     pub prompt_re: Regex,
     /// 上一次匹配到的提示文本（用于避免重复弹窗）。
     pub last_prompt: Option<String>,
+    /// 当前生效的窗口 Mod 键层（auto 无法确认时回退 Alt）。
+    pub effective_window_mod: keymap::WindowMod,
     /// 上一次鼠标单击（用于双击判定）。
     pub last_click: Option<(usize, Instant)>,
     /// 双击判定窗口。
@@ -1861,6 +1919,10 @@ impl App {
 
         let clock: Box<dyn Clock> = Box::new(SystemClock);
         let last_activity = clock.now();
+        let effective_window_mod = keymap::effective_window_mod(
+            &config.general.window_mod_key,
+            keymap::detect_super_keyboard_support(),
+        );
         let mut app = Self {
             config,
             vault,
@@ -1879,6 +1941,7 @@ impl App {
             status: None,
             prompt_re,
             last_prompt: None,
+            effective_window_mod,
             last_click: None,
             double_click_window: Duration::from_millis(500),
             next_session_id: 1,
@@ -1928,6 +1991,7 @@ impl App {
 
         // 配置错误在启动时就提示给用户。
         let mut errors = config_errors;
+        errors.extend(app.config.load_warnings.clone());
         errors.extend(sb_errors);
         errors.extend(sl_errors);
         errors.extend(kb_errors);
@@ -3530,10 +3594,10 @@ impl App {
 
     // ---- 凭证体系：主机解析 / 凭证管理 / 编辑与选择 ---------------------
 
-    /// 主机当前绑定的凭证（`credential_ref` 在凭据库中可解析时）。
+    /// 主机首個有效配对凭证（按配对顺序；兼容旧 `credential_ref`）。
     pub fn host_credential(&self, host: &HostConfig) -> Option<&Credential> {
-        let rid = host.credential_ref.as_deref()?;
-        self.vault.as_ref()?.get(rid)
+        let vault = self.vault.as_ref()?;
+        host.normalized_credential_refs().iter().find_map(|rid| vault.get(rid))
     }
 
     /// 主机的有效用户名：绑定凭证的 username 非空时优先，否则回退 host.username。
@@ -3547,7 +3611,7 @@ impl App {
         host.username.clone()
     }
 
-    /// 主机用于展示的 `user@host:port`（用户名按凭证解析）。
+    /// 主机用于展示的 `user@host:port`（用户名按首个有效配对凭证解析）。
     pub fn effective_target(&self, host: &HostConfig) -> String {
         format!("{}@{}:{}", self.effective_username(host), host.host, host.port)
     }
@@ -3575,12 +3639,12 @@ impl App {
         out
     }
 
-    /// 引用某凭证的主机数量（`credential_ref` / `key_passphrase_ref` / `proxy_auth_ref`）。
+    /// 引用某凭证的主机数量（`credential_refs` / `key_passphrase_ref` / `proxy_auth_ref`）。
     pub fn credential_host_ref_count(&self, id: &str) -> usize {
         self.hosts
             .iter()
             .filter(|h| {
-                h.credential_ref.as_deref() == Some(id)
+                h.normalized_credential_refs().iter().any(|r| r == id)
                     || h.key_passphrase_ref.as_deref() == Some(id)
                     || h.proxy_auth_ref.as_deref() == Some(id)
             })
@@ -3844,18 +3908,20 @@ impl App {
                 self.set_status(if is_new { "凭证已创建" } else { "凭证已保存" }, StatusKind::Success);
             }
             CredentialReturn::HostEditor(mut h) => {
-                h.draft.credential_ref = Some(saved_id.clone());
+                if !h.draft.credential_refs.iter().any(|r| r == &saved_id) {
+                    h.draft.credential_refs.push(saved_id.clone());
+                }
                 if !username.is_empty() {
                     h.draft.username = username.clone();
                 }
-                h.credential_name = Some(saved_name);
+                h.credential_name = Some(saved_name.clone());
                 h.error = None;
                 self.modal = Some(Modal::HostEditor(*h));
-                self.set_status("凭证已保存并绑定到主机", StatusKind::Success);
+                self.set_status("凭证已保存并配对到主机", StatusKind::Success);
             }
             CredentialReturn::HostPassword { host_id } => {
                 if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
-                    h.credential_ref = Some(saved_id.clone());
+                    h.credential_refs = vec![saved_id.clone()];
                     if !username.is_empty() {
                         h.username = username.clone();
                     }
@@ -3892,7 +3958,9 @@ impl App {
         }
         let mut changed = false;
         for h in &mut self.hosts {
-            if h.credential_ref.as_deref() == Some(cred_id) && h.username != username {
+            let refs = h.normalized_credential_refs();
+            // 仅单配对主机同步 username；多配对不得用某一个凭证覆盖其它凭证的用户名。
+            if refs.len() == 1 && refs[0] == cred_id && h.username != username {
                 h.username = username.to_string();
                 changed = true;
             }
@@ -3964,7 +4032,11 @@ impl App {
             self.set_status("未启用凭据库，无法保存密码", StatusKind::Error);
             return;
         }
-        if let Some(cred_id) = host.credential_ref.clone() {
+        if let Some(cred_id) = host
+            .normalized_credential_refs()
+            .into_iter()
+            .find(|id| self.vault.as_ref().is_some_and(|v| v.get(id).is_some()))
+        {
             if let Some(cred) = self.vault.as_ref().and_then(|v| v.get(&cred_id)).cloned() {
                 let username = if cred.username.trim().is_empty() {
                     host.username.clone()
@@ -4014,7 +4086,19 @@ impl App {
             host.id = "\u{0}new-host".to_string();
         }
         validate_proxy_jump(&self.hosts, &host)?;
-        self.validate_proxy_auth_ref(&host)
+        self.validate_proxy_auth_ref(&host)?;
+        if host.username.trim().is_empty() {
+            let has_credential_user = host.normalized_credential_refs().iter().any(|id| {
+                self.vault
+                    .as_ref()
+                    .and_then(|v| v.get(id))
+                    .is_some_and(|c| !c.username.trim().is_empty())
+            });
+            if !has_credential_user {
+                return Err("用户名不能为空：请填写用户名或配对至少一个带用户名的有效凭证".to_string());
+            }
+        }
+        Ok(())
     }
 
     /// 校验主机 `proxy_auth_ref` 在已启用凭据库时存在且密码非空。
@@ -4102,7 +4186,7 @@ impl App {
         let mut items = Vec::new();
         let mut selected = 0;
         if let Some(vault) = &self.vault {
-            let bound = editor.draft.credential_ref.clone();
+            let bound = editor.draft.credential_refs.first().cloned();
             for (idx, (id, cred)) in vault.list().into_iter().enumerate() {
                 if bound.as_deref() == Some(id.as_str()) {
                     selected = idx;
@@ -4162,7 +4246,7 @@ impl App {
         match item.choice {
             CredentialChoice::Use(id) => {
                 let cred = self.vault.as_ref().and_then(|v| v.get(&id)).cloned();
-                editor.draft.credential_ref = Some(id);
+                editor.draft.credential_refs = vec![id];
                 if let Some(cred) = cred {
                     let username = cred.username.trim().to_string();
                     if !username.is_empty() {
@@ -4195,7 +4279,7 @@ impl App {
                 }));
             }
             CredentialChoice::None => {
-                editor.draft.credential_ref = None;
+                editor.draft.credential_refs.clear();
                 editor.credential_name = None;
                 editor.error = None;
                 self.modal = Some(Modal::HostEditor(editor));
@@ -4270,8 +4354,12 @@ impl App {
         let mut new_ref: Option<String> = None;
         let result = (|| -> Result<(), String> {
             let vault = self.vault.as_mut().expect("已检查 vault");
-            if let Some(cid) = host.credential_ref.as_ref() {
-                if let Some(mut cred) = vault.get(cid).cloned() {
+            if let Some(cid) = host
+                .normalized_credential_refs()
+                .into_iter()
+                .find(|id| vault.get(id).is_some())
+            {
+                if let Some(mut cred) = vault.get(&cid).cloned() {
                     cred.key_passphrase = Some(input.clone());
                     vault.set(cid.clone(), cred);
                     return vault.save().map_err(|e| format!("保存凭据失败: {e}"));
@@ -4969,6 +5057,11 @@ impl App {
                         h.field = idx;
                         h.editing = false;
                         self.open_credential_chooser(h);
+                    } else if idx == HOST_COLOR_FIELD {
+                        h.field = idx;
+                        h.editing = false;
+                        HostEditorModal::cycle_host_draft_color(&mut h.draft);
+                        self.modal = Some(Modal::HostEditor(h));
                     } else if idx == HOST_JUMP_FIELD {
                         // 点击「跳板机」字段：直接打开跳板机选择列表。
                         h.field = idx;
@@ -6625,8 +6718,11 @@ impl App {
                                 h.draft.favorite = !h.draft.favorite;
                                 self.modal = Some(Modal::HostEditor(h));
                             } else if h.field == HOST_CREDENTIAL_FIELD {
-                                // 凭证字段：打开凭证选择列表（已有凭证 / 新建凭证 / 不使用）。
+                                // 凭证字段：打开多选配对弹窗（阶段 F 完整实现）。
                                 self.open_credential_chooser(h);
+                            } else if h.field == HOST_COLOR_FIELD {
+                                HostEditorModal::cycle_host_draft_color(&mut h.draft);
+                                self.modal = Some(Modal::HostEditor(h));
                             } else if h.field == HOST_JUMP_FIELD {
                                 // 跳板机字段：打开跳板机选择列表（已有主机 / 无）。
                                 self.open_jump_chooser(h);
@@ -7714,24 +7810,29 @@ impl App {
 
     /// 目标（协议认证主机 / shell 会话）当前绑定的凭证 id（用于选择列表置顶）。
     pub fn bound_credential_for_target(&self, target: &CredentialTarget) -> Option<String> {
+        let primary = |h: &HostConfig| {
+            h.normalized_credential_refs()
+                .into_iter()
+                .find(|id| self.vault.as_ref().is_some_and(|v| v.get(id).is_some()))
+        };
         match target {
             CredentialTarget::ProtocolAuth { request } => match request.role {
                 Role::Jump => self
                     .record_by_id(request.session_id)
-                    .and_then(|r| r.jump_host.clone())
-                    .and_then(|h| h.credential_ref),
+                    .and_then(|r| r.jump_host.as_ref())
+                    .and_then(primary),
                 Role::Proxy => None,
                 Role::Target => self
                     .record_by_id(request.session_id)
-                    .and_then(|r| r.host.credential_ref.clone())
+                    .and_then(|r| primary(&r.host))
                     .or_else(|| {
                         self.record_by_id(request.session_id)
                             .and_then(|r| self.hosts.iter().find(|h| h.id == r.host_id))
-                            .and_then(|h| h.credential_ref.clone())
+                            .and_then(primary)
                     }),
             },
             CredentialTarget::ShellPrompt { session } => {
-                self.record_by_id(*session).and_then(|r| r.host.credential_ref.clone())
+                self.record_by_id(*session).and_then(|r| primary(&r.host))
             }
         }
     }
@@ -9773,6 +9874,7 @@ impl HostEditorModal {
             HOST_PROXY_URL_FIELD => self.draft.proxy_url.clone(),
             HOST_PROXY_CRED_FIELD => self.proxy_credential_display(),
             HOST_GROUP_FIELD => self.draft.group.clone(),
+            HOST_COLOR_FIELD => self.color_display(),
             HOST_TAGS_FIELD => self.draft.tags.clone(),
             HOST_FAVORITE_FIELD => {
                 if self.draft.favorite {
@@ -10541,13 +10643,13 @@ mod tests {
         h.username = "u".into();
         h.auth = AuthKind::Key;
         h.private_key_path = Some("/k".into());
-        h.credential_ref = Some("cred-id".into());
+        h.credential_refs = vec!["cred-id".into()];
         h.key_passphrase_ref = Some("pass-id".into());
         h.proxy_jump = Some("jump-id".into());
         let draft = HostDraft::from_host(&h);
         assert_eq!(draft.proxy_jump.as_deref(), Some("jump-id"));
         assert_eq!(draft.port, "2222");
-        assert_eq!(draft.credential_ref.as_deref(), Some("cred-id"));
+        assert_eq!(draft.credential_refs.as_slice(), ["cred-id"]);
         assert_eq!(draft.key_passphrase_ref.as_deref(), Some("pass-id"));
         let back = draft.to_host();
         assert_eq!(back, h);
@@ -10637,7 +10739,7 @@ mod tests {
         assert_eq!(saved.host, "10.9.8.7");
         assert_eq!(saved.port, 2222);
         assert_eq!(saved.username, "root");
-        assert!(saved.credential_ref.is_none());
+        assert!(saved.credential_refs.is_empty());
         assert_ne!(saved.id, "h1");
         assert_ne!(saved.id, "h2");
     }
@@ -10738,20 +10840,20 @@ mod tests {
         let path = dir.path().join("config.toml");
         let mut a = app();
         a.hosts[0].username = "root".into();
-        a.hosts[0].credential_ref = Some("h1".into());
+        a.hosts[0].credential_refs = vec!["h1".into()];
         a.hosts[0].key_passphrase_ref = Some("h1-key".into());
         let mut draft = HostDraft::from_host(&a.hosts[0]);
-        assert_eq!(draft.credential_ref.as_deref(), Some("h1"));
+        assert_eq!(draft.credential_refs.as_slice(), ["h1"]);
         assert_eq!(draft.key_passphrase_ref.as_deref(), Some("h1-key"));
         draft.name = "alpha-edited".into();
         let idx = a.save_host(draft, false, &path).unwrap();
         assert_eq!(idx, 0);
         assert_eq!(a.hosts[0].name, "alpha-edited");
-        assert_eq!(a.hosts[0].credential_ref.as_deref(), Some("h1"));
+        assert_eq!(a.hosts[0].credential_refs.as_slice(), ["h1"]);
         assert_eq!(a.hosts[0].key_passphrase_ref.as_deref(), Some("h1-key"));
 
         let loaded = AppConfig::load(&path).unwrap();
-        assert_eq!(loaded.hosts[0].credential_ref.as_deref(), Some("h1"));
+        assert_eq!(loaded.hosts[0].credential_refs.as_slice(), ["h1"]);
         assert_eq!(loaded.hosts[0].key_passphrase_ref.as_deref(), Some("h1-key"));
     }
 
@@ -11213,7 +11315,7 @@ mod tests {
     fn credential_delete_blocked_when_referenced_and_allowed_otherwise() {
         let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
         h.username = "root".into();
-        h.credential_ref = Some("cred-used".into());
+        h.credential_refs = vec!["cred-used".into()];
         let (mut a, dir, cfg_path) = cred_app(vec![h]);
         {
             let v = a.vault.as_mut().unwrap();
@@ -11280,7 +11382,7 @@ mod tests {
     fn credential_edit_updates_password_clear_toggle_and_syncs_hosts() {
         let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
         h.username = "old".into();
-        h.credential_ref = Some("cred-1".into());
+        h.credential_refs = vec!["cred-1".into()];
         let (mut a, dir, cfg_path) = cred_app(vec![h]);
         {
             let v = a.vault.as_mut().unwrap();
@@ -11363,7 +11465,7 @@ mod tests {
         a.handle_key(key(KeyCode::Enter));
         match a.modal.as_ref() {
             Some(Modal::HostEditor(h)) => {
-                assert_eq!(h.draft.credential_ref.as_deref(), Some(id.as_str()));
+                assert_eq!(h.draft.credential_refs.as_slice(), [id.as_str()]);
                 assert_eq!(h.draft.username, "deploy", "选择凭证应自动同步用户名");
                 assert_eq!(h.credential_name.as_deref(), Some("生产机"));
                 assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "生产机");
@@ -11378,16 +11480,16 @@ mod tests {
         };
         a.save_host(draft, is_new, &cfg_path).unwrap();
         let loaded = AppConfig::load(&cfg_path).unwrap();
-        assert_eq!(loaded.hosts[0].credential_ref.as_deref(), Some(id.as_str()));
+        assert_eq!(loaded.hosts[0].credential_refs.as_slice(), [id.as_str()]);
         assert_eq!(loaded.hosts[0].username, "deploy");
         // 重新打开编辑显示已绑定凭证名；未绑定显示（无）。
         let cred_name = a.host_credential(&a.hosts[0]).map(|c| c.name.clone());
         let edit = HostEditorModal::for_existing(&a.hosts[0], cred_name);
         assert_eq!(edit.field_value_at(HOST_CREDENTIAL_FIELD), "生产机");
         let mut unbound = a.hosts[0].clone();
-        unbound.credential_ref = None;
+        unbound.credential_refs.clear();
         let edit2 = HostEditorModal::for_existing(&unbound, None);
-        assert_eq!(edit2.field_value_at(HOST_CREDENTIAL_FIELD), "（无）");
+        assert_eq!(edit2.field_value_at(HOST_CREDENTIAL_FIELD), "（未配对）");
         // 选择“不使用凭证 / 手动输入”清除引用。
         let mut m = edit;
         m.field = HOST_CREDENTIAL_FIELD;
@@ -11400,8 +11502,8 @@ mod tests {
         a.handle_key(key(KeyCode::Enter));
         match a.modal.as_ref() {
             Some(Modal::HostEditor(h)) => {
-                assert!(h.draft.credential_ref.is_none());
-                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "（无）");
+                assert!(h.draft.credential_refs.is_empty());
+                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "（未配对）");
             }
             other => panic!("{other:?}"),
         }
@@ -11468,7 +11570,7 @@ mod tests {
         assert!(cred_id.starts_with("cred-"));
         match a.modal.as_ref() {
             Some(Modal::HostEditor(h)) => {
-                assert_eq!(h.draft.credential_ref.as_deref(), Some(cred_id.as_str()));
+                assert_eq!(h.draft.credential_refs.as_slice(), [cred_id.as_str()]);
                 assert_eq!(h.draft.username, "ops", "内联新建后自动填好用户名");
                 assert_eq!(h.credential_name.as_deref(), Some("web-cred"));
                 assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "web-cred");
@@ -11486,7 +11588,7 @@ mod tests {
         };
         a.save_host(draft, is_new, &cfg_path).unwrap();
         let loaded = AppConfig::load(&cfg_path).unwrap();
-        assert_eq!(loaded.hosts[0].credential_ref.as_deref(), Some(cred_id.as_str()));
+        assert_eq!(loaded.hosts[0].credential_refs.as_slice(), [cred_id.as_str()]);
         assert_eq!(loaded.hosts[0].username, "ops");
     }
 
@@ -11502,17 +11604,18 @@ mod tests {
             private_key_path: String::new(),
             note: String::new(),
             key_passphrase_ref: None,
-            credential_ref: None,
+            credential_refs: Vec::new(),
             proxy_jump: None,
             proxy_url: String::new(),
             proxy_auth_ref: None,
             group: String::new(),
+            color: None,
             tags: String::new(),
             favorite: false,
             last_connected_at: 0,
         };
         assert!(d.validate().unwrap_err().contains("用户名"));
-        d.credential_ref = Some("cred-1".into());
+        d.credential_refs = vec!["cred-1".into()];
         assert!(d.validate().is_ok(), "绑定凭证时主机不必单独填用户名");
     }
 
@@ -11542,7 +11645,7 @@ mod tests {
     async fn credential_picker_shows_name_username_orders_bound_first_and_never_autosends() {
         let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
         h.username = "local".into();
-        h.credential_ref = Some("cred-b".into());
+        h.credential_refs = vec!["cred-b".into()];
         let (mut a, dir, _cfg) = cred_app(vec![h.clone()]);
         a.sessions.push(SessionRecord::new(1, h, 80, 24));
         a.active = Some(0);
@@ -11649,7 +11752,7 @@ mod tests {
         };
         let id = a.save_credential(editor, &cfg_path).unwrap();
         assert!(id.starts_with("cred-"));
-        assert_eq!(a.hosts[0].credential_ref.as_deref(), Some(id.as_str()));
+        assert_eq!(a.hosts[0].credential_refs.as_slice(), [id.as_str()]);
         let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
         assert!(v.get("h1").is_none(), "不应再按 host_id 旧式条目写入密码");
         assert_eq!(v.password(&id), Some("p-flow-pw"));
@@ -11680,7 +11783,7 @@ mod tests {
     fn legacy_host_id_credential_still_works_and_edits_in_place() {
         let mut h = HostConfig::new("h1", "alpha", "1.1.1.1");
         h.username = "root".into();
-        h.credential_ref = Some("h1".into());
+        h.credential_refs = vec!["h1".into()];
         let (mut a, dir, cfg_path) = cred_app(vec![h]);
         {
             let v = a.vault.as_mut().unwrap();
@@ -11718,7 +11821,7 @@ mod tests {
     fn key_passphrase_uses_bound_credential_and_keeps_legacy_ref() {
         let mut h1 = HostConfig::new("h1", "alpha", "1.1.1.1");
         h1.username = "root".into();
-        h1.credential_ref = Some("cred-1".into());
+        h1.credential_refs = vec!["cred-1".into()];
         let mut h2 = HostConfig::new("h2", "beta", "2.2.2.2");
         h2.username = "root".into();
         let mut h3 = HostConfig::new("h3", "gamma", "3.3.3.3");
@@ -11788,10 +11891,10 @@ mod tests {
     fn credential_can_be_shared_by_multiple_hosts_and_rename_keeps_references() {
         let mut h1 = HostConfig::new("h1", "alpha", "1.1.1.1");
         h1.username = "old1".into();
-        h1.credential_ref = Some("cred-1".into());
+        h1.credential_refs = vec!["cred-1".into()];
         let mut h2 = HostConfig::new("h2", "beta", "2.2.2.2");
         h2.username = "old2".into();
-        h2.credential_ref = Some("cred-1".into());
+        h2.credential_refs = vec!["cred-1".into()];
         let (mut a, dir, cfg_path) = cred_app(vec![h1, h2]);
         {
             let v = a.vault.as_mut().unwrap();
@@ -11816,8 +11919,8 @@ mod tests {
             return_to: CredentialReturn::Close,
         };
         a.save_credential(editor, &cfg_path).unwrap();
-        assert_eq!(a.hosts[0].credential_ref.as_deref(), Some("cred-1"));
-        assert_eq!(a.hosts[1].credential_ref.as_deref(), Some("cred-1"));
+        assert_eq!(a.hosts[0].credential_refs.as_slice(), ["cred-1"]);
+        assert_eq!(a.hosts[1].credential_refs.as_slice(), ["cred-1"]);
         // 改用户名对两台主机都生效并持久化。
         let editor = CredentialEditorModal {
             id: Some("cred-1".into()),
@@ -12736,7 +12839,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.general.ssh_proxy_auth_ref = Some("cred-p".into());
         let mut h1 = HostConfig::new("h1", "a", "1.1.1.1");
-        h1.credential_ref = Some("cred-p".into());
+        h1.credential_refs = vec!["cred-p".into()];
         let mut h2 = HostConfig::new("h2", "b", "2.2.2.2");
         h2.proxy_auth_ref = Some("cred-p".into());
         cfg.hosts.push(h1);
@@ -12760,7 +12863,7 @@ mod tests {
         assert!(err.contains("2 台主机引用"), "{err}");
         a.hosts[1].proxy_auth_ref = None;
         assert_eq!(a.credential_ref_count("cred-p"), 1);
-        a.hosts[0].credential_ref = None;
+        a.hosts[0].credential_refs.clear();
         assert_eq!(a.credential_ref_count("cred-p"), 0);
         a.delete_credential("cred-p").unwrap();
     }
@@ -13737,7 +13840,8 @@ mod tests {
         assert_eq!(back.tags, vec!["web", "linux"]);
 
         // 编辑器字段常量与可编辑字段映射。
-        assert_eq!(HOST_FIELDS.len(), 14);
+        assert_eq!(HOST_FIELDS.len(), 15);
+        assert_eq!(HOST_FIELDS[HOST_COLOR_FIELD], "颜色");
         assert_eq!(HOST_FIELDS[HOST_GROUP_FIELD], "分组");
         assert_eq!(HOST_FIELDS[HOST_TAGS_FIELD], "标签");
         assert_eq!(HOST_FIELDS[HOST_FAVORITE_FIELD], "收藏");
@@ -13842,7 +13946,7 @@ mod tests {
         let vault = Vault::open(&vpath, "master").unwrap();
         let mut host = r13_host("h1", "alpha", "10.0.0.1", "", &[], false, 0);
         host.username = "display-user".into();
-        host.credential_ref = Some("cred-1".into());
+        host.credential_refs = vec!["cred-1".into()];
         let mut cfg = AppConfig::default();
         cfg.hosts.push(host);
         let mut a = App::new(cfg, Some(vault));
@@ -14047,7 +14151,7 @@ mod tests {
     #[test]
     fn r8_invalid_keybindings_and_conflicts_reported_and_ignored() {
         let mut cfg = AppConfig::default();
-        cfg.keybindings.insert("help".into(), "ctrl+q".into()); // 非法键名
+        cfg.keybindings.insert("help".into(), "hyper+q".into()); // 非法修饰键
         cfg.keybindings.insert("quit".into(), "z".into()); // 合法
         cfg.keybindings.insert("nope".into(), "x".into()); // 未知 intent
         cfg.keybindings.insert("reconnect".into(), "r".into()); // 与默认 SFTP 重命名冲突? reconnect=r：SFTP r 默认是 rename；冲突
@@ -14089,7 +14193,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let mut cfg = AppConfig::default();
         cfg.keybindings.insert("quit".into(), "z".into());
-        cfg.keybindings.insert("help".into(), "ctrl+q".into());
+        cfg.keybindings.insert("help".into(), "hyper+q".into());
         let mut a = app_with(cfg);
         a.set_config_path(&path);
         let err = a.save_config(&path).unwrap_err();
@@ -14893,7 +14997,7 @@ mod tests {
         jump.username = "ops".into();
         let mut host = HostConfig::new("host-1", "web", "10.0.0.1");
         host.username = "root".into();
-        host.credential_ref = Some("cred-1".into());
+        host.credential_refs = vec!["cred-1".into()];
         host.proxy_jump = Some("jump-1".into());
         host.proxy_auth_ref = Some("cred-proxy".into());
         host.group = "prod".into();
@@ -14961,7 +15065,7 @@ mod tests {
         assert_eq!(saved.keybindings.get("quit").map(String::as_str), Some("z"));
         assert_eq!(saved.snippets.len(), 1);
         let host1 = saved.hosts.iter().find(|h| h.id == "host-1").unwrap();
-        assert_eq!(host1.credential_ref.as_deref(), Some("cred-1"));
+        assert_eq!(host1.credential_refs.as_slice(), ["cred-1"]);
         assert_eq!(host1.proxy_jump.as_deref(), Some("jump-1"));
         assert_eq!(host1.proxy_auth_ref.as_deref(), Some("cred-proxy"));
         assert_eq!(saved.general.ssh_proxy_auth_ref.as_deref(), Some("cred-proxy"));
@@ -15147,7 +15251,7 @@ mod tests {
         let mut payload_cfg = AppConfig::default();
         let mut host = HostConfig::new("h1", "web", "10.0.0.1");
         host.username = "root".into();
-        host.credential_ref = Some("missing-cred".into());
+        host.credential_refs = vec!["missing-cred".into()];
         payload_cfg.hosts.push(host);
         payload_cfg.general.ssh_proxy = "http://evil-proxy:8080".into();
         payload_cfg.general.auto_reconnect = true;
@@ -15169,7 +15273,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         app.confirm_pending_import().unwrap();
-        assert_eq!(app.hosts[0].credential_ref, None, "悬空引用应清空");
+        assert!(app.hosts[0].credential_refs.is_empty(), "悬空引用应清空");
         assert_eq!(app.config.general.ssh_proxy, "http://evil-proxy:8080");
     }
 

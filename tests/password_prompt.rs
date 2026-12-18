@@ -82,7 +82,7 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     let (tx, mut rx) = mpsc::unbounded_channel::<SshEvent>();
 
     let mut session_host = host_for(&sshd);
-    session_host.credential_ref = Some("cred-z".into());
+    session_host.credential_refs = vec!["cred-z".into()];
     let record_host = session_host.clone();
     let req = ConnectRequest {
         host: session_host,
@@ -196,7 +196,7 @@ fn bound_credential_host(sshd: &TestSshd, host_id: &str, username: &str, cred_id
     h.port = sshd.port;
     h.username = username.to_string();
     h.auth = AuthKind::Password;
-    h.credential_ref = Some(cred_id.to_string());
+    h.credential_refs = vec![cred_id.to_string()];
     h
 }
 

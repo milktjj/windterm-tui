@@ -794,7 +794,7 @@ fn sidebar_and_editor_use_credential_username_and_name() {
     let mut cfg = AppConfig::default();
     let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
     h.username = "stale".into();
-    h.credential_ref = Some("cred-1".into());
+    h.credential_refs = vec!["cred-1".into()];
     cfg.hosts.push(h);
     let mut app = App::new(cfg, Some(vault));
     let buf = render(&mut app, 120, 24);
@@ -815,7 +815,7 @@ fn sidebar_and_editor_use_credential_username_and_name() {
 
     // 未绑定显示（无）。
     let mut unbound = host;
-    unbound.credential_ref = None;
+    unbound.credential_refs.clear();
     app.modal = Some(Modal::HostEditor(windterm_tui::app::HostEditorModal::for_existing(&unbound, None)));
     let buf = render(&mut app, 120, 32);
     let text = lines(&buf).join("\n");

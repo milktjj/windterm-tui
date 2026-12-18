@@ -68,9 +68,11 @@ fn main() -> std::process::ExitCode {
 /// 无子命令：运行现有 TUI。
 fn run_tui(cli: &Cli) -> Result<()> {
     let paths = windterm_tui::resolve_paths(cli.config.as_deref(), cli.vault.as_deref())?;
+    // GUI 在整个运行期长期持有配置目录写锁；冲突时中文报错退出。
+    let _config_lock = windterm_tui::fsutil::ConfigRootLock::acquire(&paths.config_root)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let cfg_path = paths.config.clone();
     let vault_file = paths.vault.clone();
-    let _ = (&paths.config_root, &paths.forwards);
 
     let config = AppConfig::load(&cfg_path)?;
     let vault = unlock_vault(&vault_file, cli.no_vault)?;
@@ -1230,7 +1232,7 @@ mod tests {
         let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
         host.port = 1;
         host.username = "wrong".into();
-        host.credential_ref = Some(cred_id);
+        host.credential_refs = vec![cred_id];
         let mut cfg = AppConfig::default();
         cfg.hosts.push(host);
         let mut app = App::new(cfg, Some(vault));
@@ -1432,7 +1434,7 @@ mod tests {
         let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
         host.port = 1;
         host.username = "wrong".into();
-        host.credential_ref = Some(cred_id);
+        host.credential_refs = vec![cred_id];
         let mut cfg = AppConfig::default();
         cfg.hosts.push(host);
         let mut app = App::new(cfg, Some(vault));

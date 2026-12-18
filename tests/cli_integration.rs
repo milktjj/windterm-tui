@@ -165,7 +165,7 @@ fn cli_help_parsing_hosts_list_and_config_errors() {
     h.port = 2222;
     h.username = "ops".into();
     h.auth = AuthKind::Password;
-    h.credential_ref = Some("cred-1".into());
+    h.credential_refs = vec!["cred-1".into()];
     save_config(&cfg_path, vec![h]);
     let vault_path = cfg_path.parent().unwrap().join("vault.bin");
     let mut vault = Vault::create(&vault_path, "real-master").unwrap();
@@ -622,9 +622,9 @@ fn cli_exec_password_vault_keypassphrase_and_key_or_password_fallback() {
         h
     };
     let mut pw = mk("pw-host", AuthKind::Password);
-    pw.credential_ref = Some("cred-pw".into());
+    pw.credential_refs = vec!["cred-pw".into()];
     let mut wrong_pw = mk("wrong-pw", AuthKind::Password);
-    wrong_pw.credential_ref = Some("cred-wrong".into());
+    wrong_pw.credential_refs = vec!["cred-wrong".into()];
     let nocred = mk("nocred", AuthKind::Password);
     let mut enc = mk("enc-host", AuthKind::Key);
     enc.private_key_path = Some(enc_key.display().to_string());
@@ -633,7 +633,7 @@ fn cli_exec_password_vault_keypassphrase_and_key_or_password_fallback() {
     enc_missing.private_key_path = Some(enc_key.display().to_string());
     let mut fallback = mk("fallback", AuthKind::KeyOrPassword);
     fallback.private_key_path = Some(other_key.display().to_string());
-    fallback.credential_ref = Some("cred-pw".into());
+    fallback.credential_refs = vec!["cred-pw".into()];
     let mut fallback_nopw = mk("fallback-nopw", AuthKind::KeyOrPassword);
     fallback_nopw.private_key_path = Some(other_key.display().to_string());
 

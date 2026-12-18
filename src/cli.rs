@@ -511,19 +511,59 @@ fn prepare_hop(orig: &HostConfig, vault: Option<&Vault>, identity: Option<&Path>
     let mut bound_password: Option<Zeroizing<String>> = None;
     let mut bound_key_passphrase: Option<Zeroizing<String>> = None;
 
-    if let Some(rid) = orig.credential_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let refs = orig.normalized_credential_refs();
+    if !refs.is_empty() {
         let v = require_vault(vault, "主机绑定的登录凭证")?;
-        let cred = v.get(rid).ok_or_else(|| {
-            CliError::local(format!("找不到主机绑定的凭证 “{rid}”（请检查 credential_ref）"))
-        })?;
-        let user = cred.username.trim();
+        // 解析有效配对（不静默删除失效引用）；CLI 绝不随机挑选多个候选。
+        let mut valid: Vec<(&String, &crate::vault::Credential)> = Vec::new();
+        let mut missing = Vec::new();
+        for rid in &refs {
+            match v.get(rid) {
+                Some(cred) => valid.push((rid, cred)),
+                None => missing.push(rid.clone()),
+            }
+        }
+        if valid.is_empty() {
+            return Err(CliError::local(format!(
+                "找不到主机配对的登录凭证（{}；请检查 credential_refs / credential_ref）",
+                missing.join("、")
+            )));
+        }
+        let selected = if valid.len() == 1 {
+            valid[0].1
+        } else {
+            let need_secret = match host.auth {
+                AuthKind::Password => 0usize,
+                AuthKind::Key => 1usize,
+                AuthKind::KeyOrPassword => 2usize,
+            };
+            let secret_matches = |cred: &&crate::vault::Credential| {
+                let has_pw = cred.password.as_deref().is_some_and(|p| !p.is_empty());
+                let has_kp = cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty());
+                match need_secret {
+                    0 => has_pw,
+                    1 => has_kp,
+                    // KeyOrPassword：口令或密码任一唯一确定即可，但若两者各有多个仍拒绝。
+                    _ => has_pw || has_kp,
+                }
+            };
+            let candidates: Vec<_> = valid.iter().filter(|(_, c)| secret_matches(c)).collect();
+            if candidates.len() != 1 {
+                return Err(CliError::local(format!(
+                    "主机 “{}” 有多个有效配对凭证，无法唯一确定登录所需密码/口令；请先在 wtui 主机配置中配对/唯一化，或使用交互方式（credential_refs）",
+                    orig.display_name()
+                )));
+            }
+            candidates[0].1
+        };
+        let user = selected.username.trim();
         if !user.is_empty() {
             host.username = user.to_string();
         }
-        if let Some(pw) = cred.password.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(pw) = selected.password.as_deref().filter(|p| !p.is_empty()) {
             bound_password = Some(Zeroizing::new(pw.to_string()));
         }
-        if let Some(kp) = cred.key_passphrase.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(kp) = selected.key_passphrase.as_deref().filter(|p| !p.is_empty()) {
             bound_key_passphrase = Some(Zeroizing::new(kp.to_string()));
         }
     }
@@ -589,7 +629,7 @@ fn prepare_hop(orig: &HostConfig, vault: Option<&Vault>, identity: Option<&Path>
         AuthKind::Password => {
             if password.is_none() {
                 return Err(CliError::local(format!(
-                    "主机 “{}” 使用密码认证但未绑定含密码的凭证（credential_ref）；请先在 wtui 中为主机绑定凭证（CLI 不支持 --ask-pass）",
+                    "主机 “{}” 使用密码认证但未绑定含密码的凭证（credential_refs / credential_ref）；请先在 wtui 中为主机配对凭证（CLI 不支持 --ask-pass）",
                     orig.display_name()
                 )));
             }
@@ -631,7 +671,7 @@ fn has_proxy_auth_ref(hop: &HostConfig, config: &AppConfig) -> bool {
 }
 
 fn host_needs_vault(host: &HostConfig) -> bool {
-    host.credential_ref.as_deref().is_some_and(|s| !s.trim().is_empty())
+    !host.normalized_credential_refs().is_empty()
         || host.key_passphrase_ref.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 

@@ -585,6 +585,42 @@ fn changed_general_fields(
     if old.vault_auto_lock_secs != new.vault_auto_lock_secs {
         out.push("vault_auto_lock_secs");
     }
+    if old.theme != new.theme {
+        out.push("theme");
+    }
+    if old.key_bar != new.key_bar {
+        out.push("key_bar");
+    }
+    if old.workspace_bar != new.workspace_bar {
+        out.push("workspace_bar");
+    }
+    if old.sidebar_group_mode != new.sidebar_group_mode {
+        out.push("sidebar_group_mode");
+    }
+    if old.sftp_visible != new.sftp_visible {
+        out.push("sftp_visible");
+    }
+    if old.term != new.term {
+        out.push("term");
+    }
+    if old.color_mode != new.color_mode {
+        out.push("color_mode");
+    }
+    if old.persist_scrollback_lines != new.persist_scrollback_lines {
+        out.push("persist_scrollback_lines");
+    }
+    if old.restore_workspace != new.restore_workspace {
+        out.push("restore_workspace");
+    }
+    if old.restore_auto_connect != new.restore_auto_connect {
+        out.push("restore_auto_connect");
+    }
+    if old.window_mod_key != new.window_mod_key {
+        out.push("window_mod_key");
+    }
+    if old.window_mod_in_terminal != new.window_mod_in_terminal {
+        out.push("window_mod_in_terminal");
+    }
     out
 }
 
@@ -691,20 +727,32 @@ pub fn plan_merge(
     // 凭据引用校验（导入主机 + general.ssh_proxy_auth_ref）。
     for host in hosts.iter_mut().filter(|h| payload_host_ids.contains(&h.id)) {
         let display = host.display_name();
-        for (field, slot) in
-            [("credential_ref", 0usize), ("key_passphrase_ref", 1usize), ("proxy_auth_ref", 2usize)]
-        {
-            let value = match slot {
-                0 => host.credential_ref.clone(),
-                1 => host.key_passphrase_ref.clone(),
-                _ => host.proxy_auth_ref.clone(),
-            };
+        // 兼容调用方内存里仍带旧 credential_ref 的导入载荷（反序列化路径已迁移）。
+        let mut refs = host.normalized_credential_refs();
+        let mut kept = Vec::new();
+        for id in refs.drain(..) {
+            if merged_creds.contains_key(&id) {
+                if !kept.contains(&id) {
+                    kept.push(id);
+                }
+            } else {
+                summary.host_refs_cleared.push(format!(
+                    "主机 “{display}” 的登录凭证引用 “{id}” 不存在，已清空"
+                ));
+            }
+        }
+        host.credential_refs = kept;
+        host.credential_ref = None;
+        for (field, value) in [
+            ("key_passphrase_ref", host.key_passphrase_ref.clone()),
+            ("proxy_auth_ref", host.proxy_auth_ref.clone()),
+        ] {
             let Some(id) = value.as_deref().map(str::trim) else { continue };
             if id.is_empty() {
-                match slot {
-                    0 => host.credential_ref = None,
-                    1 => host.key_passphrase_ref = None,
-                    _ => host.proxy_auth_ref = None,
+                if field == "key_passphrase_ref" {
+                    host.key_passphrase_ref = None;
+                } else {
+                    host.proxy_auth_ref = None;
                 }
                 continue;
             }
@@ -712,10 +760,10 @@ pub fn plan_merge(
                 summary
                     .host_refs_cleared
                     .push(format!("主机 “{display}” 的 {field} 引用 “{id}” 不存在，已清空"));
-                match slot {
-                    0 => host.credential_ref = None,
-                    1 => host.key_passphrase_ref = None,
-                    _ => host.proxy_auth_ref = None,
+                if field == "key_passphrase_ref" {
+                    host.key_passphrase_ref = None;
+                } else {
+                    host.proxy_auth_ref = None;
                 }
             }
         }
@@ -860,12 +908,29 @@ pub fn plan_merge(
     summary.keybindings_count = payload.config.keybindings.len();
     summary.snippets_count = payload.config.snippets.len();
 
+    let mut groups = local_config.groups.clone();
+    for (name, cfg) in &payload.config.groups {
+        // 导入组名大小写不敏感覆盖/合并，保留导入颜色。
+        if let Some(existing) = crate::config::find_group_key(&groups, name) {
+            groups.remove(&existing);
+        }
+        groups.insert(crate::config::normalize_group_name(name), cfg.clone());
+    }
+    // 导入主机引用的组若未显式带颜色，也作为无颜色组导入（保持归属语义）。
+    for h in &hosts {
+        let g = crate::config::normalize_group_name(&h.group);
+        if !g.is_empty() && crate::config::find_group_key(&groups, &g).is_none() {
+            groups.insert(g, crate::config::GroupConfig::default());
+        }
+    }
     let config = AppConfig {
         general,
         hosts,
+        groups,
         known_hosts,
         keybindings: payload.config.keybindings.clone(),
         snippets: payload.config.snippets.clone(),
+        load_warnings: Vec::new(),
     };
     Ok((
         MergePlan {
@@ -890,7 +955,7 @@ mod tests {
         let mut h = HostConfig::new("h1", "web", "10.0.0.1");
         h.username = "root".into();
         h.auth = AuthKind::Key;
-        h.credential_ref = Some("cred-1".into());
+        h.credential_refs = vec!["cred-1".into()];
         h.proxy_jump = Some("j1".into());
         cfg.hosts.push(h);
         cfg.hosts.push(HostConfig::new("j1", "jump", "10.0.0.9"));
@@ -1019,7 +1084,7 @@ mod tests {
         let local_cfg = AppConfig::default();
         // 导入：不同 id 同名冲突；同 id 覆盖；悬空引用清理。
         let mut host = HostConfig::new("h1", "web", "10.0.0.1");
-        host.credential_ref = Some("missing-cred".into());
+        host.credential_refs = vec!["missing-cred".into()];
         host.key_passphrase_ref = Some("cred-1".into());
         host.proxy_auth_ref = Some("missing-proxy".into());
         let mut payload = ExportPayload {
@@ -1050,7 +1115,7 @@ mod tests {
         assert_eq!(plan.credentials["cred-2"].password.as_deref(), Some("p2"));
         assert_eq!(plan.credentials["cred-1"].password.as_deref(), Some("p1-new"));
         let h = &plan.config.hosts[0];
-        assert_eq!(h.credential_ref, None, "悬空 credential_ref 应清空");
+        assert!(h.credential_refs.is_empty(), "悬空 credential_ref 应清空");
         assert_eq!(h.key_passphrase_ref.as_deref(), Some("cred-1"));
         assert_eq!(h.proxy_auth_ref, None, "悬空 proxy_auth_ref 应清空");
         assert_eq!(summary.host_refs_cleared.len(), 3, "{:?}", summary.host_refs_cleared);

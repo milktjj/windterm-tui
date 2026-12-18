@@ -281,10 +281,6 @@ impl Vault {
 
     /// 加密并原子写回磁盘。
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建凭据库目录失败: {}", parent.display()))?;
-        }
         let plain = VaultPlain { entries: self.entries.clone() };
         let plain_json = serde_json::to_vec(&plain).context("序列化凭据失败")?;
         let header = Header {
@@ -302,12 +298,10 @@ impl Vault {
         let mut buf = header.encode();
         buf.extend_from_slice(&ciphertext);
 
-        let tmp = self.path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &buf).with_context(|| format!("写入凭据库失败: {}", tmp.display()))?;
-        set_secure_permissions(&tmp)?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("保存凭据库失败: {}", self.path.display()))?;
-        Ok(())
+        crate::fsutil::with_parent_write_lock(&self.path, || {
+            crate::fsutil::atomic_write_private(&self.path, &buf)
+        })
+        .with_context(|| format!("保存凭据库失败: {}", self.path.display()))
     }
 
     /// 旧凭据库备份路径：`<原文件名>.bak`（默认 `vault.bin.bak`）。

@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod config;
 pub mod export;
 pub mod forward;
+pub mod fsutil;
 pub mod input;
 pub mod keybind;
 pub mod keymap;
@@ -24,6 +25,7 @@ pub mod ui;
 pub mod url;
 pub mod vault;
 pub mod windterm;
+pub mod workspace;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

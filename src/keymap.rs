@@ -59,6 +59,8 @@ pub enum Context {
     ModalOverwrite,
     /// 本地浏览器弹窗。
     ModalLocalBrowser,
+    /// 窗口 Mod 层（跨模式）。
+    WindowMod,
 }
 
 /// 绑定动作标识。
@@ -149,6 +151,46 @@ pub enum Intent {
     HelpPageDown,
     HelpTop,
     HelpBottom,
+    // 窗口 Mod 层（i3 / 工作区 / 分屏）
+    WindowFocusLeft,
+    WindowFocusRight,
+    WindowFocusUp,
+    WindowFocusDown,
+    WindowWorkspace1,
+    WindowWorkspace2,
+    WindowWorkspace3,
+    WindowWorkspace4,
+    WindowWorkspace5,
+    WindowWorkspace6,
+    WindowWorkspace7,
+    WindowWorkspace8,
+    WindowWorkspace9,
+    WindowMoveToWorkspace1,
+    WindowMoveToWorkspace2,
+    WindowMoveToWorkspace3,
+    WindowMoveToWorkspace4,
+    WindowMoveToWorkspace5,
+    WindowMoveToWorkspace6,
+    WindowMoveToWorkspace7,
+    WindowMoveToWorkspace8,
+    WindowMoveToWorkspace9,
+    WindowSplitVertical,
+    WindowSplitHorizontal,
+    WindowToggleSplit,
+    WindowLayoutTabbed,
+    WindowLayoutStacked,
+    WindowLayoutSplit,
+    WindowToggleFullscreen,
+    WindowResizeMode,
+    WindowMoveLeft,
+    WindowMoveRight,
+    WindowMoveUp,
+    WindowMoveDown,
+    WindowBalance,
+    WindowFocusParent,
+    WindowClosePane,
+    WindowNewTab,
+    WindowRenameWorkspace,
 }
 
 /// 一条按键绑定。
@@ -231,6 +273,46 @@ pub enum IntentId {
     SftpToggleHidden,
     SftpRefresh,
     SftpParent,
+    // 窗口 Mod intents（可通过 [keybindings] 覆盖修饰键组合）
+    WindowFocusLeft,
+    WindowFocusRight,
+    WindowFocusUp,
+    WindowFocusDown,
+    WindowWorkspace1,
+    WindowWorkspace2,
+    WindowWorkspace3,
+    WindowWorkspace4,
+    WindowWorkspace5,
+    WindowWorkspace6,
+    WindowWorkspace7,
+    WindowWorkspace8,
+    WindowWorkspace9,
+    WindowMoveToWorkspace1,
+    WindowMoveToWorkspace2,
+    WindowMoveToWorkspace3,
+    WindowMoveToWorkspace4,
+    WindowMoveToWorkspace5,
+    WindowMoveToWorkspace6,
+    WindowMoveToWorkspace7,
+    WindowMoveToWorkspace8,
+    WindowMoveToWorkspace9,
+    WindowSplitVertical,
+    WindowSplitHorizontal,
+    WindowToggleSplit,
+    WindowLayoutTabbed,
+    WindowLayoutStacked,
+    WindowLayoutSplit,
+    WindowToggleFullscreen,
+    WindowResizeMode,
+    WindowMoveLeft,
+    WindowMoveRight,
+    WindowMoveUp,
+    WindowMoveDown,
+    WindowBalance,
+    WindowFocusParent,
+    WindowClosePane,
+    WindowNewTab,
+    WindowRenameWorkspace,
 }
 
 impl IntentId {
@@ -281,6 +363,45 @@ impl IntentId {
         IntentId::SftpToggleHidden,
         IntentId::SftpRefresh,
         IntentId::SftpParent,
+        IntentId::WindowFocusLeft,
+        IntentId::WindowFocusRight,
+        IntentId::WindowFocusUp,
+        IntentId::WindowFocusDown,
+        IntentId::WindowWorkspace1,
+        IntentId::WindowWorkspace2,
+        IntentId::WindowWorkspace3,
+        IntentId::WindowWorkspace4,
+        IntentId::WindowWorkspace5,
+        IntentId::WindowWorkspace6,
+        IntentId::WindowWorkspace7,
+        IntentId::WindowWorkspace8,
+        IntentId::WindowWorkspace9,
+        IntentId::WindowMoveToWorkspace1,
+        IntentId::WindowMoveToWorkspace2,
+        IntentId::WindowMoveToWorkspace3,
+        IntentId::WindowMoveToWorkspace4,
+        IntentId::WindowMoveToWorkspace5,
+        IntentId::WindowMoveToWorkspace6,
+        IntentId::WindowMoveToWorkspace7,
+        IntentId::WindowMoveToWorkspace8,
+        IntentId::WindowMoveToWorkspace9,
+        IntentId::WindowSplitVertical,
+        IntentId::WindowSplitHorizontal,
+        IntentId::WindowToggleSplit,
+        IntentId::WindowLayoutTabbed,
+        IntentId::WindowLayoutStacked,
+        IntentId::WindowLayoutSplit,
+        IntentId::WindowToggleFullscreen,
+        IntentId::WindowResizeMode,
+        IntentId::WindowMoveLeft,
+        IntentId::WindowMoveRight,
+        IntentId::WindowMoveUp,
+        IntentId::WindowMoveDown,
+        IntentId::WindowBalance,
+        IntentId::WindowFocusParent,
+        IntentId::WindowClosePane,
+        IntentId::WindowNewTab,
+        IntentId::WindowRenameWorkspace,
     ];
 
     /// 稳定的英文名（snake_case）。
@@ -331,6 +452,45 @@ impl IntentId {
             IntentId::SftpToggleHidden => "sftp_toggle_hidden",
             IntentId::SftpRefresh => "sftp_refresh",
             IntentId::SftpParent => "sftp_parent",
+            IntentId::WindowFocusLeft => "focus_left",
+            IntentId::WindowFocusRight => "focus_right",
+            IntentId::WindowFocusUp => "focus_up",
+            IntentId::WindowFocusDown => "focus_down",
+            IntentId::WindowWorkspace1 => "workspace_1",
+            IntentId::WindowWorkspace2 => "workspace_2",
+            IntentId::WindowWorkspace3 => "workspace_3",
+            IntentId::WindowWorkspace4 => "workspace_4",
+            IntentId::WindowWorkspace5 => "workspace_5",
+            IntentId::WindowWorkspace6 => "workspace_6",
+            IntentId::WindowWorkspace7 => "workspace_7",
+            IntentId::WindowWorkspace8 => "workspace_8",
+            IntentId::WindowWorkspace9 => "workspace_9",
+            IntentId::WindowMoveToWorkspace1 => "move_workspace_1",
+            IntentId::WindowMoveToWorkspace2 => "move_workspace_2",
+            IntentId::WindowMoveToWorkspace3 => "move_workspace_3",
+            IntentId::WindowMoveToWorkspace4 => "move_workspace_4",
+            IntentId::WindowMoveToWorkspace5 => "move_workspace_5",
+            IntentId::WindowMoveToWorkspace6 => "move_workspace_6",
+            IntentId::WindowMoveToWorkspace7 => "move_workspace_7",
+            IntentId::WindowMoveToWorkspace8 => "move_workspace_8",
+            IntentId::WindowMoveToWorkspace9 => "move_workspace_9",
+            IntentId::WindowSplitVertical => "split_vertical",
+            IntentId::WindowSplitHorizontal => "split_horizontal",
+            IntentId::WindowToggleSplit => "toggle_split",
+            IntentId::WindowLayoutTabbed => "layout_tabbed",
+            IntentId::WindowLayoutStacked => "layout_stacked",
+            IntentId::WindowLayoutSplit => "layout_split",
+            IntentId::WindowToggleFullscreen => "toggle_fullscreen",
+            IntentId::WindowResizeMode => "resize_mode",
+            IntentId::WindowMoveLeft => "move_left",
+            IntentId::WindowMoveRight => "move_right",
+            IntentId::WindowMoveUp => "move_up",
+            IntentId::WindowMoveDown => "move_down",
+            IntentId::WindowBalance => "balance",
+            IntentId::WindowFocusParent => "focus_parent",
+            IntentId::WindowClosePane => "close_pane",
+            IntentId::WindowNewTab => "new_tab",
+            IntentId::WindowRenameWorkspace => "rename_workspace",
         }
     }
 
@@ -404,6 +564,45 @@ impl Intent {
             Intent::SftpToggleHidden => IntentId::SftpToggleHidden,
             Intent::SftpRefresh => IntentId::SftpRefresh,
             Intent::SftpParent => IntentId::SftpParent,
+            Intent::WindowFocusLeft => IntentId::WindowFocusLeft,
+            Intent::WindowFocusRight => IntentId::WindowFocusRight,
+            Intent::WindowFocusUp => IntentId::WindowFocusUp,
+            Intent::WindowFocusDown => IntentId::WindowFocusDown,
+            Intent::WindowWorkspace1 => IntentId::WindowWorkspace1,
+            Intent::WindowWorkspace2 => IntentId::WindowWorkspace2,
+            Intent::WindowWorkspace3 => IntentId::WindowWorkspace3,
+            Intent::WindowWorkspace4 => IntentId::WindowWorkspace4,
+            Intent::WindowWorkspace5 => IntentId::WindowWorkspace5,
+            Intent::WindowWorkspace6 => IntentId::WindowWorkspace6,
+            Intent::WindowWorkspace7 => IntentId::WindowWorkspace7,
+            Intent::WindowWorkspace8 => IntentId::WindowWorkspace8,
+            Intent::WindowWorkspace9 => IntentId::WindowWorkspace9,
+            Intent::WindowMoveToWorkspace1 => IntentId::WindowMoveToWorkspace1,
+            Intent::WindowMoveToWorkspace2 => IntentId::WindowMoveToWorkspace2,
+            Intent::WindowMoveToWorkspace3 => IntentId::WindowMoveToWorkspace3,
+            Intent::WindowMoveToWorkspace4 => IntentId::WindowMoveToWorkspace4,
+            Intent::WindowMoveToWorkspace5 => IntentId::WindowMoveToWorkspace5,
+            Intent::WindowMoveToWorkspace6 => IntentId::WindowMoveToWorkspace6,
+            Intent::WindowMoveToWorkspace7 => IntentId::WindowMoveToWorkspace7,
+            Intent::WindowMoveToWorkspace8 => IntentId::WindowMoveToWorkspace8,
+            Intent::WindowMoveToWorkspace9 => IntentId::WindowMoveToWorkspace9,
+            Intent::WindowSplitVertical => IntentId::WindowSplitVertical,
+            Intent::WindowSplitHorizontal => IntentId::WindowSplitHorizontal,
+            Intent::WindowToggleSplit => IntentId::WindowToggleSplit,
+            Intent::WindowLayoutTabbed => IntentId::WindowLayoutTabbed,
+            Intent::WindowLayoutStacked => IntentId::WindowLayoutStacked,
+            Intent::WindowLayoutSplit => IntentId::WindowLayoutSplit,
+            Intent::WindowToggleFullscreen => IntentId::WindowToggleFullscreen,
+            Intent::WindowResizeMode => IntentId::WindowResizeMode,
+            Intent::WindowMoveLeft => IntentId::WindowMoveLeft,
+            Intent::WindowMoveRight => IntentId::WindowMoveRight,
+            Intent::WindowMoveUp => IntentId::WindowMoveUp,
+            Intent::WindowMoveDown => IntentId::WindowMoveDown,
+            Intent::WindowBalance => IntentId::WindowBalance,
+            Intent::WindowFocusParent => IntentId::WindowFocusParent,
+            Intent::WindowClosePane => IntentId::WindowClosePane,
+            Intent::WindowNewTab => IntentId::WindowNewTab,
+            Intent::WindowRenameWorkspace => IntentId::WindowRenameWorkspace,
             _ => return None,
         })
     }
@@ -464,6 +663,274 @@ pub fn resolve_bindings(context: Context, overrides: &KeyOverrides) -> Vec<Resol
 /// 解析任意静态绑定表（帮助里按小节展示全局/其它上下文时使用）。
 pub fn resolve_table(bindings: &[Binding], overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
     bindings.iter().map(|b| resolve_binding(b, overrides)).collect()
+}
+
+/// 生效的窗口修饰键层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMod {
+    Alt,
+    Super,
+    CtrlAlt,
+    CtrlShift,
+}
+
+impl WindowMod {
+    pub fn modifiers(self) -> KeyModifiers {
+        match self {
+            WindowMod::Alt => KeyModifiers::ALT,
+            WindowMod::Super => KeyModifiers::SUPER,
+            WindowMod::CtrlAlt => KeyModifiers::CONTROL | KeyModifiers::ALT,
+            WindowMod::CtrlShift => KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowMod::Alt => "Alt",
+            WindowMod::Super => "Super",
+            WindowMod::CtrlAlt => "Ctrl+Alt",
+            WindowMod::CtrlShift => "Ctrl+Shift",
+        }
+    }
+}
+
+/// 从配置值计算实际生效的窗口 Mod。
+///
+/// `auto` 只有在调用方已确认外层终端启用增强键盘协议并允许 Super 送达时才使用 Super；
+/// 无法确认时一律安全回退 Alt，绝不通过“事件丢失”猜测。
+pub fn effective_window_mod(config_value: &str, super_confirmed: bool) -> WindowMod {
+    match config_value.trim().to_ascii_lowercase().replace(' ', "").as_str() {
+        "super" => WindowMod::Super,
+        "alt" => WindowMod::Alt,
+        "ctrl+alt" => WindowMod::CtrlAlt,
+        "ctrl+shift" => WindowMod::CtrlShift,
+        _ => {
+            if super_confirmed {
+                WindowMod::Super
+            } else {
+                WindowMod::Alt
+            }
+        }
+    }
+}
+
+/// 能力探测：只有显式确认增强键盘协议（或显式环境标记）时返回 true。
+pub fn detect_super_keyboard_support() -> bool {
+    match std::env::var("WTUI_SUPER_KEYS").ok().as_deref() {
+        Some("1") => return true,
+        Some("0") => return false,
+        _ => {}
+    }
+    matches!(
+        std::env::var("WTUI_KEYBOARD_PROTOCOL").ok().as_deref(),
+        Some("kitty") | Some("kitty-enhanced")
+    )
+}
+
+pub struct WindowBindingDef {
+    code: KeyCode,
+    shift: bool,
+    alias: Option<(KeyCode, bool)>,
+    intent: Intent,
+    label: &'static str,
+    priority: u8,
+}
+
+const fn wdef(
+    code: KeyCode,
+    shift: bool,
+    alias: Option<(KeyCode, bool)>,
+    intent: Intent,
+    label: &'static str,
+    priority: u8,
+) -> WindowBindingDef {
+    WindowBindingDef { code, shift, alias, intent, label, priority }
+}
+
+const WC_H: KeyCode = KeyCode::Char('h');
+const WC_J: KeyCode = KeyCode::Char('j');
+const WC_K: KeyCode = KeyCode::Char('k');
+const WC_L: KeyCode = KeyCode::Char('l');
+
+/// 窗口 Mod 静态键位表（默认键使用当前生效的窗口 Mod）。
+pub static WINDOW_BINDINGS: &[WindowBindingDef] = &[
+    wdef(WC_H, false, None, Intent::WindowFocusLeft, "焦点左移", 1),
+    wdef(WC_J, false, None, Intent::WindowFocusDown, "焦点下移", 1),
+    wdef(WC_K, false, None, Intent::WindowFocusUp, "焦点上移", 1),
+    wdef(WC_L, false, None, Intent::WindowFocusRight, "焦点右移", 1),
+    wdef(KeyCode::Char('1'), false, None, Intent::WindowWorkspace1, "工作区 1", 2),
+    wdef(KeyCode::Char('2'), false, None, Intent::WindowWorkspace2, "工作区 2", 2),
+    wdef(KeyCode::Char('3'), false, None, Intent::WindowWorkspace3, "工作区 3", 2),
+    wdef(KeyCode::Char('4'), false, None, Intent::WindowWorkspace4, "工作区 4", 2),
+    wdef(KeyCode::Char('5'), false, None, Intent::WindowWorkspace5, "工作区 5", 2),
+    wdef(KeyCode::Char('6'), false, None, Intent::WindowWorkspace6, "工作区 6", 2),
+    wdef(KeyCode::Char('7'), false, None, Intent::WindowWorkspace7, "工作区 7", 2),
+    wdef(KeyCode::Char('8'), false, None, Intent::WindowWorkspace8, "工作区 8", 2),
+    wdef(KeyCode::Char('9'), false, None, Intent::WindowWorkspace9, "工作区 9", 2),
+    wdef(KeyCode::Char('1'), true, None, Intent::WindowMoveToWorkspace1, "移动容器到工作区 1", 3),
+    wdef(KeyCode::Char('2'), true, None, Intent::WindowMoveToWorkspace2, "移动容器到工作区 2", 3),
+    wdef(KeyCode::Char('3'), true, None, Intent::WindowMoveToWorkspace3, "移动容器到工作区 3", 3),
+    wdef(KeyCode::Char('4'), true, None, Intent::WindowMoveToWorkspace4, "移动容器到工作区 4", 3),
+    wdef(KeyCode::Char('5'), true, None, Intent::WindowMoveToWorkspace5, "移动容器到工作区 5", 3),
+    wdef(KeyCode::Char('6'), true, None, Intent::WindowMoveToWorkspace6, "移动容器到工作区 6", 3),
+    wdef(KeyCode::Char('7'), true, None, Intent::WindowMoveToWorkspace7, "移动容器到工作区 7", 3),
+    wdef(KeyCode::Char('8'), true, None, Intent::WindowMoveToWorkspace8, "移动容器到工作区 8", 3),
+    wdef(KeyCode::Char('9'), true, None, Intent::WindowMoveToWorkspace9, "移动容器到工作区 9", 3),
+    wdef(KeyCode::Char('v'), false, Some((KeyCode::Char('v'), true)), Intent::WindowSplitVertical, "左右分屏", 2),
+    wdef(KeyCode::Char('b'), false, Some((KeyCode::Char('b'), true)), Intent::WindowSplitHorizontal, "上下分屏", 2),
+    wdef(KeyCode::Char('e'), false, None, Intent::WindowToggleSplit, "切换分割方向", 3),
+    wdef(KeyCode::Char('w'), false, None, Intent::WindowLayoutTabbed, "Tab 布局", 3),
+    wdef(KeyCode::Char('s'), false, None, Intent::WindowLayoutStacked, "堆叠布局", 3),
+    wdef(KeyCode::Char(' '), true, None, Intent::WindowLayoutSplit, "切回分割布局", 3),
+    wdef(KeyCode::Char('f'), false, None, Intent::WindowToggleFullscreen, "最大化/全屏", 2),
+    wdef(KeyCode::Char('r'), false, None, Intent::WindowResizeMode, "调整大小模式", 2),
+    wdef(WC_H, true, None, Intent::WindowMoveLeft, "向左移动/交换", 3),
+    wdef(WC_J, true, None, Intent::WindowMoveDown, "向下移动/交换", 3),
+    wdef(WC_K, true, None, Intent::WindowMoveUp, "向上移动/交换", 3),
+    wdef(WC_L, true, None, Intent::WindowMoveRight, "向右移动/交换", 3),
+    wdef(KeyCode::Char('0'), false, None, Intent::WindowBalance, "平衡布局", 3),
+    wdef(KeyCode::Char('a'), false, None, Intent::WindowFocusParent, "聚焦父容器", 3),
+    wdef(
+        KeyCode::Char('q'),
+        true,
+        Some((KeyCode::Char('x'), true)),
+        Intent::WindowClosePane,
+        "关闭当前窗格",
+        1,
+    ),
+    wdef(KeyCode::Char('n'), false, None, Intent::WindowNewTab, "新建 Tab", 1),
+    wdef(KeyCode::Char('n'), true, None, Intent::WindowRenameWorkspace, "重命名工作区", 3),
+];
+
+fn window_code_label(code: KeyCode) -> String {
+    match code {
+        KeyCode::Char(c) => c.to_string(),
+        other => crate::keybind::KeySpec::plain(other).label(),
+    }
+}
+
+fn window_display(window_mod: WindowMod, code: KeyCode, shift: bool) -> String {
+    let mut out = window_mod.label().to_string();
+    if shift {
+        out.push_str("+Shift");
+    }
+    out.push('+');
+    out.push_str(&window_code_label(code));
+    out
+}
+
+fn window_specs(window_mod: WindowMod, def: &WindowBindingDef) -> (Vec<KeySpec>, String) {
+    let mut mods = window_mod.modifiers();
+    if def.shift {
+        mods |= KeyModifiers::SHIFT;
+    }
+    let mut specs = vec![KeySpec { code: def.code, modifiers: mods }];
+    if let Some((alias, alias_shift)) = def.alias {
+        let mut am = window_mod.modifiers();
+        if alias_shift {
+            am |= KeyModifiers::SHIFT;
+        }
+        specs.push(KeySpec { code: alias, modifiers: am });
+    }
+    (specs, window_display(window_mod, def.code, def.shift))
+}
+
+/// 解析当前生效窗口 Mod 下的全部窗口绑定（应用 `[keybindings]` 覆盖）。
+pub fn window_bindings(window_mod: WindowMod, overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
+    WINDOW_BINDINGS
+        .iter()
+        .map(|def| {
+            let id = def.intent.intent_id();
+            let override_chord = id.and_then(|id| overrides.get(&id).copied());
+            let (keys, display) = match override_chord {
+                Some(chord) => (vec![chord.to_spec()], chord.display()),
+                None => window_specs(window_mod, def),
+            };
+            ResolvedBinding {
+                intent: def.intent,
+                intent_id: id,
+                keys,
+                display,
+                label: def.label.to_string(),
+                shown: always,
+                enabled: always,
+                priority: def.priority,
+                hidden: false,
+            }
+        })
+        .collect()
+}
+
+/// 查找命中的窗口 Mod 动作（优先于命令/SFTP/侧栏单键）。
+pub fn window_intent_for_key(
+    key: &KeyEvent,
+    window_mod: WindowMod,
+    overrides: &KeyOverrides,
+) -> Option<Intent> {
+    window_bindings(window_mod, overrides)
+        .into_iter()
+        .find(|binding| binding.matches(key))
+        .map(|binding| binding.intent)
+}
+
+/// 检测窗口层按键冲突（覆盖与默认/另一覆盖撞键）。
+pub fn find_window_conflicts(window_mod: WindowMod, overrides: &KeyOverrides) -> Vec<KeyConflict> {
+    let entries = WINDOW_BINDINGS
+        .iter()
+        .map(|def| {
+            let id = def.intent.intent_id();
+            let override_chord = id.and_then(|id| overrides.get(&id).copied());
+            let (specs, is_override) = match override_chord {
+                Some(chord) => (vec![chord.to_spec()], true),
+                None => (window_specs(window_mod, def).0, false),
+            };
+            (def, id, specs, is_override)
+        })
+        .collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for i in 0..entries.len() {
+        for j in (i + 1)..entries.len() {
+            let (ad, aid, aspecs, aov) = &entries[i];
+            let (bd, bid, bspecs, bov) = &entries[j];
+            if !aov && !bov {
+                continue;
+            }
+            if ad.intent == bd.intent {
+                continue;
+            }
+            let hit = aspecs.iter().any(|a| bspecs.iter().any(|b| specs_conflict(a, b)));
+            if !hit {
+                continue;
+            }
+            let (_ov_def, ov_id, ov_specs, other_def, other_id, other_ov) = if *aov {
+                (ad, *aid, aspecs, bd, *bid, *bov)
+            } else {
+                (bd, *bid, bspecs, ad, *aid, *aov)
+            };
+            let Some(intent) = ov_id else { continue };
+            let key_display = ov_specs.first().map(|s| s.label()).unwrap_or_default();
+            let message = if other_ov {
+                format!(
+                    "窗口按键冲突（{}）：{} 覆盖为 {} 与 {} 冲突",
+                    window_mod.label(),
+                    intent.as_str(),
+                    key_display,
+                    other_id.map(|i| i.as_str()).unwrap_or("其它覆盖")
+                )
+            } else {
+                format!(
+                    "窗口按键冲突（{}）：{} 覆盖为 {} 与默认绑定 {}（{}）冲突",
+                    window_mod.label(),
+                    intent.as_str(),
+                    key_display,
+                    other_def.label,
+                    other_id.map(|i| i.as_str()).unwrap_or("")
+                )
+            };
+            out.push(KeyConflict { context: Context::WindowMod, intent, other_intent: other_id, message });
+        }
+    }
+    out
 }
 
 /// 同上下文内按键冲突描述。
@@ -578,6 +1045,14 @@ pub fn validate_overrides(overrides: &KeyOverrides) -> Vec<KeyConflict> {
     let mut seen = HashSet::new();
     for ctx in [Context::CommandTerminal, Context::CommandSidebar, Context::CommandSftp] {
         for conflict in find_binding_conflicts(ctx, overrides) {
+            let key = format!("{:?}|{:?}|{:?}", conflict.context, conflict.intent, conflict.other_intent);
+            if seen.insert(key) {
+                out.push(conflict);
+            }
+        }
+    }
+    for wm in [WindowMod::Alt, WindowMod::Super, WindowMod::CtrlAlt, WindowMod::CtrlShift] {
+        for conflict in find_window_conflicts(wm, overrides) {
             let key = format!("{:?}|{:?}|{:?}", conflict.context, conflict.intent, conflict.other_intent);
             if seen.insert(key) {
                 out.push(conflict);
@@ -1403,6 +1878,7 @@ pub fn bindings_for(ctx: Context) -> Vec<&'static Binding> {
         Context::ModalForwardHost => MODAL_FORWARD_HOST.iter().collect(),
         Context::ModalOverwrite => MODAL_OVERWRITE.iter().collect(),
         Context::ModalLocalBrowser => MODAL_LOCAL_BROWSER.iter().collect(),
+        Context::WindowMod => Vec::new(),
     }
 }
 
@@ -1948,7 +2424,7 @@ mod tests {
             assert!(names.insert(id.as_str()), "重复 intent 名：{}", id.as_str());
             assert_eq!(IntentId::parse(id.as_str()), Some(*id));
             assert!(
-                id.as_str().chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                id.as_str().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
                 "intent 名应为 snake_case：{}",
                 id.as_str()
             );
@@ -2096,7 +2572,7 @@ mod tests {
 
         // 非法键名（带修饰键）。
         let mut raw = BTreeMap::new();
-        raw.insert("help".to_string(), "ctrl+q".to_string());
+        raw.insert("help".to_string(), "hyper+q".to_string());
         let (ov, errs) = parse_keybindings(&raw);
         assert!(ov.is_empty() && errs.len() == 1);
         assert!(errs[0].contains("help") && errs[0].contains("无效"), "{errs:?}");
@@ -2131,11 +2607,76 @@ mod tests {
 
         // 其余合法条目继续生效：一个非法条目不影响另一个。
         let mut raw = BTreeMap::new();
-        raw.insert("help".to_string(), "ctrl+q".to_string());
+        raw.insert("help".to_string(), "hyper+q".to_string());
         raw.insert("quit".to_string(), "z".to_string());
         let (ov, errs) = parse_keybindings(&raw);
         assert_eq!(ov.len(), 1);
         assert_eq!(ov.get(&IntentId::Quit), Some(&KeyChord::parse("z").unwrap()));
         assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn window_mod_auto_is_conservative_and_explicit_values_work() {
+        assert_eq!(effective_window_mod("auto", false), WindowMod::Alt);
+        assert_eq!(effective_window_mod("auto", true), WindowMod::Super);
+        assert_eq!(effective_window_mod("super", false), WindowMod::Super);
+        assert_eq!(effective_window_mod("alt", true), WindowMod::Alt);
+        assert_eq!(effective_window_mod("ctrl+alt", false), WindowMod::CtrlAlt);
+        assert_eq!(effective_window_mod("ctrl+shift", false), WindowMod::CtrlShift);
+        assert_eq!(WindowMod::CtrlAlt.modifiers(), KeyModifiers::CONTROL | KeyModifiers::ALT);
+    }
+
+    #[test]
+    fn window_bindings_cover_required_keys_and_override_with_full_modifiers() {
+        let empty = KeyOverrides::new();
+        let alt = window_bindings(WindowMod::Alt, &empty);
+        assert!(alt.iter().any(|b| b.intent == Intent::WindowFocusLeft
+            && b.matches(&ev(KeyCode::Char('h'), KeyModifiers::ALT))));
+        assert!(alt.iter().any(|b| b.intent == Intent::WindowSplitVertical
+            && b.matches(&ev(KeyCode::Char('v'), KeyModifiers::ALT))
+            && b.matches(&ev(KeyCode::Char('V'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
+        assert!(alt.iter().any(|b| b.intent == Intent::WindowClosePane
+            && b.matches(&ev(KeyCode::Char('q'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
+        assert!(!alt.iter().any(|b| b.intent == Intent::WindowClosePane
+            && b.matches(&ev(KeyCode::Char('c'), KeyModifiers::ALT))));
+        assert_eq!(
+            window_intent_for_key(&ev(KeyCode::Char('1'), KeyModifiers::ALT), WindowMod::Alt, &empty),
+            Some(Intent::WindowWorkspace1)
+        );
+        assert_eq!(
+            window_intent_for_key(&ev(KeyCode::Char('1'), KeyModifiers::ALT | KeyModifiers::SHIFT), WindowMod::Alt, &empty),
+            Some(Intent::WindowMoveToWorkspace1)
+        );
+        // 显式 Super 模式下 split 主键仍可由优先级让给粘贴，但 Shift 别名存在。
+        let sup = window_bindings(WindowMod::Super, &empty);
+        assert!(sup.iter().any(|b| b.intent == Intent::WindowSplitVertical
+            && b.matches(&ev(KeyCode::Char('V'), KeyModifiers::SUPER | KeyModifiers::SHIFT))));
+        assert!(sup.iter().any(|b| b.intent == Intent::WindowLayoutSplit
+            && b.matches(&ev(KeyCode::Char(' '), KeyModifiers::SUPER | KeyModifiers::SHIFT))));
+
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::WindowFocusLeft, KeyChord::parse("ctrl+alt+h").unwrap());
+        let resolved = window_bindings(WindowMod::Alt, &ov);
+        let b = resolved.iter().find(|b| b.intent == Intent::WindowFocusLeft).unwrap();
+        assert_eq!(b.keys, vec![KeySpec::parse("ctrl+alt+h").unwrap()]);
+        assert!(b.display.contains("Ctrl+Alt+H") || b.display.contains("Ctrl+Alt+h"));
+        assert_eq!(
+            window_intent_for_key(&ev(KeyCode::Char('h'), KeyModifiers::CONTROL | KeyModifiers::ALT), WindowMod::Alt, &ov),
+            Some(Intent::WindowFocusLeft)
+        );
+    }
+
+    #[test]
+    fn window_override_conflicts_are_reported() {
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::WindowFocusLeft, KeyChord::parse("alt+j").unwrap());
+        let conflicts = validate_overrides(&ov);
+        assert!(conflicts.iter().any(|c| c.context == Context::WindowMod && c.intent == IntentId::WindowFocusLeft), "{conflicts:?}");
+        let mut raw = BTreeMap::new();
+        raw.insert("focus_left".to_string(), "super+alt+j".to_string());
+        raw.insert("focus_right".to_string(), "super+alt+j".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert_eq!(ov.len(), 1, "后一个冲突覆盖应被拒绝");
+        assert!(errs.iter().any(|e| e.contains("冲突")), "{errs:?}");
     }
 }

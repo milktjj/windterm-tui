@@ -147,16 +147,11 @@ impl ForwardsFile {
 
     /// 原子写入 TOML 文件（权限 0600）。
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
-        }
         let text = toml::to_string_pretty(self).context("序列化转发规则失败")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("写入临时转发规则失败: {}", tmp.display()))?;
-        crate::config::set_secure_permissions(&tmp)?;
-        std::fs::rename(&tmp, path).with_context(|| format!("保存转发规则失败: {}", path.display()))?;
-        Ok(())
+        crate::fsutil::with_parent_write_lock(path, || {
+            crate::fsutil::atomic_write_private(path, text.as_bytes())
+        })
+        .with_context(|| format!("保存转发规则失败: {}", path.display()))
     }
 
     /// 校验单条规则（不含唯一性）。
