@@ -13,7 +13,7 @@
 | 批次 5 | 持久化 | ✅ 完成 | `src/persist.rs` 版本化 `workspace.json`/损坏 `.bak`、直接恢复 Disconnected 占位、缺失主机替换、Enter/R/双击连接、cwd/SFTP/转发恢复、纯文本 scrollback、500ms 防抖 + 退出/SIGINT/SIGTERM 保存、单实例写锁 |
 | 批次 6 | 收尾回归与文档 | ✅ 完成 | README 5 分钟速查/配置/远端颜色；`docs/TEST_REPORT.md` §21；本状态表；`docs/MACOS_TEST_CHECKLIST.md` §11 真终端 Mod 矩阵；`.tmp/` 清理；本地 commit（不 push） |
 
-**v0.6 自动验收**：`cargo test` **634 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release`、`python3 scripts/pty_smoke.py --binary target/release/wtui` 全通过。详细差异与未覆盖项见 `docs/TEST_REPORT.md` §21.3。
+**v0.6 自动验收**：`cargo test` **634 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release` 全通过；`python3 scripts/pty_smoke.py --binary target/release/wtui` 连续 3 次全通过（PTY 子进程 kill 后 waitpid 回收并确认 `.lock` 释放）。详细差异与未覆盖项见 `docs/TEST_REPORT.md` §21.3。
 
 ---
 

@@ -1459,9 +1459,9 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
 | 格式检查 | `cargo fmt --check` | ✅ 通过 |
 | 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
-| 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 全部 PASS（临时 sshd；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4） |
+| 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui`（连续 3 次） | ✅ **3/3 全部 PASS**（临时 sshd；每次 PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4） |
 
-> `scripts/pty_smoke.py` 已适配单实例锁：凭据库创建/错误主密码阶段先于长期持有 `.lock` 的主 TUI 进程执行，随后主 TUI 以 `--no-vault` 运行，避免同配置目录双实例冲突。
+> `scripts/pty_smoke.py` 已适配单实例锁：凭据库创建/错误主密码阶段先于长期持有 `.lock` 的主 TUI 进程执行，随后主 TUI 以 `--no-vault` 运行，避免同配置目录双实例冲突。每个 PTY 子进程在终止/退出路径都执行 `SIGKILL`/`killpg` 后阻塞 `waitpid` 回收并关闭 PTY fd，且启动下一实例前用非阻塞 `flock` 确认 `config_root/.lock` 已释放，消除了 SIGKILL 异步释放锁导致的偶发 `写锁冲突` 竞态。
 
 ### 21.2 实现范围与测试覆盖
 

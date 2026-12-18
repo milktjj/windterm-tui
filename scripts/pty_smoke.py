@@ -40,6 +40,80 @@ def log(msg):
     print(f"[pty-smoke] {msg}", flush=True)
 
 
+def stop_pty_process(pid, fd=None, graceful=0.0, kill_group=False):
+    """终止并 waitpid 回收一个 PTY 子进程，确保内核已释放其文件描述符与 flock。"""
+    if pid is None:
+        return
+    reaped = False
+    if graceful > 0:
+        deadline = time.time() + graceful
+        while time.time() < deadline:
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                reaped = True
+                break
+            except InterruptedError:
+                continue
+            if wpid == pid:
+                reaped = True
+                break
+            time.sleep(0.02)
+    if not reaped:
+        try:
+            if kill_group:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+        # SIGKILL 是异步的；必须 waitpid 回收后再允许启动下一实例。
+        while True:
+            try:
+                wpid, _ = os.waitpid(pid, 0)
+                if wpid == pid:
+                    break
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                break
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def wait_for_config_lock_free(root, timeout=3.0):
+    """确认 config_root/.lock 未被旧实例持有（避免 SIGKILL 后启动竞态）。"""
+    lock_path = os.path.join(root, ".lock")
+    if not os.path.exists(lock_path):
+        return True
+    import fcntl
+
+    deadline = time.time() + timeout
+    while True:
+        fd = None
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if time.time() >= deadline:
+                    return False
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return True
+        finally:
+            if fd is not None:
+                os.close(fd)
+        time.sleep(0.02)
+
+
 def free_port():
     import socket
 
@@ -90,58 +164,67 @@ def vault_phase(binary, tmp):
                     return
                 out.extend(d)
 
-    # 第一次：创建凭据库
-    pid, fd = spawn()
-    out = bytearray()
-    pump(fd, 1.5, out)
-    if "主密码" not in strip_ansi(bytes(out)):
-        log("失败：没有出现主密码提示")
-        return False
-    os.write(fd, b"smoke-master-pass\r")
-    pump(fd, 2.0, out)
-    if not os.path.exists(vault_file):
-        log("失败：凭据库文件没有被创建")
-        return False
-    mode = os.stat(vault_file).st_mode & 0o777
-    if mode != 0o600:
-        log(f"失败：凭据库权限应为 0600，实际 {oct(mode)}")
-        return False
-    with open(vault_file, "rb") as f:
-        if b"smoke-master-pass" in f.read():
-            log("失败：凭据库文件里出现了明文主密码")
+    current = None
+    try:
+        # 第一次：创建凭据库
+        pid, fd = spawn()
+        current = (pid, fd)
+        out = bytearray()
+        pump(fd, 1.5, out)
+        if "主密码" not in strip_ansi(bytes(out)):
+            log("失败：没有出现主密码提示")
             return False
-    log("PASS-0a 凭据库已创建（0600，文件内无明文主密码）")
-    time.sleep(0.2)
-    os.write(fd, b"q")
-    pump(fd, 0.8, out)
-    try:
-        os.kill(pid, 9)
-    except Exception:
-        pass
+        os.write(fd, b"smoke-master-pass\r")
+        pump(fd, 2.0, out)
+        if not os.path.exists(vault_file):
+            log("失败：凭据库文件没有被创建")
+            return False
+        mode = os.stat(vault_file).st_mode & 0o777
+        if mode != 0o600:
+            log(f"失败：凭据库权限应为 0600，实际 {oct(mode)}")
+            return False
+        with open(vault_file, "rb") as f:
+            if b"smoke-master-pass" in f.read():
+                log("失败：凭据库文件里出现了明文主密码")
+                return False
+        log("PASS-0a 凭据库已创建（0600，文件内无明文主密码）")
+        time.sleep(0.2)
+        os.write(fd, b"q")
+        pump(fd, 0.8, out)
+        stop_pty_process(pid, fd, graceful=0.5)
+        current = None
+        if not wait_for_config_lock_free(tmp):
+            log("失败：凭据库实例退出后配置目录写锁仍未释放")
+            return False
 
-    # 第二次：错误主密码应被拒绝
-    pid, fd = spawn()
-    out = bytearray()
-    pump(fd, 1.5, out)
-    if "主密码" not in strip_ansi(bytes(out)):
-        log("失败：解锁时没有出现主密码提示")
-        return False
-    os.write(fd, b"wrong-master\r")
-    pump(fd, 1.5, out)
-    if "主密码错误" not in strip_ansi(bytes(out)):
-        log("失败：错误主密码没有给出明确提示")
-        return False
-    log("PASS-0b 错误主密码被明确拒绝")
-    os.write(fd, b"smoke-master-pass\r")
-    pump(fd, 1.5, out)
-    time.sleep(0.2)
-    os.write(fd, b"q")
-    pump(fd, 0.8, out)
-    try:
-        os.kill(pid, 9)
-    except Exception:
-        pass
-    return True
+        # 第二次：错误主密码应被拒绝
+        pid, fd = spawn()
+        current = (pid, fd)
+        out = bytearray()
+        pump(fd, 1.5, out)
+        if "主密码" not in strip_ansi(bytes(out)):
+            log("失败：解锁时没有出现主密码提示")
+            return False
+        os.write(fd, b"wrong-master\r")
+        pump(fd, 1.5, out)
+        if "主密码错误" not in strip_ansi(bytes(out)):
+            log("失败：错误主密码没有给出明确提示")
+            return False
+        log("PASS-0b 错误主密码被明确拒绝")
+        os.write(fd, b"smoke-master-pass\r")
+        pump(fd, 1.5, out)
+        time.sleep(0.2)
+        os.write(fd, b"q")
+        pump(fd, 0.8, out)
+        stop_pty_process(pid, fd, graceful=0.5)
+        current = None
+        if not wait_for_config_lock_free(tmp):
+            log("失败：解锁实例退出后配置目录写锁仍未释放")
+            return False
+        return True
+    finally:
+        if current is not None:
+            stop_pty_process(current[0], current[1])
 
 
 def main():
@@ -163,20 +246,27 @@ def main():
     child = None
 
     def cleanup():
+        nonlocal child
         if child is not None:
-            try:
-                os.killpg(os.getpgid(child), signal.SIGKILL)
-            except Exception:
-                pass
-        if sshd_proc is not None:
+            pid = child
+            child = None
+            stop_pty_process(pid, kill_group=True)
+            wait_for_config_lock_free(tmp, timeout=1.0)
+        if sshd_proc is not None and sshd_proc.poll() is None:
             try:
                 sshd_proc.terminate()
                 sshd_proc.wait(timeout=5)
             except Exception:
                 try:
                     sshd_proc.kill()
+                    sshd_proc.wait(timeout=2)
                 except Exception:
                     pass
+        elif sshd_proc is not None:
+            try:
+                sshd_proc.wait(timeout=1)
+            except Exception:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
     atexit.register(cleanup)
@@ -251,7 +341,7 @@ def main():
 
     # 单实例锁要求同一 config_root 同时只能有一个 GUI 进程，因此先跑凭据库阶段，
     # 再启动持有长期写锁的主 TUI 进程。
-    if not vault_phase(binary, tmp):
+    if not vault_phase(binary, tmp) or not wait_for_config_lock_free(tmp):
         return 1
 
     # ---- 3. PTY 启动 ----
