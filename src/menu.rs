@@ -32,6 +32,20 @@ pub enum MenuCommand {
     Reconnect,
     Disconnect,
     CloseSession,
+    ClosePane,
+    CloseTab,
+    SplitVertical,
+    SplitHorizontal,
+    ToggleSplit,
+    LayoutTabbed,
+    LayoutStacked,
+    ToggleFullscreen,
+    FocusParent,
+    Balance,
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
     Quit,
     ManageSnippets,
     // 主机
@@ -40,6 +54,7 @@ pub enum MenuCommand {
     DeleteHost,
     ImportSshConfig,
     ManageCredentials,
+    ManageGroups,
     SetHostPassword,
     SetHostKeyPassphrase,
     ChangeMasterPassword,
@@ -52,6 +67,7 @@ pub enum MenuCommand {
     ToggleSftp,
     CycleFocus,
     SearchScrollback,
+    Settings,
     // 帮助
     ShowHelp,
     ShowAbout,
@@ -88,8 +104,23 @@ const SESSION_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "快捷命令片段…", command: MenuCommand::ManageSnippets },
 ];
 
-const SESSION_CONTEXT_ITEMS: &[MenuItemDef] =
-    &[MenuItemDef { label: "关闭会话", command: MenuCommand::CloseSession }];
+const SESSION_CONTEXT_ITEMS: &[MenuItemDef] = &[
+    MenuItemDef { label: "左右分屏", command: MenuCommand::SplitVertical },
+    MenuItemDef { label: "上下分屏", command: MenuCommand::SplitHorizontal },
+    MenuItemDef { label: "切换分割方向", command: MenuCommand::ToggleSplit },
+    MenuItemDef { label: "Tab 布局", command: MenuCommand::LayoutTabbed },
+    MenuItemDef { label: "堆叠布局", command: MenuCommand::LayoutStacked },
+    MenuItemDef { label: "最大化/全屏", command: MenuCommand::ToggleFullscreen },
+    MenuItemDef { label: "聚焦父容器", command: MenuCommand::FocusParent },
+    MenuItemDef { label: "平衡布局", command: MenuCommand::Balance },
+    MenuItemDef { label: "向左移动/交换", command: MenuCommand::MoveLeft },
+    MenuItemDef { label: "向右移动/交换", command: MenuCommand::MoveRight },
+    MenuItemDef { label: "向上移动/交换", command: MenuCommand::MoveUp },
+    MenuItemDef { label: "向下移动/交换", command: MenuCommand::MoveDown },
+    MenuItemDef { label: "关闭当前 Pane", command: MenuCommand::ClosePane },
+    MenuItemDef { label: "关闭会话", command: MenuCommand::CloseSession },
+    MenuItemDef { label: "关闭 Tab", command: MenuCommand::CloseTab },
+];
 
 const HOST_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "新建", command: MenuCommand::NewHost },
@@ -97,6 +128,7 @@ const HOST_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "删除", command: MenuCommand::DeleteHost },
     MenuItemDef { label: "导入 ~/.ssh/config", command: MenuCommand::ImportSshConfig },
     MenuItemDef { label: "凭证管理…", command: MenuCommand::ManageCredentials },
+    MenuItemDef { label: "分组管理…", command: MenuCommand::ManageGroups },
     MenuItemDef { label: "设置登录密码", command: MenuCommand::SetHostPassword },
     MenuItemDef { label: "设置私钥口令", command: MenuCommand::SetHostKeyPassphrase },
     MenuItemDef { label: "修改主密码…", command: MenuCommand::ChangeMasterPassword },
@@ -109,6 +141,7 @@ const VIEW_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "显示/隐藏 SFTP", command: MenuCommand::ToggleSftp },
     MenuItemDef { label: "切换焦点", command: MenuCommand::CycleFocus },
     MenuItemDef { label: "搜索回滚", command: MenuCommand::SearchScrollback },
+    MenuItemDef { label: "设置…", command: MenuCommand::Settings },
 ];
 
 const HELP_ITEMS: &[MenuItemDef] = &[

@@ -13,6 +13,7 @@
 * **WindTerm 导入（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，兼容 WindTerm 带前缀字段（`session.target`/`session.port`/`session.label`/`session.protocol`、`ssh.user`/`ssh.authType`/`ssh.privateKey` 等），仅导入 `protocol` 为 SSH（大小写不敏感）的会话（显式 Shell/非 SSH 跳过并计数），绝不导入/解密密码或口令；`wtui import windterm <dir-or-file> [--dry-run]` 只写主机、按 host+port+user 去重并输出摘要（含「请绑定 wtui 凭证」提示）。
 * **CLI 非交互模式（R9）**：`wtui hosts list / exec / cp / forward / import windterm`，全局选项 `--config / --vault / --no-vault / --verbose / --password-stdin / --proxy <url>` 可置于子命令前后；明确退出码契约与延迟解锁凭据库。
 * **macOS 手工验证清单（R15）**：见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（macOS 真机待验证，不阻塞 Linux 自动验收）。
+* **v0.6 平铺工作区与体验增强**：i3 风格 1–9 工作区、二元 Split/Tabbed/Stacked 树、方向性焦点、鼠标拖分割线、`Mod` 窗口键层（auto 无法确认时安全回退 Alt）、主机分组管理与三态颜色块、6 套主题与设置面板、`?` 一页速查/`H` 长手册、`TERM/COLORTERM/color_mode`、`credential_refs` 多凭证配对与登录解析、主密码复核查看明文、认证失败 `p` 恢复与 `R` 重试、`workspace.json` 直接恢复待连接占位及可选纯文本回滚保存；权威规格见 [`docs/WORKSPACE_REQUIREMENTS.md`](docs/WORKSPACE_REQUIREMENTS.md)。
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -33,6 +34,76 @@
 
 顶部还有一条可点击的**菜单条**（会话 / 主机 / 视图 / 帮助 / 转发），主机和 SFTP 行支持**右键上下文菜单**，
 所有主要弹窗都提供**可点击按钮 / 列表行**；长列表使用统一的滚动窗口并显示位置/总数。
+
+---
+
+## 0. 5 分钟速查（v0.6）
+
+**首次使用**
+
+1. `cargo build --release`，运行 `target/release/wtui`（或 `wtui --config /tmp/wtui/config.toml` 使用隔离配置）。
+2. 右侧主机列表：`a` 新建主机、`e` 编辑、`d` 删除、`Enter`/双击连接；`p` 设置登录凭证（0 配对新建、1 配对数直接编辑、多配对选择）。
+3. `C` 打开凭证管理（`p` 重新验证主密码后查看/隐藏明文，60 秒无输入自动掩码）；`b` 开关侧栏，`s` 开关 SFTP。
+
+**命令模式（默认；按键不发给远端）**
+
+| 键 | 作用 |
+| --- | --- |
+| `?` / `H` / `F1` | `?` 一屏速查；`H`/`F1` 打开可滚动完整手册（`/` 搜索、`n` 下一处） |
+| `,` | 设置面板（主题/侧栏/SFTP/终端/色彩/恢复/自动重连/Mod/排序等；每项标注生效时机） |
+| `n` / `1-9` / `[` `]` / `w` | 新 Tab（主机选择器）/ 切当前工作区第 N 个 Tab / 循环 / 关闭当前 Tab |
+| `i` / `Esc` | 进入终端模式 / 返回命令模式；命令模式再按 `Esc` 发送原始 ESC `0x1b` |
+| `Tab` / `Shift+Tab` / `h` `l` | 方向/循环切换终端、侧栏、SFTP 焦点 |
+| `f` / `o` / `S` | 搜索回滚 / 打开视口 URL / 快捷命令片段 |
+| `R` / `X` / `q` | 重连 / 断开 / 退出（有活动会话先确认） |
+| `/`（侧栏/SFTP） | 过滤列表（`group:`、`tag:`、`is:fav` 等前缀可组合） |
+
+**窗口 Mod 层（默认 `window_mod_key = "auto"`；无法确认 Super 时回退 `Alt`）**
+
+| 键 | 作用 |
+| --- | --- |
+| `Mod+h/j/k/l` | 按几何方向聚焦可见 Pane/侧栏/SFTP |
+| `Mod+1..9` / `Mod+Shift+1..9` | 切换工作区 / 把当前 Pane 移到目标工作区（空工作区不自动回收） |
+| `Mod+v` / `Mod+b` | 左右 / 上下分屏（Super 下与 Cmd+V 冲突时自动让位粘贴，使用 `Mod+Shift+v/b`） |
+| `Mod+e` / `Mod+w` / `Mod+s` / `Mod+Shift+space` | 切换分割方向 / Tabbed / Stacked / 切回 Split |
+| `Mod+f` / `Mod+r` / `Mod+0` / `Mod+a` | 最大化 / resize 模式（5% 步进，10–90%）/ 平衡 / 聚焦父容器 |
+| `Mod+Shift+h/j/k/l` | 移动/交换 Pane |
+| `Mod+Shift+q` 或 `Mod+Shift+x` | 关闭当前 Pane（多 Pane 容器先确认；不用 `Mod+c`） |
+| `Mod+n` / `Mod+Shift+n` | 新 Tab / 重命名当前工作区 |
+
+优先级固定为：**复制粘贴（`Ctrl+Shift+C/V`、`Cmd+C/V`） > 窗口 Mod > 命令/SFTP/侧栏单键 > 终端输入**。`window_mod_in_terminal` 默认 `false`（终端模式把 Alt/Ctrl 等原样发给远端），可在设置中设为 `true` 拦截；状态栏始终显示当前模式与生效 Mod。
+
+**分组、颜色与主题**
+
+* 主机编辑器 `分组` 字段选择已有组/新建组/管理分组/不分组；`颜色` 字段支持「跟随分组 / 无颜色 / 10 色调色板 / 自定义 `#RRGGBB`」。
+* 侧栏默认 `sidebar_group_mode = "grouped"`：组标题显示色块+名称+数量（不显示折叠箭头），未分组最后；`flat` 回到平铺。组内仍保持收藏置顶和 `host_sort`。
+* 有效色优先级：主机具体色 > 主机显式 `none` > 组色 > 无。主题/`color_mode` 不影响主机/组色块；自定义色按外层终端真彩能力降级。
+* 设置面板主题：`default`（保持原外观）、`midnight`、`solarized-dark`、`gruvbox-dark`、`high-contrast`、`light`。
+
+**工作区恢复与回滚文本**
+
+* 启动时默认 `restore_workspace = "layout"` 直接恢复 `<config_root>/workspace.json`（0600 原子写）；所有 Pane 恢复为**待连接占位**，不自动建 SSH 会话。按 `Enter`/`R`/双击连接原主机；找不到主机显示「未找到主机」，按 `Enter`/双击选择新主机替换 `host_id`。
+* `restore_auto_connect = false` 默认关闭；设为 `true` 仅对无显式口令引用的公钥主机自动连接，密码类仍由用户触发。
+* `persist_scrollback_lines = 0` 默认关闭；设为 N 会把每个 Pane 最后 N 行纯文本保存到 `<config_root>/scrollback/<pane-id>.txt`（0600，目录 0700），恢复为只读历史块，连接后清除。回滚文本可能含敏感输出，请谨慎开启。
+* 结构变化约 500ms 防抖保存；正常退出和 SIGINT/SIGTERM 立即保存。损坏的 `workspace.json` 会备份为 `workspace.json.bak`（0600）后从空白开始。
+
+**远端颜色（与 TUI 主题独立）**
+
+`config.toml` 的 `[general]`：
+
+```toml
+theme = "default"                 # TUI chrome 主题，不影响远端 ANSI 或主机色块
+term = "xterm-256color"           # 新会话收到的 TERM
+color_mode = "auto"               # auto|truecolor|256|off，仅控制远端 PTY 输出
+persist_scrollback_lines = 0
+restore_workspace = "layout"      # layout|off
+restore_auto_connect = false
+window_mod_key = "auto"           # auto|super|alt|ctrl+alt|ctrl+shift
+window_mod_in_terminal = false
+sidebar_group_mode = "grouped"    # grouped|flat
+```
+
+`auto`/`truecolor` 会向远端 PTY 发送 `COLORTERM=truecolor`（若服务器拒绝 `set_env` 不阻塞登录），`256`/`off` 不发送；彩色 `ls`/git 提示符仍由远端 shell 配置（如 `LS_COLORS`、`git config color.ui auto`）决定。
 
 ---
 
@@ -213,6 +284,20 @@ host_sort = "manual"
 # >0 时任意键/鼠标/文本输入刷新计时；超时清空内存凭据库与 SessionCreds 并要求输入主密码解锁。
 vault_auto_lock_secs = 0
 
+# v0.6 外观/色彩/恢复/Mod（都由设置面板 , 维护并原子写回）：
+theme = "default"                 # default|midnight|solarized-dark|gruvbox-dark|high-contrast|light
+key_bar = true
+workspace_bar = true
+sidebar_group_mode = "grouped"    # grouped（默认，组标题）| flat（旧平铺）
+sftp_visible = false
+term = "xterm-256color"
+color_mode = "auto"               # auto|truecolor|256|off（仅远端 PTY，新会话生效）
+persist_scrollback_lines = 0      # 纯文本回滚保存行数；0 关闭
+restore_workspace = "layout"      # layout（默认直接恢复）| off
+restore_auto_connect = false
+window_mod_key = "auto"           # auto|super|alt|ctrl+alt|ctrl+shift
+window_mod_in_terminal = false
+
 # 全局默认 SSH 代理（仅影响直接拨号的那一跳；不含 userinfo；支持 http:// / socks5:// / socks5h://）。
 # 优先级：主机 proxy_url > general.ssh_proxy > 直连。ProxyJump 场景下仅跳板机使用代理，目标 proxy_url 被忽略并提示。
 ssh_proxy = ""
@@ -230,7 +315,8 @@ port = 22
 username = "root"
 auth = "key_or_password"          # password | key | key_or_password
 private_key_path = "~/.ssh/id_ed25519"
-credential_ref = "cred-prod"      # 凭据库中的命名凭证 id（旧配置里可以是 host id 旧条目）
+credential_refs = ["cred-prod"]   # v0.6 权威多配对列表（有序去重；清空写 []；保存不再写旧 credential_ref）
+# legacy credential_ref 仍可一次性读取迁移；若 credential_refs 已存在（含 []）则以新字段为准
 # key_passphrase_ref = "alpha"    # 旧式私钥口令引用仍兼容；新模型可把 key_passphrase 放进凭证
 note = "生产机"
 # 跳板机（指向另一台主机配置的 id；单跳，不能自引用/循环/嵌套；填写后可经跳板机 direct-tcpip 连接）
@@ -239,10 +325,15 @@ note = "生产机"
 # proxy_url = "socks5h://127.0.0.1:1080"
 # 代理认证命名凭证 id（优先于 general.ssh_proxy_auth_ref；纳入凭证引用计数与删除阻止）
 # proxy_auth_ref = "proxy-cred"
-# 分组 / 标签 / 收藏（R13）：分组与标签显示在侧栏并参与过滤；收藏主机置顶显示（★）
+# 分组 / 颜色 / 标签 / 收藏：颜色三态：省略=跟随组，none=显式无色，具体值=主机自定义色
 group = "生产"
+# color = "red"                    # 也可为 none / #RRGGBB（大写规范化）
 tags = ["web", "linux"]
 favorite = true
+
+# 组配置（无颜色省略 color；组名 trim 后大小写不敏感唯一）
+[groups."生产"]
+color = "red"
 
 # 自定义命令模式按键（R8）：稳定英文 intent 名 = 键名；省略使用默认绑定。
 # 仅可覆盖命令模式 IntentId（完整列表见 4.9），非法/未知/冲突条目会被忽略并在状态栏提示中文错误。
@@ -1136,9 +1227,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 窗口尺寸变化后需要一帧才同步到远端（最多 60 ms）。
 * 状态栏临时消息会自动过期（Info/Success 约 4 秒、Error 约 8 秒），过期后只保留固定字段与快捷键提示，不保留消息历史；需要复查的长错误请留意或重新触发。
 * `PgUp`/`PgDn`/`Home` 在终端模式下默认被本地回滚占用（见 4.2、4.6）；命令模式终端焦点下 `PgUp`/`PgDn` 会直接发给远端，也可用配置改键或让它们同时发给远端。
-* 自定义按键绑定通过 `config.toml` 的 `[keybindings]` 配置（无图形设置界面），仅可覆盖命令模式 `IntentId::ALL` 列出的 intent（模态/菜单/终端模式不可覆盖）；非法、未知或冲突条目忽略并在状态栏报错，冲突按配置顺序保留先写入者；回滚键组仍独立配置。
+* 自定义按键绑定通过 `config.toml` 的 `[keybindings]` 配置（设置面板不提供按键文本编辑器），可覆盖命令模式 `IntentId::ALL` 列出的 intent 与窗口 Mod intent（模态/菜单/终端模式单键不可覆盖）；非法、未知或冲突条目忽略并在状态栏报错，冲突按配置顺序保留先写入者；回滚键组仍独立配置。
 * 快捷片段仅支持纯文本（编辑器为单行输入，不通过界面插入换行；配置文件中可含换行但不得含 NUL），不经过 shell/变量展开；发送只针对当前活动且 Connected 的会话，无会话时仅提示；片段保存在 `config.toml`，批量导入/导出随配置包整体替换。
-* 主机侧栏排序仅支持 `manual` / `name` / `recent` 且只能通过 `config.toml` 的 `general.host_sort` 设置（无菜单/快捷键切换）；收藏始终置顶，分组不折叠也不作为排序键；标签按逗号分隔、精确去重（区分大小写）；过滤前缀为精确匹配（`group:`/`tag:`）或仅 `is:fav`，非前缀整串子串匹配使用有效用户名（绑定凭证用户名优先，否则 `host.username`）与名称/地址/备注/分组/标签。
+* 主机侧栏排序支持 `manual` / `name` / `recent`，可通过设置面板或 `config.toml` 的 `general.host_sort` 修改；收藏始终置顶，分组侧栏按组名不区分大小写排序（未分组最后），组内保持收藏置顶与 host_sort，不实现折叠；标签按逗号分隔、精确去重（区分大小写）；过滤前缀为精确匹配（`group:`/`tag:`）或仅 `is:fav`，非前缀整串子串匹配使用有效用户名（绑定凭证用户名优先，否则 `host.username`）与名称/地址/备注/分组/标签。
 * 空闲自动锁定按主循环 tick 检查（约 60ms 粒度），只在本地清空凭据库内存与 `SessionCreds`，不主动断开已建立的 SSH 会话；锁定模态框不可用 `Esc` 绕过；`--no-vault` 或未启用凭据库时不启用自动锁定；配置值超范围启动报错并回退 0。
 * 导出/导入包仅包含配置、凭据库条目与端口转发规则（不含 `forwards.toml` 之外的运行状态，也不含主机密钥之外的文件）；导入合并时 `[keybindings]`/`[[snippets]]` 整体替换，转发规则仅按 id 合并、无效 host_id 跳过；导入提交需要显式配置路径（无路径时报错），旧文件备份 `.bak` 会被后续操作覆盖；未启用凭据库时不能导出凭据；导入含凭据的包要求本地凭据库已启用且解锁。
 * WindTerm 导入基于公开已知结构的假设（`profiles/*/terminal/user.sessions` 等 JSON 变体、合成夹具验证），已兼容 `session.*`/`ssh.*` 前缀字段（`session.target` 优先）且仅导入 SSH 协议会话（显式 Shell/非 SSH 跳过并计数），**真实 macOS WindTerm 文件仍需 `--dry-run` 复核**；已提供 `wtui import windterm <dir-or-file> [--dry-run]` CLI 子命令（仅导入主机，不导入/解密凭据），TUI 未添加菜单入口；不支持 WindTerm 的加密/凭据数据（一律跳过并计数提示）；同一 host+port+user 去重，新主机 id 形如 `windterm-<纳秒>-<序号>`，不覆盖已有主机。
@@ -1154,7 +1245,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 动态快捷键提示栏受终端宽度限制：≤80 列只显示高优先级项并省略其余，81–120 列隐藏 priority 3 的低优先级项（如 g/G）以容纳 f/o/? 等，仍超出时剩余提示以 `…` 截断；完整键位可随时按 `?` 查看。
 * 滚轮手势合并依赖主循环约 60ms 的 tick：滚轮批次在最后一次滚轮事件后约一个 `wheel_gesture_quiet_ms` 静默窗口（默认 145ms，最多多等一个 tick）应用；`wheel_scroll_lines`/`wheel_gesture_quiet_ms` 超出范围时启动状态栏报中文错误并回退默认值（3 / 145）。响铃仅在状态栏显示提示（1 秒内多次合并显示一次，不发声）；alt screen 中滚轮仍按终端网格显示偏移处理。
 * 列表过滤是不区分大小写的子串匹配（不支持正则 / 模糊匹配）；过滤输入只作用于侧栏主机列表与 SFTP 文件列表，终端焦点按 `/` 只给提示不开启过滤；列表过滤不改变主机 / 文件顺序。
-* 上下文帮助按行滚动，若窗口极窄导致长说明自动折行，滚动位置以折行后的行数计；帮助为只读，且当前打开的菜单 / 模态框不参与上下文帮助生成。
+* 上下文帮助按行滚动，若窗口极窄导致长说明自动折行，滚动位置以折行后的行数计；完整手册支持 `/` 搜索首命中与 `n` 下一处（不循环、无高亮），`?` 速查不启用搜索；当前打开的菜单 / 模态框不参与上下文帮助生成。
+* v0.6 的 `theme`/主机色块/`color_mode` 三者解耦；主机/组自定义 `#RRGGBB` 按外层终端 `COLORTERM`/`TERM` 能力降级，`color_mode` 只控制远端 PTY/输出。`persist_scrollback_lines` 默认 0，开启后回滚纯文本可能含敏感输出，文件权限 0600；`workspace.json` 默认直接恢复占位、不自动连接，`restore_auto_connect` 仅对安全公钥候选自动连接。
+* Mod 键自适应 `auto` 只依据显式能力标记（`WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced`）选择 Super，否则回退 Alt；Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Mod 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工矩阵验证，不阻塞 Linux 自动验收。
 * 退出确认统计 `Pending / Authenticating / Connected / Reconnecting` 记录；`Disconnected` / `Failed` 记录不计入。
 * 回滚搜索仅做**单行内**不区分大小写子串匹配（不支持正则、跨行查询或循环历史搜索）；alt screen 中只扫描当前屏幕；匹配基于网格坐标，新输出继续写入时可能使已有行号位移，重新输入查询词即可刷新。
 * URL 识别仅支持 `http://`、`https://`、`ssh://`、`sftp://`、`mailto:` 这几种 scheme（不识别 `ftp://`、裸域名或 OMARC/OSC 超链接），只在单行内匹配；尾部标点/不配对括号会被清理，URL 内配对的括号保留。Ctrl+左键打开仅在命令模式且未拖动时触发，终端模式/模态框/菜单展开时不触发；`o` 仅处理当前视口（不扫描回滚历史），去重后的多个 URL 通过滚动列表选择。opener 以程序名/路径 + 单个 URL 参数直接启动，不经过 shell；`WTUI_OPENER` 仅作为程序路径（不支持附带参数）；等待上限 2 秒（超时会杀掉子进程），失败回退剪贴板复用现有剪贴板后端（无可用剪贴板时同样报错）；`ssh://`/`sftp://`/`mailto:` 的打开效果取决于本机 opener/桌面环境配置。
@@ -1168,9 +1261,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（567 个：单元 389 + 集成 178；doc 0）
-cargo test --lib              # 库单元测试（373 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
-cargo test --bin wtui         # 主程序单元测试（16 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作与生命周期）
+cargo test                    # 全部测试（634 个：lib 425 + bin 23 + 集成 186；doc 0）
+cargo test --lib              # 库单元测试（425 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI/i3 树/持久化/主题/颜色等）
+cargo test --bin wtui         # 主程序单元测试（23 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作/恢复自动连接/占位 Tab 切换）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
 cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
 cargo test --test keepalive_integration   # 真实 sshd 短保活不误断、超时不误杀凭据等待、加密私钥口令、自动重连流转（4 个）
@@ -1182,7 +1275,7 @@ cargo test --test sftp_workflow       # R5 App 级真实 sshd 工作流：上传
 cargo test --test forward_integration # R4 端口转发 Local/Dynamic/Remote/生命周期集成（6 个）
 cargo test --test forward_ui          # R4 端口转发菜单/管理/编辑/主机选择界面（8 个）
 cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭证/旧 host_id 凭据认证（6 个）
-cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认 + 搜索/响铃/URL + R13/R8/R7 界面 + 终端历史帧间保持回归（58 个）
+cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助搜索/过滤/退出确认 + 搜索/响铃/URL + v0.6 分组色块/设置/主题/占位恢复回归（66 个）
 cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认 + 片段/主机密钥/导出导入点击（40 个）
 cargo test --test r7_integration      # R7 真实 sshd：主机密钥变更确认→信任→known_hosts→重连成功；自动锁定保持活 SSH 会话（2 个）
 cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm（含真实 WindTerm 前缀字段 52→45 与 52→39 重复去重夹具）/exec/cp/forward 与退出码契约（8 个）
@@ -1213,7 +1306,12 @@ src/
   ui.rs          ratatui 绘制（终端 / 侧栏 / SFTP / 动态快捷键提示栏 / 状态栏 / 菜单覆盖层 / 模态框）
   keymap.rs      单一按键绑定表（上下文 / 显示键 / 匹配 / 动作 / 中文提示 / 显示与可用谓词）
   menu.rs        顶部菜单条与右键上下文菜单的菜单定义（命令 / 文案）
-  config.rs      配置（TOML）
+  config.rs      配置（TOML）、凭据配对迁移、分组/颜色、PTY TERM/color_mode
+  fsutil.rs      0600 原子写、0700 目录、配置目录 .lock 单实例写锁
+  workspace.rs   i3 风格工作区树（arena/ContainerId/binary Split/Tabbed/Stacked/PaneId）
+  persist.rs     workspace.json 恢复、损坏备份、纯文本 scrollback、防抖保存
+  theme.rs       6 套 TUI chrome 主题常量
+  color.rs       主机/组颜色解析与外层终端 24-bit/256 降级
   vault.rs       凭据保险库（Argon2id + ChaCha20-Poly1305；改主密码轮换/备份/合并编码）
   export.rs      R7 加密配置导出/导入（WTEX1 容器、合并计划、多文件原子提交与回滚）
   snippet.rs     R8 快捷命令片段模型、校验与 bracketed paste 编码

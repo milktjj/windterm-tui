@@ -40,23 +40,10 @@ impl Orient {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Container {
-    Leaf {
-        pane: PaneId,
-    },
-    Split {
-        orient: Orient,
-        ratio: f32,
-        first: ContainerId,
-        second: ContainerId,
-    },
-    Tabbed {
-        children: Vec<ContainerId>,
-        active: usize,
-    },
-    Stacked {
-        children: Vec<ContainerId>,
-        active: usize,
-    },
+    Leaf { pane: PaneId },
+    Split { orient: Orient, ratio: f32, first: ContainerId, second: ContainerId },
+    Tabbed { children: Vec<ContainerId>, active: usize },
+    Stacked { children: Vec<ContainerId>, active: usize },
 }
 
 /// arena 中的节点及父指针。
@@ -111,6 +98,8 @@ pub enum PanePlacement {
     NewTab,
     /// 对已有窗格分屏。
     Split { target: PaneId, orient: Orient },
+    /// 将主机选择结果绑定到恢复的占位 Pane（不新建 Tab/Pane）。
+    ReplacePlaceholder(PaneId),
 }
 
 /// 布局切换目标。
@@ -296,10 +285,8 @@ impl Workspace {
                     self.replace_container(root, Container::Tabbed { children, active });
                 }
                 Some(old_root) => {
-                    let new_root = self.alloc(
-                        Container::Tabbed { children: vec![root, leaf], active: 1 },
-                        None,
-                    );
+                    let new_root =
+                        self.alloc(Container::Tabbed { children: vec![root, leaf], active: 1 }, None);
                     self.set_parent(root, Some(new_root));
                     self.set_parent(leaf, Some(new_root));
                     let _ = old_root;
@@ -317,12 +304,7 @@ impl Workspace {
     }
 
     /// 在目标叶子位置创建二元分割，并把焦点移到新窗格。
-    pub fn split_pane(
-        &mut self,
-        target: PaneId,
-        pane: PaneRecord,
-        orient: Orient,
-    ) -> Result<PaneId, String> {
+    pub fn split_pane(&mut self, target: PaneId, pane: PaneRecord, orient: Orient) -> Result<PaneId, String> {
         if self.panes.contains_key(&pane.id) {
             return Err(format!("窗格 id 重复：{}", pane.id.0));
         }
@@ -331,15 +313,8 @@ impl Workspace {
         let pid = pane.id;
         self.panes.insert(pid, pane);
         let new_leaf = self.alloc(Container::Leaf { pane: pid }, None);
-        let split = self.alloc(
-            Container::Split {
-                orient,
-                ratio: 0.5,
-                first: old_leaf,
-                second: new_leaf,
-            },
-            old_parent,
-        );
+        let split = self
+            .alloc(Container::Split { orient, ratio: 0.5, first: old_leaf, second: new_leaf }, old_parent);
         self.set_parent(old_leaf, Some(split));
         self.set_parent(new_leaf, Some(split));
         if let Some(parent) = old_parent {
@@ -377,6 +352,7 @@ impl Workspace {
         match placement {
             PanePlacement::NewTab => self.insert_tab(pane),
             PanePlacement::Split { target, orient } => self.split_pane(target, pane, orient),
+            PanePlacement::ReplacePlaceholder(_) => Err("占位 Pane 需通过会话绑定接口连接".to_string()),
         }
     }
 
@@ -459,13 +435,7 @@ impl Workspace {
                 if let Some(pos) = children.iter().position(|c| *c == child) {
                     children.remove(pos);
                 }
-                let active = if children.is_empty() {
-                    0
-                } else if pos_or_active(active, children.len()) {
-                    active.min(children.len() - 1)
-                } else {
-                    active.min(children.len() - 1)
-                };
+                let active = if children.is_empty() { 0 } else { active.min(children.len() - 1) };
                 match children.len() {
                     0 => None,
                     1 => Some(children[0]),
@@ -546,7 +516,10 @@ impl Workspace {
                 let children = match node.container {
                     Container::Split { orient: old, ratio, first, second } => {
                         let _ = orient;
-                        return self.replace_container(id, Container::Split { orient: old.toggled(), ratio, first, second });
+                        return self.replace_container(
+                            id,
+                            Container::Split { orient: old.toggled(), ratio, first, second },
+                        );
                     }
                     Container::Tabbed { children, active } | Container::Stacked { children, active } => {
                         let mut children = children;
@@ -579,10 +552,7 @@ impl Workspace {
                         self.set_parent(tail, Some(nested));
                         tail = nested;
                     }
-                    self.replace_container(
-                        id,
-                        Container::Split { orient, ratio: 0.5, first, second: tail },
-                    );
+                    self.replace_container(id, Container::Split { orient, ratio: 0.5, first, second: tail });
                     self.set_parent(first, Some(id));
                     self.set_parent(tail, Some(id));
                     true
@@ -630,6 +600,10 @@ impl Workspace {
         self.focus
     }
 
+    pub fn first_leaf_or_pane(&self, id: ContainerId) -> Option<PaneId> {
+        self.first_leaf_in(id)
+    }
+
     fn first_leaf_in(&self, id: ContainerId) -> Option<PaneId> {
         let node = self.node(id)?;
         match &node.container {
@@ -639,6 +613,49 @@ impl Workspace {
                 children.get(*active).and_then(|c| self.first_leaf_in(*c))
             }
         }
+    }
+
+    /// 某子树内全部叶子（不区分 active Tab）。
+    pub fn leaves_in(&self, id: ContainerId) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        self.collect_leaves(id, &mut out);
+        out
+    }
+
+    /// 根级 Tab 子节点；根不是 Tabbed/Stacked 时把整个 root 视为单个 Tab。
+    pub fn root_tabs(&self) -> Vec<ContainerId> {
+        let Some(root) = self.root else { return Vec::new() };
+        match self.container(root) {
+            Some(Container::Tabbed { children, .. }) | Some(Container::Stacked { children, .. }) => {
+                children.clone()
+            }
+            Some(_) => vec![root],
+            None => Vec::new(),
+        }
+    }
+
+    /// 根 Tabbed/Stacked 的 active 下标。
+    pub fn root_active_tab(&self) -> Option<usize> {
+        match self.root.and_then(|r| self.container(r)) {
+            Some(Container::Tabbed { active, .. }) | Some(Container::Stacked { active, .. }) => Some(*active),
+            _ => self.root.map(|_| 0),
+        }
+    }
+
+    /// 设置根 Tab active 下标（若根为 Tabbed/Stacked）。
+    pub fn set_root_active_tab(&mut self, index: usize) -> bool {
+        let Some(root) = self.root else { return false };
+        self.set_active(root, index)
+    }
+
+    /// 返回包含指定窗格的根 Tab 下标与子容器 id。
+    pub fn root_tab_for_pane(&self, pane: PaneId) -> Option<(usize, ContainerId)> {
+        for (i, child) in self.root_tabs().into_iter().enumerate() {
+            if self.leaves_in(child).contains(&pane) {
+                return Some((i, child));
+            }
+        }
+        None
     }
 
     /// 当前焦点窗格（容器焦点时取 active 叶子）。
@@ -762,13 +779,12 @@ impl Workspace {
     }
 }
 
-fn pos_or_active(active: usize, len: usize) -> bool {
-    // 保留辅助函数以保证 active 逻辑在删除子节点后仍显式 clamp。
-    active < len
-}
-
 pub fn normalize_ratio(ratio: f32) -> f32 {
-    if !ratio.is_finite() { 0.5 } else { ratio.clamp(0.1, 0.9) }
+    if !ratio.is_finite() {
+        0.5
+    } else {
+        ratio.clamp(0.1, 0.9)
+    }
 }
 
 /// 1..=9 的工作区集合。
@@ -844,13 +860,12 @@ impl WorkspaceSet {
 /// 方向性焦点：按矩形几何寻找主方向最近候选（无候选返回 None）。
 ///
 /// 候选必须在主方向一侧；得分综合主方向间距、垂直投影重叠和垂直中心距离。
-pub fn directional_focus(current: PaneId, dir: Direction, rects: &[(PaneId, Rect)]) -> Option<PaneId> {
-    let cur = rects.iter().find(|(p, _)| *p == current).map(|(_, r)| *r)?;
-    let cx = cur.x as i32 * 2 + cur.width as i32;
-    let cy = cur.y as i32 * 2 + cur.height as i32;
-    let mut best: Option<(i32, PaneId)> = None;
-    for (pid, r) in rects {
-        if *pid == current || r.width == 0 || r.height == 0 {
+pub fn directional_rect(current: Rect, dir: Direction, rects: &[(usize, Rect)]) -> Option<usize> {
+    let cx = current.x as i32 * 2 + current.width as i32;
+    let cy = current.y as i32 * 2 + current.height as i32;
+    let mut best: Option<(i32, usize)> = None;
+    for (id, r) in rects {
+        if r.width == 0 || r.height == 0 || *r == current {
             continue;
         }
         let rx = r.x as i32 * 2 + r.width as i32;
@@ -860,8 +875,8 @@ pub fn directional_focus(current: PaneId, dir: Direction, rects: &[(PaneId, Rect
                 if rx <= cx {
                     continue;
                 }
-                let gap = (r.x as i32 - (cur.x as i32 + cur.width as i32)).max(0);
-                let v_overlap = overlap_len(cur.y, cur.height, r.y, r.height);
+                let gap = (r.x as i32 - (current.x as i32 + current.width as i32)).max(0);
+                let v_overlap = overlap_len(current.y, current.height, r.y, r.height);
                 let orth = (ry - cy).abs();
                 (gap * 8 + (rx - cx).max(1), gap, orth.saturating_sub(v_overlap * 2))
             }
@@ -869,8 +884,8 @@ pub fn directional_focus(current: PaneId, dir: Direction, rects: &[(PaneId, Rect
                 if rx >= cx {
                     continue;
                 }
-                let gap = (cur.x as i32 - (r.x as i32 + r.width as i32)).max(0);
-                let v_overlap = overlap_len(cur.y, cur.height, r.y, r.height);
+                let gap = (current.x as i32 - (r.x as i32 + r.width as i32)).max(0);
+                let v_overlap = overlap_len(current.y, current.height, r.y, r.height);
                 let orth = (ry - cy).abs();
                 (gap * 8 + (cx - rx).max(1), gap, orth.saturating_sub(v_overlap * 2))
             }
@@ -878,8 +893,8 @@ pub fn directional_focus(current: PaneId, dir: Direction, rects: &[(PaneId, Rect
                 if ry <= cy {
                     continue;
                 }
-                let gap = (r.y as i32 - (cur.y as i32 + cur.height as i32)).max(0);
-                let h_overlap = overlap_len(cur.x, cur.width, r.x, r.width);
+                let gap = (r.y as i32 - (current.y as i32 + current.height as i32)).max(0);
+                let h_overlap = overlap_len(current.x, current.width, r.x, r.width);
                 let orth = (rx - cx).abs();
                 (gap * 8 + (ry - cy).max(1), gap, orth.saturating_sub(h_overlap * 2))
             }
@@ -887,18 +902,26 @@ pub fn directional_focus(current: PaneId, dir: Direction, rects: &[(PaneId, Rect
                 if ry >= cy {
                     continue;
                 }
-                let gap = (cur.y as i32 - (r.y as i32 + r.height as i32)).max(0);
-                let h_overlap = overlap_len(cur.x, cur.width, r.x, r.width);
+                let gap = (current.y as i32 - (r.y as i32 + r.height as i32)).max(0);
+                let h_overlap = overlap_len(current.x, current.width, r.x, r.width);
                 let orth = (rx - cx).abs();
                 (gap * 8 + (cy - ry).max(1), gap, orth.saturating_sub(h_overlap * 2))
             }
         };
         let score = primary.saturating_add(overlap_penalty) + primary_gap;
         if best.is_none_or(|(s, _)| score < s) {
-            best = Some((score, *pid));
+            best = Some((score, *id));
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, id)| id)
+}
+
+pub fn directional_focus(current: PaneId, dir: Direction, rects: &[(PaneId, Rect)]) -> Option<PaneId> {
+    let cur = rects.iter().find(|(p, _)| *p == current).map(|(_, r)| *r)?;
+    let indexed: Vec<(usize, Rect)> =
+        rects.iter().filter(|(p, _)| *p != current).map(|(p, r)| (p.0 as usize, *r)).collect();
+    directional_rect(cur, dir, &indexed)
+        .and_then(|id| rects.iter().find(|(p, _)| p.0 as usize == id).map(|(p, _)| *p))
 }
 
 fn overlap_len(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> i32 {
@@ -921,7 +944,9 @@ mod tests {
     fn default_root_is_tabbed_and_tabs_activate() {
         let mut w = Workspace::new(1);
         w.insert_tab(pane(1)).unwrap();
-        assert!(matches!(w.container(w.root.unwrap()), Some(Container::Tabbed { active: 0, children } ) if children.len() == 1));
+        assert!(
+            matches!(w.container(w.root.unwrap()), Some(Container::Tabbed { active: 0, children } ) if children.len() == 1)
+        );
         w.insert_tab(pane(2)).unwrap();
         match w.container(w.root.unwrap()).unwrap() {
             Container::Tabbed { children, active } => {
@@ -978,14 +1003,26 @@ mod tests {
         let split = w.leaf_container(PaneId(2)).unwrap();
         let split = w.node(split).unwrap().parent.unwrap();
         assert!(w.set_ratio(split, 99.0));
-        assert_eq!(w.container(split), Some(&Container::Split { orient: Orient::Horizontal, ratio: 0.9, first: w.leaf_container(PaneId(1)).unwrap(), second: w.leaf_container(PaneId(2)).unwrap() }));
+        assert_eq!(
+            w.container(split),
+            Some(&Container::Split {
+                orient: Orient::Horizontal,
+                ratio: 0.9,
+                first: w.leaf_container(PaneId(1)).unwrap(),
+                second: w.leaf_container(PaneId(2)).unwrap()
+            })
+        );
         assert!(w.set_ratio(split, f32::NAN));
-        assert!(matches!(w.container(split), Some(Container::Split { ratio, .. }) if (*ratio - 0.5).abs() < 1e-6));
+        assert!(
+            matches!(w.container(split), Some(Container::Split { ratio, .. }) if (*ratio - 0.5).abs() < 1e-6)
+        );
         w.set_ratio(split, 0.1);
         assert_eq!(w.adjust_ratio(split, -0.5), Some(0.1));
         assert_eq!(w.adjust_ratio(split, 0.5), Some(0.6));
         w.balance();
-        assert!(matches!(w.container(split), Some(Container::Split { ratio, .. }) if (*ratio - 0.5).abs() < 1e-6));
+        assert!(
+            matches!(w.container(split), Some(Container::Split { ratio, .. }) if (*ratio - 0.5).abs() < 1e-6)
+        );
     }
 
     #[test]

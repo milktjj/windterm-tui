@@ -42,6 +42,10 @@ use crate::transfer::{
     TransferJobKind, TransferOptions, TransferOutcome, TransferProgressInfo,
 };
 use crate::vault::{Credential, Vault};
+use crate::workspace::{
+    Container, ContainerId, Direction, FocusTarget, LayoutKind, Orient, PaneId, PanePlacement, PaneRecord,
+    WorkspaceSet,
+};
 use zeroize::Zeroizing;
 
 /// 弹窗里可点击按钮的类型。
@@ -104,7 +108,11 @@ pub struct SessionChipHit {
 pub struct Layout {
     /// 终端区域。
     pub terminal: ratatui::layout::Rect,
-    /// 会话栏区域（隐藏时为 `None`）。
+    /// 工作区栏区域（隐藏时为 `None`）。
+    pub workspace_bar: Option<ratatui::layout::Rect>,
+    /// 工作区 chip 命中矩形（工作区编号 1..=9）。
+    pub workspace_chips: Vec<(ratatui::layout::Rect, u8)>,
+    /// 会话/Tab 栏区域（隐藏时为 `None`）。
     pub session_bar: Option<ratatui::layout::Rect>,
     /// 会话栏中可见 chip 的命中矩形（渲染顺序，resize 后重算）。
     pub session_chips: Vec<SessionChipHit>,
@@ -130,6 +138,14 @@ pub struct Layout {
     pub host_rows: Vec<(Rect, usize)>,
     /// SFTP 列表每一项的矩形。
     pub sftp_rows: Vec<(Rect, usize)>,
+    /// 当前可见 Pane 的矩形（用于点击、双击与方向性焦点）。
+    pub pane_rects: Vec<(PaneId, Rect)>,
+    /// 当前可见分割线命中矩形与对应容器/方向。
+    pub split_handles: Vec<(Rect, ContainerId, Orient)>,
+    /// 每个可见 Split 容器整体区域（拖动分割线计算比例用）。
+    pub split_areas: Vec<(ContainerId, Rect)>,
+    /// Stacked 容器的标题条（区域、子标题列表、active 下标）。
+    pub stack_titles: Vec<(Rect, Vec<String>, usize)>,
 }
 
 /// 当前展开的菜单。
@@ -391,16 +407,24 @@ pub enum CredentialSource {
 /// 连接流程目标：新会话或认证失败后的同会话重试。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionOrigin {
-    New { host_id: String },
-    RetrySession { session_id: SessionId },
+    New {
+        host_id: String,
+        placement: PanePlacement,
+    },
+    RetrySession {
+        session_id: SessionId,
+    },
     /// 认证失败后的“更换凭证/手动输入”，只作用于指定槽位。
-    Recovery { session_id: SessionId, slot: crate::session::CredentialSlot },
+    Recovery {
+        session_id: SessionId,
+        slot: crate::session::CredentialSlot,
+    },
 }
 
 impl ConnectionOrigin {
     pub fn host_id<'a>(&'a self, sessions: &'a [SessionRecord]) -> Option<&'a str> {
         match self {
-            ConnectionOrigin::New { host_id } => Some(host_id),
+            ConnectionOrigin::New { host_id, .. } => Some(host_id),
             ConnectionOrigin::RetrySession { session_id } => {
                 sessions.iter().find(|r| r.id == *session_id).map(|r| r.host_id.as_str())
             }
@@ -410,6 +434,43 @@ impl ConnectionOrigin {
             }
         }
     }
+}
+
+/// 侧栏显示行（grouped 模式的组标题不参与主机选择/命中）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarRow {
+    GroupHeader { name: String, color: Option<String>, count: usize },
+    Host { index: usize },
+}
+
+/// 一个工作区 Tab 的视图信息（根 Tabbed 的一个子节点或旧会话回退）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabEntry {
+    pub tab_index: usize,
+    pub pane: PaneId,
+    pub session_id: Option<SessionId>,
+    pub title: String,
+    pub state: Option<SessionState>,
+    pub host_id: Option<String>,
+}
+
+/// 主机选择器弹窗（新 Tab / 分屏共用；取消不创建空 Pane）。
+#[derive(Debug, Clone)]
+pub struct HostPickerModal {
+    pub placement: PanePlacement,
+    pub selected: usize,
+    pub filter: FilterState,
+    pub error: Option<String>,
+}
+
+/// 正在拖动的分割线状态。
+#[derive(Debug, Clone, Copy)]
+pub struct SplitDragState {
+    pub container: ContainerId,
+    pub orient: Orient,
+    pub area: Rect,
+    pub origin: u16,
+    pub original_ratio: f32,
 }
 
 /// 登录凭据选择弹窗条目（非秘密元数据 + 可用性标记）。
@@ -564,25 +625,6 @@ impl HostEditorModal {
         }
     }
 
-    /// 颜色字段的临时循环编辑（完整颜色选择器在阶段 F 设置批次替换）。
-    fn cycle_host_draft_color(draft: &mut HostDraft) {
-        let palette = crate::config::COLOR_PALETTE;
-        draft.color = match draft.color.as_deref() {
-            None => Some("none".to_string()),
-            Some(v) if v.eq_ignore_ascii_case("none") => Some(palette[0].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("red") => Some(palette[1].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("orange") => Some(palette[2].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("yellow") => Some(palette[3].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("green") => Some(palette[4].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("cyan") => Some(palette[5].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("blue") => Some(palette[6].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("purple") => Some(palette[7].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("magenta") => Some(palette[8].to_string()),
-            Some(v) if v.eq_ignore_ascii_case("pink") => Some(palette[9].to_string()),
-            _ => None,
-        };
-    }
-
     /// 跳板机字段的展示值：未设置显示「（无）」，否则显示跳板机名称或 id。
     pub fn jump_display(&self) -> String {
         match self.draft.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -600,6 +642,281 @@ impl HostEditorModal {
     }
 }
 
+/// 组管理列表行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub name: String,
+    pub color: Option<String>,
+    pub host_count: usize,
+}
+
+/// 分组管理模态框。
+#[derive(Debug, Clone)]
+pub struct GroupManagerModal {
+    pub selected: usize,
+    pub error: Option<String>,
+    /// 从主机编辑器分组选择器进入时保留现场，关闭后返回。
+    pub return_host_editor: Option<Box<HostEditorModal>>,
+}
+
+/// 新建 / 重命名组弹窗（可选颜色）。
+#[derive(Debug, Clone)]
+pub struct GroupNameEditorModal {
+    pub original: Option<String>,
+    pub input: String,
+    pub color: Option<String>,
+    pub field: usize,
+    pub error: Option<String>,
+    /// 从主机编辑器“新建分组…”进入时，保存后写回 host draft.group。
+    pub return_host_editor: Option<Box<HostEditorModal>>,
+}
+
+/// 主机编辑器分组选择项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupChoice {
+    None,
+    Existing(String),
+    New,
+    Manage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupChooserItem {
+    pub label: String,
+    pub color: Option<String>,
+    pub choice: GroupChoice,
+}
+
+/// 主机编辑器分组选择器模态框。
+#[derive(Debug, Clone)]
+pub struct GroupChooserModal {
+    pub host_editor: Box<HostEditorModal>,
+    pub items: Vec<GroupChooserItem>,
+    pub selected: usize,
+}
+
+/// 组管理“分配主机”多选弹窗。
+#[derive(Debug, Clone)]
+pub struct GroupAssignModal {
+    pub group: String,
+    pub selected: usize,
+    pub checked: Vec<bool>,
+    pub error: Option<String>,
+}
+
+/// 颜色选择器目标。
+#[derive(Debug, Clone)]
+pub enum ColorPickerTarget {
+    Host(Box<HostEditorModal>),
+    Group(String),
+    /// 新建/重命名组弹窗内的颜色字段：选择后返回组名编辑器。
+    GroupDraft(Box<GroupNameEditorModal>),
+}
+
+/// 颜色选择器项值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColorPickerValue {
+    Follow,
+    None,
+    Color(String),
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorPickerItem {
+    pub label: String,
+    pub swatch: Option<String>,
+    pub value: ColorPickerValue,
+}
+
+/// 主机/组颜色选择弹窗（调色板 + 自定义 #RRGGBB）。
+#[derive(Debug, Clone)]
+pub struct ColorPickerModal {
+    pub target: ColorPickerTarget,
+    pub items: Vec<ColorPickerItem>,
+    pub selected: usize,
+    pub custom_active: bool,
+    pub custom_input: String,
+    pub error: Option<String>,
+}
+
+/// 设置分类。
+pub const SETTING_CATEGORIES: [&str; 4] = ["外观/主题", "终端/显示", "工作区/连接", "行为"];
+
+/// 设置项控件类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKind {
+    Bool,
+    Choice(&'static [&'static str]),
+    Text,
+    Integer,
+}
+
+/// 一条设置项的静态元数据（生效时机必须显示给用户）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingDef {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// 中文生效时机，如“即时生效”“新会话生效”“下次启动生效”。
+    pub timing: &'static str,
+    pub kind: SettingKind,
+}
+
+/// 返回某分类的设置项列表。
+pub fn setting_defs(category: usize) -> Vec<SettingDef> {
+    let bool_kind = SettingKind::Bool;
+    match category {
+        0 => vec![
+            SettingDef {
+                key: "theme",
+                label: "主题",
+                timing: "即时生效",
+                kind: SettingKind::Choice(&crate::config::THEMES),
+            },
+            SettingDef {
+                key: "key_bar", label: "快捷键提示栏", timing: "即时生效", kind: bool_kind
+            },
+            SettingDef {
+                key: "workspace_bar", label: "工作区栏", timing: "即时生效", kind: bool_kind
+            },
+            SettingDef {
+                key: "session_bar", label: "会话/Tab 栏", timing: "即时生效", kind: bool_kind
+            },
+            SettingDef {
+                key: "sidebar_group_mode",
+                label: "侧栏分组显示",
+                timing: "即时生效",
+                kind: SettingKind::Choice(&["grouped", "flat"]),
+            },
+            SettingDef {
+                key: "sidebar_visible", label: "显示侧栏", timing: "即时生效", kind: bool_kind
+            },
+            SettingDef {
+                key: "sidebar_width",
+                label: "侧栏宽度",
+                timing: "即时生效",
+                kind: SettingKind::Integer,
+            },
+            SettingDef {
+                key: "sftp_visible", label: "SFTP 默认显示", timing: "即时生效", kind: bool_kind
+            },
+        ],
+        1 => vec![
+            SettingDef {
+                key: "term", label: "远端 TERM", timing: "新会话生效", kind: SettingKind::Text
+            },
+            SettingDef {
+                key: "color_mode",
+                label: "远端色彩模式",
+                timing: "新会话生效",
+                kind: SettingKind::Choice(&crate::config::COLOR_MODES),
+            },
+            SettingDef {
+                key: "wheel_scroll_lines",
+                label: "滚轮行数",
+                timing: "即时生效",
+                kind: SettingKind::Integer,
+            },
+            SettingDef {
+                key: "bell_enabled", label: "响铃提示", timing: "即时生效", kind: bool_kind
+            },
+            SettingDef {
+                key: "persist_scrollback_lines",
+                label: "保存回滚行数",
+                timing: "保存/下次启动生效",
+                kind: SettingKind::Integer,
+            },
+        ],
+        2 => vec![
+            SettingDef {
+                key: "restore_workspace",
+                label: "恢复工作区",
+                timing: "下次启动生效",
+                kind: SettingKind::Choice(&["layout", "off"]),
+            },
+            SettingDef {
+                key: "restore_auto_connect",
+                label: "恢复后自动连接",
+                timing: "下次启动生效",
+                kind: bool_kind,
+            },
+            SettingDef {
+                key: "window_mod_key",
+                label: "窗口 Mod 键",
+                timing: "即时生效",
+                kind: SettingKind::Choice(&crate::config::WINDOW_MOD_KEYS),
+            },
+            SettingDef {
+                key: "window_mod_in_terminal",
+                label: "终端模式拦截窗口键",
+                timing: "即时生效",
+                kind: bool_kind,
+            },
+            SettingDef {
+                key: "auto_reconnect",
+                label: "自动重连",
+                timing: "即时/下次连接生效",
+                kind: bool_kind,
+            },
+            SettingDef {
+                key: "auto_reconnect_max_attempts",
+                label: "自动重连次数",
+                timing: "即时/下次连接生效",
+                kind: SettingKind::Integer,
+            },
+            SettingDef {
+                key: "keepalive_interval_secs",
+                label: "保活间隔（秒）",
+                timing: "即时/下次连接生效",
+                kind: SettingKind::Integer,
+            },
+            SettingDef {
+                key: "keepalive_max_misses",
+                label: "保活最大未响应",
+                timing: "即时/下次连接生效",
+                kind: SettingKind::Integer,
+            },
+            SettingDef {
+                key: "connect_timeout_secs",
+                label: "连接超时（秒）",
+                timing: "即时/下次连接生效",
+                kind: SettingKind::Integer,
+            },
+        ],
+        3 => vec![
+            SettingDef {
+                key: "host_sort",
+                label: "主机排序",
+                timing: "即时生效",
+                kind: SettingKind::Choice(&["manual", "name", "recent"]),
+            },
+            SettingDef {
+                key: "download_dir",
+                label: "下载目录",
+                timing: "即时生效",
+                kind: SettingKind::Text,
+            },
+            SettingDef {
+                key: "show_hidden_files",
+                label: "SFTP 显示隐藏文件",
+                timing: "即时生效",
+                kind: bool_kind,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// 设置面板模态框状态。
+#[derive(Debug, Clone)]
+pub struct SettingsModal {
+    pub category: usize,
+    pub selected: usize,
+    pub editing: bool,
+    pub input: String,
+    pub error: Option<String>,
+}
+
 /// 凭证管理列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialRow {
@@ -613,7 +930,7 @@ pub struct CredentialRow {
 }
 
 /// 凭证管理模态框（独立管理入口 C / 菜单「凭证管理…」）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CredentialManagerModal {
     pub entries: Vec<CredentialRow>,
     pub selected: usize,
@@ -626,20 +943,6 @@ pub struct CredentialManagerModal {
     pub plaintext_shown: bool,
     /// 60 秒无键鼠事件的自动隐藏截止时间。
     pub plaintext_until: Option<Instant>,
-}
-
-impl Default for CredentialManagerModal {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            selected: 0,
-            error: None,
-            delete_target: None,
-            plaintext_verified: false,
-            plaintext_shown: false,
-            plaintext_until: None,
-        }
-    }
 }
 
 /// 查看密码明文前的主密码验证弹窗（输入始终掩码，验证在后台线程）。
@@ -799,8 +1102,7 @@ impl CredentialPairModal {
     }
 
     pub fn summary(&self) -> String {
-        let labels: Vec<&str> =
-            self.items.iter().filter(|i| i.checked).map(|i| i.label.as_str()).collect();
+        let labels: Vec<&str> = self.items.iter().filter(|i| i.checked).map(|i| i.label.as_str()).collect();
         match labels.len() {
             0 => "（未配对）".to_string(),
             1 => labels[0].to_string(),
@@ -979,6 +1281,8 @@ impl HostDraft {
             tags: parse_tags(&self.tags),
             favorite: self.favorite,
             last_connected_at: self.last_connected_at,
+            pty_term: None,
+            pty_color_mode: None,
         }
     }
 }
@@ -1069,6 +1373,8 @@ pub enum TextTarget {
     SftpDownloadPath { session: SessionId, remote: String },
     /// SFTP 上传时选择本地文件路径。
     SftpUploadPath { session: SessionId },
+    /// 重命名工作区。
+    RenameWorkspace { workspace: u8 },
 }
 
 /// 文本输入框状态。
@@ -1102,6 +1408,24 @@ pub enum ConfirmAction {
     UpdateVaultPassword {
         session_id: SessionId,
         slot: crate::session::CredentialSlot,
+    },
+    /// 关闭当前 Pane（多 Pane 容器确认；默认只关焦点 Pane）。
+    ClosePane {
+        pane: PaneId,
+        session: Option<SessionId>,
+    },
+    /// 关闭整个 Tab（含其中全部 Pane）。
+    CloseTab {
+        panes: Vec<PaneId>,
+        sessions: Vec<SessionId>,
+    },
+    /// 删除分组（受影响主机置未分组）。
+    DeleteGroup(String),
+    /// 恢复默认设置（只作用于当前项或当前分类）。
+    ResetSetting {
+        category: usize,
+        index: usize,
+        whole_category: bool,
     },
 }
 
@@ -1314,6 +1638,7 @@ pub enum Modal {
     Credentials(CredentialsModal),
     LoginCredentialChooser(LoginCredentialChooserModal),
     AuthRecovery(AuthRecoveryModal),
+    HostPicker(HostPickerModal),
     HostEditor(HostEditorModal),
     CredentialManager(CredentialManagerModal),
     PlaintextVerify(PlaintextVerifyModal),
@@ -1321,6 +1646,12 @@ pub enum Modal {
     CredentialChooser(CredentialChooserModal),
     CredentialEditChooser(CredentialEditChooserModal),
     CredentialPair(CredentialPairModal),
+    GroupManager(GroupManagerModal),
+    GroupNameEditor(GroupNameEditorModal),
+    GroupChooser(GroupChooserModal),
+    GroupAssign(GroupAssignModal),
+    ColorPicker(ColorPickerModal),
+    Settings(SettingsModal),
     JumpChooser(JumpChooserModal),
     ProxyAuth(ProxyAuthModal),
     Confirm(ConfirmModal),
@@ -1337,6 +1668,7 @@ pub enum Modal {
     Locked(LockedModal),
     ExportConfig(ExportConfigModal),
     ImportConfig(ImportConfigModal),
+    QuickHelp,
     Help,
     Message { title: String, body: String },
 }
@@ -1502,6 +1834,8 @@ pub enum AppEvent {
     AuthRetryNow { session_id: SessionId },
     /// URL 打开任务完成（成功或失败原因），主循环交给 App 更新状态 / 剪贴板回退。
     UrlOpenResult { url: String, result: Result<(), String> },
+    /// 外部 SIGINT/SIGTERM：请求正常退出并保存工作区。
+    QuitSignal,
 }
 
 /// Ctrl+左键点击 URL 的按下候选（区分未拖动点击与拖选）。
@@ -1936,6 +2270,8 @@ pub struct App {
     pub menu: Option<OpenMenu>,
     /// 会话上下文菜单/关闭动作的目标会话（菜单被 take 后仍保留，执行后清除）。
     pub menu_target_session: Option<SessionId>,
+    /// 右键菜单目标 Pane（恢复占位无 SessionId 时用于关闭/布局等动作）。
+    pub menu_target_pane: Option<PaneId>,
     pub status: Option<Status>,
     /// 密码提示匹配正则。
     pub prompt_re: Regex,
@@ -1958,6 +2294,10 @@ pub struct App {
     pub help_scroll: usize,
     /// 帮助弹窗当前最大可滚动偏移（每帧绘制时更新）。
     pub help_max_scroll: usize,
+    /// 完整手册内 `/` 搜索输入态。
+    pub help_search_active: bool,
+    /// 完整手册搜索词（仅内存，不持久化）。
+    pub help_query: String,
     /// 显式配置文件路径（由主程序或测试设置；为 `None` 时跳过自动保存）。
     pub config_path: Option<PathBuf>,
     /// 等待用户处理的凭据请求队列（一次只显示一个模态框）。
@@ -2032,6 +2372,24 @@ pub struct App {
     pub plaintext_pending_id: Option<String>,
     /// 认证失败重输后，等待用户 y/N 确认是否写回凭据库的临时秘密。
     pub pending_vault_update_secret: Option<Zeroizing<String>>,
+    /// i3 工作区集合（1..=9，根默认 Tabbed）。
+    pub workspaces: WorkspaceSet,
+    /// 下一独立 PaneId（不复用，恢复时不创建 SessionRecord）。
+    pub next_pane_id: u64,
+    /// 当前终端焦点 Pane（与工作区 FocusTarget 同步）。
+    pub focused_pane: Option<PaneId>,
+    /// 最大化/全屏的 Pane（不修改树）。
+    pub zoomed_pane: Option<PaneId>,
+    /// resize 模式（h/j/k/l 调整分割线，Enter/Esc 退出）。
+    pub resize_mode: bool,
+    /// 主机选择器选中后用于实际创建会话的布局位置。
+    pub pending_connect_placement: Option<PanePlacement>,
+    /// 分割线拖拽状态（实时调整 ratio）。
+    pub split_drag: Option<SplitDragState>,
+    /// 最近双击的分割线（双击恢复 1:1）。
+    pub last_split_click: Option<(ContainerId, Instant)>,
+    /// 最近单击的 Pane（双击判定）。
+    pub last_pane_click: Option<(PaneId, Instant)>,
 }
 
 impl App {
@@ -2088,6 +2446,35 @@ impl App {
             config_errors.push(format!("配置无效：{e}（已回退默认值 manual）"));
             config.general.host_sort = crate::config::default_host_sort();
         }
+        // v0.6：主题/色彩/侧栏/恢复/Mod 配置非法值安全回退默认并记录警告。
+        if let Err(e) = crate::config::validate_theme(&config.general.theme) {
+            config_errors.push(format!("配置无效：{e}（已回退 default）"));
+            config.general.theme = "default".to_string();
+        }
+        if let Err(e) = crate::config::validate_color_mode(&config.general.color_mode) {
+            config_errors.push(format!("配置无效：{e}（已回退 auto）"));
+            config.general.color_mode = "auto".to_string();
+        }
+        if let Err(e) = crate::config::validate_sidebar_group_mode(&config.general.sidebar_group_mode) {
+            config_errors.push(format!("配置无效：{e}（已回退 grouped）"));
+            config.general.sidebar_group_mode = "grouped".to_string();
+        }
+        if let Err(e) = crate::config::validate_restore_workspace(&config.general.restore_workspace) {
+            config_errors.push(format!("配置无效：{e}（已回退 layout）"));
+            config.general.restore_workspace = "layout".to_string();
+        }
+        if let Err(e) = crate::config::validate_window_mod_key(&config.general.window_mod_key) {
+            config_errors.push(format!("配置无效：{e}（已回退 auto）"));
+            config.general.window_mod_key = "auto".to_string();
+        }
+        if config.general.term.trim().is_empty() {
+            config_errors.push("配置无效：term 不能为空（已回退 xterm-256color）".to_string());
+            config.general.term = "xterm-256color".to_string();
+        }
+        if config.general.sidebar_width == 0 {
+            config_errors.push("配置无效：sidebar_width 必须 ≥ 1（已回退 34）".to_string());
+            config.general.sidebar_width = 34;
+        }
         if let Err(e) = config.general.validate() {
             if !e.contains("wheel_scroll_lines")
                 && !e.contains("wheel_gesture_quiet_ms")
@@ -2103,6 +2490,7 @@ impl App {
             &config.general.window_mod_key,
             keymap::detect_super_keyboard_support(),
         );
+        let sftp_visible = config.general.sftp_visible;
         let mut app = Self {
             config,
             vault,
@@ -2112,12 +2500,13 @@ impl App {
             focus: Focus::Terminal,
             mode: Mode::Command,
             sidebar_visible,
-            sftp_visible: false,
+            sftp_visible,
             sessions: Vec::new(),
             active: None,
             modal: None,
             menu: None,
             menu_target_session: None,
+            menu_target_pane: None,
             status: None,
             prompt_re,
             last_prompt: None,
@@ -2131,6 +2520,8 @@ impl App {
             search: SearchState::default(),
             help_scroll: 0,
             help_max_scroll: 0,
+            help_search_active: false,
+            help_query: String::new(),
             config_path: None,
             credential_queue: VecDeque::new(),
             hostkey_queue: VecDeque::new(),
@@ -2168,6 +2559,15 @@ impl App {
             plaintext_verify_rx: None,
             plaintext_pending_id: None,
             pending_vault_update_secret: None,
+            workspaces: WorkspaceSet::default(),
+            next_pane_id: 1,
+            focused_pane: None,
+            zoomed_pane: None,
+            resize_mode: false,
+            pending_connect_placement: None,
+            split_drag: None,
+            last_split_click: None,
+            last_pane_click: None,
         };
 
         app.rebuild_visible_hosts();
@@ -2268,7 +2668,8 @@ impl App {
             | Some(Modal::CredentialEditChooser(_))
             | Some(Modal::CredentialPair(_))
             | Some(Modal::LoginCredentialChooser(_))
-            | Some(Modal::AuthRecovery(_)) => None,
+            | Some(Modal::AuthRecovery(_))
+            | Some(Modal::HostPicker(_)) => None,
             Some(other) => Some(Box::new(other)),
         };
         self.modal = Some(Modal::Locked(LockedModal { input: String::new(), error: None, resume }));
@@ -2489,6 +2890,515 @@ impl App {
         self.save_forwards()
     }
 
+    /// 按几何方向移动焦点（Pane + 可见侧栏/SFTP）。返回是否需要重载 SFTP。
+    pub fn focus_direction(&mut self, direction: Direction) -> bool {
+        #[derive(Clone, Copy)]
+        enum Area {
+            Pane(PaneId),
+            Sidebar,
+            Sftp,
+        }
+        let current_rect = match self.focus {
+            Focus::Sidebar => self.layout.sidebar,
+            Focus::Sftp => self.layout.sftp,
+            Focus::Terminal => self
+                .focused_pane
+                .or_else(|| self.active_workspace().focused_pane())
+                .and_then(|p| self.layout.pane_rects.iter().find(|(id, _)| *id == p).map(|(_, r)| *r)),
+        };
+        let Some(current) = current_rect else {
+            self.set_status("当前没有可聚焦的可见区域", StatusKind::Info);
+            return false;
+        };
+        let mut candidates: Vec<(usize, Rect)> = Vec::new();
+        let mut areas: HashMap<usize, Area> = HashMap::new();
+        for (i, (pane, rect)) in self.layout.pane_rects.iter().enumerate() {
+            if *pane == self.focused_pane.unwrap_or(PaneId(0)) && self.focus == Focus::Terminal {
+                continue;
+            }
+            candidates.push((i, *rect));
+            areas.insert(i, Area::Pane(*pane));
+        }
+        if self.sidebar_visible {
+            if let Some(rect) = self.layout.sidebar {
+                if self.focus != Focus::Sidebar {
+                    let id = 100_000usize;
+                    candidates.push((id, rect));
+                    areas.insert(id, Area::Sidebar);
+                }
+            }
+        }
+        if self.sftp_visible && self.active_sftp_allowed() && self.active_sftp().is_some() {
+            if let Some(rect) = self.layout.sftp {
+                if self.focus != Focus::Sftp {
+                    let id = 100_001usize;
+                    candidates.push((id, rect));
+                    areas.insert(id, Area::Sftp);
+                }
+            }
+        }
+        let Some(target_id) = crate::workspace::directional_rect(current, direction, &candidates) else {
+            self.set_status("该方向没有可聚焦区域", StatusKind::Info);
+            return false;
+        };
+        match areas.get(&target_id).copied() {
+            Some(Area::Pane(pane)) => {
+                self.focus_pane(pane, false);
+                true
+            }
+            Some(Area::Sidebar) => {
+                self.focus = Focus::Sidebar;
+                self.force_redraw = true;
+                true
+            }
+            Some(Area::Sftp) => {
+                self.focus = Focus::Sftp;
+                self.force_redraw = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 调整当前焦点 Pane 所在分割容器的比例（±5%，10%–90%）。
+    fn resize_focused_split(&mut self, direction: Direction) -> bool {
+        let Some(pane) = self.focused_pane else { return false };
+        let Some(ws) = self.workspaces.workspaces.get_mut(&self.workspaces.active) else { return false };
+        let Some(leaf) = ws.leaf_container(pane) else { return false };
+        let Some(parent) = ws.node(leaf).and_then(|n| n.parent) else {
+            self.set_status("当前窗格没有可调整的分割线", StatusKind::Info);
+            return false;
+        };
+        let Some(Container::Split { orient, ratio, first, .. }) = ws.container(parent).cloned() else {
+            self.set_status("当前窗格没有可调整的分割线", StatusKind::Info);
+            return false;
+        };
+        let is_first = first == leaf;
+        let delta = match (orient, direction) {
+            (Orient::Horizontal, Direction::Right) => {
+                if is_first {
+                    0.05
+                } else {
+                    -0.05
+                }
+            }
+            (Orient::Horizontal, Direction::Left) => {
+                if is_first {
+                    -0.05
+                } else {
+                    0.05
+                }
+            }
+            (Orient::Vertical, Direction::Down) => {
+                if is_first {
+                    0.05
+                } else {
+                    -0.05
+                }
+            }
+            (Orient::Vertical, Direction::Up) => {
+                if is_first {
+                    -0.05
+                } else {
+                    0.05
+                }
+            }
+            _ => {
+                self.set_status("方向与当前分割线不匹配", StatusKind::Info);
+                return false;
+            }
+        };
+        let next = crate::workspace::normalize_ratio(ratio + delta);
+        if (next - ratio).abs() < f32::EPSILON {
+            return false;
+        }
+        ws.set_ratio(parent, next);
+        self.set_status(format!("分割比例：{}%", (next * 100.0).round() as i32), StatusKind::Info);
+        self.force_redraw = true;
+        true
+    }
+
+    /// resize 模式按键处理（h/j/k/l/方向键 ±5%，Enter/Esc 退出）。
+    fn handle_resize_mode_key(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+        if !self.resize_mode {
+            return None;
+        }
+        let dir = match key.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.resize_mode = false;
+                self.set_status("已退出调整大小模式", StatusKind::Info);
+                self.force_redraw = true;
+                return Some(Vec::new());
+            }
+            KeyCode::Char('h') | KeyCode::Left => Some(Direction::Left),
+            KeyCode::Char('l') | KeyCode::Right => Some(Direction::Right),
+            KeyCode::Char('j') | KeyCode::Down => Some(Direction::Down),
+            KeyCode::Char('k') | KeyCode::Up => Some(Direction::Up),
+            _ => None,
+        };
+        if let Some(dir) = dir {
+            self.resize_focused_split(dir);
+        }
+        Some(Vec::new())
+    }
+
+    /// 窗口 Mod 层/命令 `n` 的统一派发。
+    pub fn dispatch_window_intent(&mut self, intent: Intent) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let dir = match intent {
+            Intent::WindowFocusLeft => Some(Direction::Left),
+            Intent::WindowFocusRight => Some(Direction::Right),
+            Intent::WindowFocusUp => Some(Direction::Up),
+            Intent::WindowFocusDown => Some(Direction::Down),
+            Intent::WindowMoveLeft => {
+                self.swap_focused_pane(Direction::Left);
+                None
+            }
+            Intent::WindowMoveRight => {
+                self.swap_focused_pane(Direction::Right);
+                None
+            }
+            Intent::WindowMoveUp => {
+                self.swap_focused_pane(Direction::Up);
+                None
+            }
+            Intent::WindowMoveDown => {
+                self.swap_focused_pane(Direction::Down);
+                None
+            }
+            Intent::WindowWorkspace1
+            | Intent::WindowWorkspace2
+            | Intent::WindowWorkspace3
+            | Intent::WindowWorkspace4
+            | Intent::WindowWorkspace5
+            | Intent::WindowWorkspace6
+            | Intent::WindowWorkspace7
+            | Intent::WindowWorkspace8
+            | Intent::WindowWorkspace9 => {
+                let ws = match intent {
+                    Intent::WindowWorkspace1 => 1,
+                    Intent::WindowWorkspace2 => 2,
+                    Intent::WindowWorkspace3 => 3,
+                    Intent::WindowWorkspace4 => 4,
+                    Intent::WindowWorkspace5 => 5,
+                    Intent::WindowWorkspace6 => 6,
+                    Intent::WindowWorkspace7 => 7,
+                    Intent::WindowWorkspace8 => 8,
+                    _ => 9,
+                };
+                self.switch_workspace(ws);
+                if self.sftp_visible
+                    && self.active_session().is_some_and(|r| r.is_connected())
+                    && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id))
+                {
+                    actions.push(Action::ReloadSftpForActive);
+                }
+                None
+            }
+            Intent::WindowMoveToWorkspace1
+            | Intent::WindowMoveToWorkspace2
+            | Intent::WindowMoveToWorkspace3
+            | Intent::WindowMoveToWorkspace4
+            | Intent::WindowMoveToWorkspace5
+            | Intent::WindowMoveToWorkspace6
+            | Intent::WindowMoveToWorkspace7
+            | Intent::WindowMoveToWorkspace8
+            | Intent::WindowMoveToWorkspace9 => {
+                let ws = match intent {
+                    Intent::WindowMoveToWorkspace1 => 1,
+                    Intent::WindowMoveToWorkspace2 => 2,
+                    Intent::WindowMoveToWorkspace3 => 3,
+                    Intent::WindowMoveToWorkspace4 => 4,
+                    Intent::WindowMoveToWorkspace5 => 5,
+                    Intent::WindowMoveToWorkspace6 => 6,
+                    Intent::WindowMoveToWorkspace7 => 7,
+                    Intent::WindowMoveToWorkspace8 => 8,
+                    _ => 9,
+                };
+                self.move_focused_pane_to_workspace(ws);
+                None
+            }
+            Intent::WindowSplitVertical => {
+                if let Some(target) = self.focused_pane {
+                    self.open_host_picker(PanePlacement::Split { target, orient: Orient::Horizontal });
+                } else {
+                    self.set_status("请先聚焦一个窗格再分屏", StatusKind::Info);
+                }
+                None
+            }
+            Intent::WindowSplitHorizontal => {
+                if let Some(target) = self.focused_pane {
+                    self.open_host_picker(PanePlacement::Split { target, orient: Orient::Vertical });
+                } else {
+                    self.set_status("请先聚焦一个窗格再分屏", StatusKind::Info);
+                }
+                None
+            }
+            Intent::WindowToggleSplit => {
+                self.apply_layout_to_focus(None);
+                None
+            }
+            Intent::WindowLayoutTabbed => {
+                self.apply_layout_to_focus(Some(LayoutKind::Tabbed));
+                None
+            }
+            Intent::WindowLayoutStacked => {
+                self.apply_layout_to_focus(Some(LayoutKind::Stacked));
+                None
+            }
+            Intent::WindowLayoutSplit => {
+                self.apply_layout_to_focus(Some(LayoutKind::Split(Orient::Horizontal)));
+                None
+            }
+            Intent::WindowToggleFullscreen => {
+                if let Some(pane) = self.focused_pane {
+                    self.zoomed_pane = if self.zoomed_pane == Some(pane) { None } else { Some(pane) };
+                    self.set_status(
+                        if self.zoomed_pane.is_some() {
+                            "已最大化当前窗格"
+                        } else {
+                            "已退出最大化"
+                        },
+                        StatusKind::Info,
+                    );
+                    self.force_redraw = true;
+                }
+                None
+            }
+            Intent::WindowResizeMode => {
+                self.resize_mode = !self.resize_mode;
+                self.set_status(
+                    if self.resize_mode {
+                        "调整大小: h/j/k/l 调整分割线，Enter/Esc 退出"
+                    } else {
+                        "已退出调整大小模式"
+                    },
+                    StatusKind::Info,
+                );
+                self.force_redraw = true;
+                None
+            }
+            Intent::WindowBalance => {
+                self.active_workspace_mut().balance();
+                self.set_status("已平衡当前工作区布局", StatusKind::Success);
+                self.force_redraw = true;
+                None
+            }
+            Intent::WindowFocusParent => {
+                let pane = self.focused_pane;
+                let target = self.active_workspace_mut().focus_parent(pane);
+                match target {
+                    Some(FocusTarget::Container(_)) => {
+                        self.set_status("已聚焦父容器（再按 Mod+a 返回子窗格）", StatusKind::Info);
+                    }
+                    Some(FocusTarget::Pane(p)) => {
+                        self.focus_pane(p, false);
+                    }
+                    None => self.set_status("当前没有父容器", StatusKind::Info),
+                }
+                self.force_redraw = true;
+                None
+            }
+            Intent::WindowClosePane => {
+                actions.extend(self.request_close_focused_pane());
+                None
+            }
+            Intent::WindowNewTab => {
+                self.open_host_picker(PanePlacement::NewTab);
+                None
+            }
+            Intent::WindowRenameWorkspace => {
+                let ws = self.workspaces.active;
+                self.modal = Some(Modal::TextInput(TextInputModal {
+                    title: format!("重命名工作区 {ws}"),
+                    hint: "输入新名称（留空清除名称）".to_string(),
+                    input: self.workspaces.workspace(ws).and_then(|w| w.name.clone()).unwrap_or_default(),
+                    target: TextTarget::RenameWorkspace { workspace: ws },
+                    error: None,
+                }));
+                self.force_redraw = true;
+                None
+            }
+            _ => None,
+        };
+        if let Some(dir) = dir {
+            let before = self.active_session().map(|r| r.id);
+            if self.focus_direction(dir)
+                && self.focus == Focus::Terminal
+                && self.sftp_visible
+                && self.active_session().is_some_and(|r| Some(r.id) != before && r.is_connected())
+                && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id))
+            {
+                actions.push(Action::ReloadSftpForActive);
+            }
+        }
+        actions
+    }
+
+    fn apply_layout_to_focus(&mut self, kind: Option<LayoutKind>) {
+        let Some(pane) = self.focused_pane else {
+            self.set_status("当前没有聚焦的窗格", StatusKind::Info);
+            return;
+        };
+        let Some(ws) = self.workspaces.workspaces.get_mut(&self.workspaces.active) else { return };
+        let target = match ws.focus {
+            Some(FocusTarget::Container(c)) => Some(c),
+            _ => ws.leaf_container(pane).and_then(|leaf| ws.node(leaf).and_then(|n| n.parent)),
+        };
+        let Some(target) = target else {
+            self.set_status("当前窗格没有可切换布局的父容器", StatusKind::Info);
+            return;
+        };
+        let desired = match kind {
+            Some(k) => k,
+            None => match ws.container(target) {
+                Some(Container::Split { orient, .. }) => LayoutKind::Split(orient.toggled()),
+                _ => LayoutKind::Split(Orient::Horizontal),
+            },
+        };
+        if ws.set_layout(target, desired) {
+            self.set_status("已切换布局", StatusKind::Success);
+        } else {
+            self.set_status("当前容器无法应用该布局", StatusKind::Info);
+        }
+        self.force_redraw = true;
+    }
+
+    /// 请求关闭当前焦点 Pane（多 Pane 容器二次确认；默认只关焦点 Pane）。
+    pub fn request_close_focused_pane(&mut self) -> Vec<Action> {
+        let Some(pane) = self.focused_pane else {
+            self.set_status("当前没有聚焦的窗格", StatusKind::Info);
+            return Vec::new();
+        };
+        let ws = self.active_workspace();
+        let session = ws.panes.get(&pane).and_then(|p| p.session_id);
+        let visible_leaves = ws.visible_leaf_ids();
+        if visible_leaves.len() > 1 {
+            let label = ws.panes.get(&pane).map(|p| p.title.clone()).unwrap_or_else(|| "窗格".into());
+            self.modal = Some(Modal::Confirm(ConfirmModal {
+                message: format!(
+                    "确定关闭当前 Pane “{label}” 吗？当前容器共 {} 个 Pane；默认只关闭焦点 Pane。",
+                    visible_leaves.len()
+                ),
+                action: ConfirmAction::ClosePane { pane, session },
+            }));
+            self.force_redraw = true;
+            return Vec::new();
+        }
+        if let Some(sid) = session {
+            self.request_close_session(sid)
+        } else {
+            self.remove_pane_record(pane);
+            Vec::new()
+        }
+    }
+
+    /// 请求关闭整个 Tab（根 Tabbed 的当前子节点）；单 Pane Tab 兼容既有确认逻辑。
+    pub fn request_close_current_tab(&mut self) -> Vec<Action> {
+        let ws = self.active_workspace();
+        let Some((tab_idx, child)) = self
+            .focused_pane
+            .and_then(|p| ws.root_tab_for_pane(p))
+            .or_else(|| ws.root_active_tab().and_then(|i| ws.root_tabs().get(i).copied().map(|c| (i, c))))
+        else {
+            if let Some(sid) = self.active_session().map(|r| r.id) {
+                return self.request_close_session(sid);
+            }
+            return Vec::new();
+        };
+        let panes = ws.leaves_in(child);
+        if panes.len() <= 1 {
+            if let Some(sid) = panes.first().and_then(|p| ws.panes.get(p)).and_then(|p| p.session_id) {
+                return self.request_close_session(sid);
+            }
+            let _ = tab_idx;
+            self.modal = Some(Modal::Confirm(ConfirmModal {
+                message: "确定关闭当前空 Tab 吗？".to_string(),
+                action: ConfirmAction::CloseTab { panes, sessions: Vec::new() },
+            }));
+            return Vec::new();
+        }
+        let sessions: Vec<SessionId> =
+            panes.iter().filter_map(|p| ws.panes.get(p)).filter_map(|p| p.session_id).collect();
+        self.modal = Some(Modal::Confirm(ConfirmModal {
+            message: format!("确定关闭当前 Tab 吗？将关闭其中 {} 个 Pane。", panes.len()),
+            action: ConfirmAction::CloseTab { panes, sessions },
+        }));
+        self.force_redraw = true;
+        Vec::new()
+    }
+
+    /// 按会话所在 Tab 请求关闭（Tab chip ✕ 使用）。
+    pub fn request_close_tab_for_session(&mut self, session_id: SessionId) -> Vec<Action> {
+        if let Some(pane) = self.pane_for_session(session_id) {
+            let before = self.focused_pane;
+            if self.workspace_id_for_pane(pane).is_some() {
+                let mut ws_id = self.workspace_id_for_pane(pane);
+                if let Some(id) = ws_id {
+                    if let Some(ws) = self.workspaces.workspaces.get_mut(&id) {
+                        if let Some((idx, _)) = ws.root_tab_for_pane(pane) {
+                            ws.set_root_active_tab(idx);
+                        }
+                        ws.focus = Some(FocusTarget::Pane(pane));
+                    }
+                    self.workspaces.active = id;
+                    self.focused_pane = Some(pane);
+                }
+                ws_id = None;
+                let _ = ws_id;
+            }
+            let actions = self.request_close_current_tab();
+            if actions.is_empty() && self.modal.is_none() {
+                self.focused_pane = before;
+            }
+            actions
+        } else {
+            self.request_close_session(session_id)
+        }
+    }
+
+    /// 按 Pane 所在 Tab 请求关闭（恢复占位 Pane 的 chip ✕ 使用）。
+    pub fn request_close_tab_for_pane(&mut self, pane: PaneId) -> Vec<Action> {
+        if self.workspace_id_for_pane(pane).is_none() {
+            return Vec::new();
+        }
+        self.focus_pane(pane, false);
+        self.request_close_current_tab()
+    }
+
+    /// 将工作区焦点/活动 Tab 与 `active` 会话对齐（兼容外部直接修改 active 的调用方）。
+    pub fn reconcile_active_session_focus(&mut self) {
+        let Some(sid) = self.active_session().map(|r| r.id) else {
+            return;
+        };
+        let Some(pane) = self.pane_for_session(sid) else {
+            return;
+        };
+        let Some(ws_id) = self.workspace_id_for_pane(pane) else {
+            return;
+        };
+        // 已一致时不要覆盖 Container 级焦点（focus parent 后 active 仍指向原会话）。
+        if self.workspaces.active == ws_id && self.focused_pane == Some(pane) {
+            return;
+        }
+        let changed_workspace = self.workspaces.active != ws_id;
+        if changed_workspace {
+            self.workspaces.switch(ws_id);
+            self.zoomed_pane = None;
+            self.resize_mode = false;
+        }
+        self.focused_pane = Some(pane);
+        if let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) {
+            if let Some((tab_idx, _)) = ws.root_tab_for_pane(pane) {
+                ws.set_root_active_tab(tab_idx);
+            }
+            ws.focus = Some(FocusTarget::Pane(pane));
+        }
+        if changed_workspace {
+            self.force_redraw = true;
+        }
+    }
+
     /// 当前激活会话记录。
     pub fn active_session(&self) -> Option<&SessionRecord> {
         self.active.and_then(|i| self.sessions.get(i))
@@ -2519,16 +3429,454 @@ impl App {
         self.config_path = Some(path.into());
     }
 
-    /// 新建一条 Pending 会话记录并选中它，返回新会话 id。
+    /// 打开新 Tab / 分屏共用主机选择器（取消不留下空 Pane）。
+    pub fn open_host_picker(&mut self, placement: PanePlacement) {
+        if matches!(placement, PanePlacement::Split { target, .. } if self.workspace_id_for_pane(target).is_none())
+        {
+            self.set_status("当前没有可用的分屏目标窗格", StatusKind::Info);
+            return;
+        }
+        if let PanePlacement::ReplacePlaceholder(pane) = placement {
+            if self.workspace_id_for_pane(pane).is_none() {
+                self.set_status("占位窗格已关闭", StatusKind::Info);
+                return;
+            }
+        }
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::HostPicker(HostPickerModal {
+            placement,
+            selected: self.visible_selected_host().unwrap_or(0),
+            filter: FilterState::default(),
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 主机选择器当前过滤后的原始 host 下标。
+    pub fn host_picker_indices(&self, picker: &HostPickerModal) -> Vec<usize> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                let eff = self.effective_username(h);
+                host_matches_filter(&picker.filter.query, h, &eff)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 主机选择器在过滤结果内移动选中项（组标题不参与）。
+    pub fn host_picker_move_selection(&self, picker: &mut HostPickerModal, delta: isize) {
+        let visible = self.host_picker_indices(picker);
+        if visible.is_empty() {
+            picker.selected = 0;
+            return;
+        }
+        let pos = visible.iter().position(|&i| i == picker.selected).unwrap_or(0);
+        let next = (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        picker.selected = visible[next];
+    }
+
+    /// 主机选择器确认：设置本次连接布局并触发正常的连接前凭证解析。
+    pub fn confirm_host_picker(&mut self, picker: HostPickerModal, host_idx: usize) -> Vec<Action> {
+        let Some(host) = self.hosts.get(host_idx) else {
+            self.modal = Some(Modal::HostPicker(HostPickerModal {
+                error: Some("请选择一个有效主机".to_string()),
+                ..picker
+            }));
+            return Vec::new();
+        };
+        let host_id = host.id.clone();
+        let host_title = host.display_name();
+        // 未找到主机的占位在用户确认选择器后立即替换 host_id；后续凭据取消不恢复旧失效引用。
+        if let PanePlacement::ReplacePlaceholder(pane) = picker.placement {
+            if let Some(ws_id) = self.workspace_id_for_pane(pane) {
+                if let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) {
+                    if let Some(rec) = ws.panes.get_mut(&pane) {
+                        if rec.session_id.is_none() {
+                            rec.host_id = Some(host_id.clone());
+                            rec.title = host_title;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending_connect_placement = Some(picker.placement);
+        self.modal = None;
+        self.force_redraw = true;
+        vec![Action::Connect { host_id, password: None }]
+    }
+
+    /// 当前活动工作区。
+    pub fn active_workspace(&self) -> &crate::workspace::Workspace {
+        self.workspaces.active_workspace()
+    }
+
+    /// 当前活动工作区（可变）。
+    pub fn active_workspace_mut(&mut self) -> &mut crate::workspace::Workspace {
+        self.workspaces.active_workspace_mut()
+    }
+
+    /// 按会话 id 查找绑定的 Pane（跨工作区）。
+    pub fn pane_for_session(&self, session_id: SessionId) -> Option<PaneId> {
+        self.workspaces
+            .workspaces
+            .values()
+            .flat_map(|w| w.panes.values())
+            .find(|p| p.session_id == Some(session_id))
+            .map(|p| p.id)
+    }
+
+    /// 某个 Pane 的宿主工作区 id。
+    pub fn workspace_id_for_pane(&self, pane: PaneId) -> Option<u8> {
+        self.workspaces.workspaces.iter().find(|(_, w)| w.panes.contains_key(&pane)).map(|(id, _)| *id)
+    }
+
+    /// 聚焦指定 Pane（并在需要时切换工作区），同步 active SessionRecord。
+    pub fn focus_pane(&mut self, pane: PaneId, switch_workspace: bool) -> bool {
+        let Some(ws_id) = self.workspace_id_for_pane(pane) else { return false };
+        let mut changed_workspace = false;
+        if switch_workspace && self.workspaces.active != ws_id {
+            self.workspaces.switch(ws_id);
+            changed_workspace = true;
+        }
+        let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) else { return false };
+        if let Some((tab_idx, _)) = ws.root_tab_for_pane(pane) {
+            ws.set_root_active_tab(tab_idx);
+        }
+        ws.focus = Some(FocusTarget::Pane(pane));
+        self.focused_pane = Some(pane);
+        self.focus = Focus::Terminal;
+        if changed_workspace {
+            self.zoomed_pane = None;
+        }
+        let session_id = ws.panes.get(&pane).and_then(|p| p.session_id);
+        self.active = session_id.and_then(|sid| self.record_index_by_id(sid));
+        self.deactivate_filter_input();
+        self.force_redraw = true;
+        true
+    }
+
+    /// 创建 Pending 会话记录（默认在当前工作区根 Tabbed 新开 Tab）。
     pub fn create_session_record(&mut self, host: HostConfig) -> SessionId {
+        self.create_session_record_with_placement(host, None)
+    }
+
+    /// 创建 Pending 会话记录并按 placement 插入工作区树；失败分屏位置回退新 Tab。
+    ///
+    /// `PanePlacement::ReplacePlaceholder` 会把恢复的占位 Pane 直接绑定到新会话，
+    /// 保留原 PaneId/树位置，并把保存的 cwd 转入新会话的 SFTP 恢复上下文。
+    pub fn create_session_record_with_placement(
+        &mut self,
+        host: HostConfig,
+        placement: Option<PanePlacement>,
+    ) -> SessionId {
         let id = self.next_session_id;
         self.next_session_id += 1;
         let (w, h) = self.term_size;
-        let record = SessionRecord::new(id, host, w.max(20), h.max(5));
+        let mut record = SessionRecord::new(id, host.clone(), w.max(20), h.max(5));
+        record.state = SessionState::Pending;
+        let requested = placement.unwrap_or(PanePlacement::NewTab);
+
+        let mut attached_pane = None;
+        let mut resume_cwd = None;
+        if let PanePlacement::ReplacePlaceholder(target) = requested {
+            if let Some(ws_id) = self.workspace_id_for_pane(target) {
+                let can_attach = self
+                    .workspaces
+                    .workspace(ws_id)
+                    .and_then(|ws| ws.panes.get(&target))
+                    .is_some_and(|pane| pane.session_id.is_none());
+                if can_attach {
+                    if let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) {
+                        if let Some(pane) = ws.panes.get_mut(&target) {
+                            pane.host_id = Some(host.id.clone());
+                            pane.title = host.display_name();
+                            pane.session_id = Some(id);
+                            pane.restored_scrollback.clear();
+                            resume_cwd = pane.cwd.take();
+                            if let Some((tab_idx, _)) = ws.root_tab_for_pane(target) {
+                                ws.set_root_active_tab(tab_idx);
+                            }
+                            ws.focus = Some(FocusTarget::Pane(target));
+                        }
+                    }
+                    self.workspaces.active = ws_id;
+                    attached_pane = Some(target);
+                }
+            }
+        }
+
+        let (pid, used_placement, attached) = if let Some(pane) = attached_pane {
+            (pane, requested, true)
+        } else {
+            let pane_id = PaneId(self.next_pane_id);
+            self.next_pane_id += 1;
+            let mut pane = PaneRecord::new(pane_id, Some(host.id.clone()), host.display_name());
+            pane.session_id = Some(id);
+            let inserted = {
+                let ws = self.workspaces.active_workspace_mut();
+                let result = ws.insert_pane(pane.clone(), requested).map(|pid| (pid, requested));
+                match result {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // 目标 Pane 已关闭/不存在：回退新 Tab，不留空 Pane。
+                        let pid = ws.insert_pane(pane, PanePlacement::NewTab).expect("新 Tab 插入不应失败");
+                        (pid, PanePlacement::NewTab)
+                    }
+                }
+            };
+            (inserted.0, inserted.1, false)
+        };
+
         self.sessions.push(record);
+        if attached {
+            if let Some(cwd) = resume_cwd {
+                self.sftp_resume_cwd.insert(id, cwd);
+            }
+            if let Some(rec) = self.sessions.last_mut() {
+                rec.reload_sftp_after_reconnect = self.sftp_visible;
+            }
+        }
         self.active = Some(self.sessions.len() - 1);
+        self.focused_pane = Some(pid);
+        self.focus = Focus::Terminal;
+        let ws = self.workspaces.active_workspace_mut();
+        if let Some((tab_idx, _)) = ws.root_tab_for_pane(pid) {
+            ws.set_root_active_tab(tab_idx);
+        }
+        ws.focus = Some(FocusTarget::Pane(pid));
+        if matches!(used_placement, PanePlacement::Split { .. }) {
+            self.zoomed_pane = None;
+        }
         self.force_redraw = true;
         id
+    }
+
+    /// 当前焦点 Pane 若为恢复占位，则触发连接或打开主机选择器替换 host_id。
+    pub fn connect_placeholder_pane(&mut self, pane: PaneId) -> Vec<Action> {
+        let Some(ws_id) = self.workspace_id_for_pane(pane) else {
+            return Vec::new();
+        };
+        let Some(pane_rec) = self.workspaces.workspace(ws_id).and_then(|ws| ws.panes.get(&pane)).cloned()
+        else {
+            return Vec::new();
+        };
+        if pane_rec.session_id.is_some() {
+            return Vec::new();
+        }
+        let live_host = pane_rec
+            .host_id
+            .as_deref()
+            .filter(|id| self.hosts.iter().any(|h| h.id == *id))
+            .map(str::to_string);
+        if let Some(host_id) = live_host {
+            self.pending_connect_placement = Some(PanePlacement::ReplacePlaceholder(pane));
+            self.force_redraw = true;
+            vec![Action::Connect { host_id, password: None }]
+        } else {
+            self.open_host_picker(PanePlacement::ReplacePlaceholder(pane));
+            Vec::new()
+        }
+    }
+
+    /// 当前工作区可见 Tab（根 Tabbed 子节点）或旧会话列表回退。
+    pub fn tab_entries(&self) -> Vec<TabEntry> {
+        let ws = self.active_workspace();
+        if ws.root.is_some() && !ws.panes.is_empty() {
+            let root_tabs = ws.root_tabs();
+            let mut entries = Vec::new();
+            for (idx, child) in root_tabs.into_iter().enumerate() {
+                let leaves = ws.leaves_in(child);
+                if leaves.is_empty() {
+                    continue;
+                }
+                let focused_leaf = self.focused_pane.filter(|p| leaves.contains(p));
+                let leaf = focused_leaf.unwrap_or(leaves[0]);
+                let pane = ws.panes.get(&leaf);
+                let session_id = pane.and_then(|p| p.session_id);
+                let rec = session_id.and_then(|sid| self.record_by_id(sid));
+                let state = rec.map(|r| r.state);
+                let title = rec
+                    .map(|r| r.host_label.clone())
+                    .or_else(|| pane.map(|p| p.title.clone()))
+                    .unwrap_or_else(|| "会话".to_string());
+                entries.push(TabEntry {
+                    tab_index: idx,
+                    pane: leaf,
+                    session_id,
+                    title,
+                    state,
+                    host_id: pane.and_then(|p| p.host_id.clone()),
+                });
+            }
+            if !entries.is_empty() {
+                return entries;
+            }
+        }
+        // 旧测试/尚未接入工作区的会话列表回退。
+        self.sessions
+            .iter()
+            .enumerate()
+            .map(|(i, r)| TabEntry {
+                tab_index: i,
+                pane: PaneId(0),
+                session_id: Some(r.id),
+                title: r.host_label.clone(),
+                state: Some(r.state),
+                host_id: Some(r.host_id.clone()),
+            })
+            .collect()
+    }
+
+    /// 当前工作区 Tab 对应的会话记录下标（用于 [ / ] 切换）。
+    pub fn tab_session_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for t in self.tab_entries() {
+            let Some(sid) = t.session_id else { continue };
+            if let Some(idx) = self.record_index_by_id(sid) {
+                if !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+        }
+        out
+    }
+
+    /// 激活第 N 个 Tab（0 基）；返回是否会切换活动会话。
+    pub fn activate_tab_index(&mut self, index: usize) -> bool {
+        let tabs = self.tab_entries();
+        let Some(entry) = tabs.get(index).cloned() else { return false };
+        if entry.pane.0 != 0 {
+            if let Some(ws) = self.workspaces.workspaces.get_mut(&self.workspaces.active) {
+                ws.set_root_active_tab(index);
+            }
+            return self.focus_pane(entry.pane, false);
+        }
+        if let Some(sid) = entry.session_id {
+            return self.activate_session_by_id(sid);
+        }
+        false
+    }
+
+    /// 切换到工作区 N（不存在则按需创建；空工作区不自动回收）。
+    pub fn switch_workspace(&mut self, id: u8) -> bool {
+        if !(1..=9).contains(&id) {
+            self.set_status("工作区编号必须在 1..9 之间", StatusKind::Info);
+            return false;
+        }
+        self.workspaces.switch(id);
+        self.zoomed_pane = None;
+        self.resize_mode = false;
+        self.focus = Focus::Terminal;
+        self.deactivate_filter_input();
+        let pane = self.workspaces.active_workspace().focused_pane();
+        if let Some(p) = pane {
+            self.focus_pane(p, false);
+        } else {
+            self.focused_pane = None;
+            self.active = None;
+        }
+        self.force_redraw = true;
+        true
+    }
+
+    /// 重命名工作区（空串清除自定义名称）。
+    pub fn rename_workspace(&mut self, id: u8, name: &str) {
+        if let Some(ws) = self.workspaces.workspace_mut(id) {
+            ws.set_name(name);
+            let label = ws.display_name();
+            self.set_status(format!("工作区 {label} 已重命名"), StatusKind::Success);
+        }
+        self.force_redraw = true;
+    }
+
+    /// 移动当前焦点 Pane 到目标工作区（作为目标工作区新 Tab）。
+    pub fn move_focused_pane_to_workspace(&mut self, target: u8) -> bool {
+        if !(1..=9).contains(&target) {
+            self.set_status("工作区编号必须在 1..9 之间", StatusKind::Info);
+            return false;
+        }
+        let from = self.workspaces.active;
+        let Some(pane) = self.focused_pane else {
+            self.set_status("当前没有聚焦的窗格", StatusKind::Info);
+            return false;
+        };
+        if from == target {
+            return false;
+        }
+        if let Err(e) = self.workspaces.move_pane(from, target, pane) {
+            self.set_status(e, StatusKind::Error);
+            return false;
+        }
+        if let Some((_, ws)) =
+            self.workspaces.workspaces.iter_mut().find(|(_, w)| w.panes.contains_key(&pane))
+        {
+            if let Some((idx, _)) = ws.root_tab_for_pane(pane) {
+                ws.set_root_active_tab(idx);
+            }
+        }
+        let remaining = self.active_workspace().focused_pane();
+        self.focused_pane = remaining;
+        if let Some(p) = remaining {
+            let sid = self.active_workspace().panes.get(&p).and_then(|p| p.session_id);
+            self.active = sid.and_then(|s| self.record_index_by_id(s));
+        } else {
+            self.active = None;
+        }
+        self.set_status(format!("已将窗格移动到工作区 {target}"), StatusKind::Success);
+        self.force_redraw = true;
+        true
+    }
+
+    /// 移除一个未关联会话的 Pane（关闭占位/空窗格）。
+    pub fn remove_pane_record(&mut self, pane: PaneId) -> bool {
+        let Some(ws_id) = self.workspace_id_for_pane(pane) else { return false };
+        let mut next_session = None;
+        if let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) {
+            ws.remove_pane(pane);
+            if self.workspaces.active == ws_id {
+                next_session = ws.focused_pane().and_then(|p| ws.panes.get(&p)).and_then(|p| p.session_id);
+            }
+        }
+        if self.focused_pane == Some(pane) {
+            let next = self.workspaces.active_workspace().focused_pane();
+            self.focused_pane = next;
+            if next.is_none() {
+                self.active = None;
+            }
+        }
+        if self.zoomed_pane == Some(pane) {
+            self.zoomed_pane = None;
+        }
+        if self.active.is_none() {
+            self.active = next_session.and_then(|sid| self.record_index_by_id(sid));
+        }
+        self.force_redraw = true;
+        true
+    }
+
+    /// 把当前焦点 Pane 与目标方向最近 Pane 交换（i3 move/swap）。
+    pub fn swap_focused_pane(&mut self, direction: Direction) -> bool {
+        let Some(current) = self.focused_pane else {
+            self.set_status("当前没有聚焦的窗格", StatusKind::Info);
+            return false;
+        };
+        let rects = self.layout.pane_rects.clone();
+        let Some(neighbor) = crate::workspace::directional_focus(current, direction, &rects) else {
+            self.set_status("该方向没有可交换的窗格", StatusKind::Info);
+            return false;
+        };
+        let Some(ws) = self.workspaces.workspaces.get_mut(&self.workspaces.active) else { return false };
+        if !ws.swap_panes(current, neighbor) {
+            return false;
+        }
+        self.focused_pane = Some(current);
+        ws.focus = Some(FocusTarget::Pane(current));
+        self.force_redraw = true;
+        true
     }
 
     /// 切换到指定会话下标：显示对应终端/占位；清理旧 SFTP 单例并在返回 Live 时请求重载。
@@ -2553,6 +3901,21 @@ impl App {
         self.search.close();
         self.deactivate_filter_input();
         let new_id = self.sessions[idx].id;
+        if let Some(pane) = self.pane_for_session(new_id) {
+            let ws_id = self.workspace_id_for_pane(pane);
+            if let Some(ws_id) = ws_id {
+                if let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) {
+                    if let Some((tab_idx, _)) = ws.root_tab_for_pane(pane) {
+                        ws.set_root_active_tab(tab_idx);
+                    }
+                    ws.focus = Some(FocusTarget::Pane(pane));
+                    self.focused_pane = Some(pane);
+                    if self.workspaces.active != ws_id {
+                        self.workspaces.switch(ws_id);
+                    }
+                }
+            }
+        }
         let live = self.sessions[idx].is_connected();
         if !live {
             if self.focus == Focus::Sftp {
@@ -2568,7 +3931,7 @@ impl App {
         self.sftp_visible && !self.sftp_runtimes.contains_key(&new_id)
     }
 
-    /// 按会话 id 切换活动会话。
+    /// 按会话 id 切换活动会话（旧接口；内部同步 Tab/Pane 焦点）。
     pub fn activate_session_by_id(&mut self, id: SessionId) -> bool {
         let Some(idx) = self.record_index_by_id(id) else {
             return false;
@@ -2595,9 +3958,41 @@ impl App {
         }
     }
 
-    /// 命令模式数字 1–9：切换到第 N 条会话记录。
+    /// 命令模式数字 1–9：切换当前工作区根 Tabbed 的第 N 个 Tab（兼容旧会话列表回退）。
     pub fn select_session_number(&mut self, number: usize) -> Vec<Action> {
-        if number == 0 || number > self.sessions.len() {
+        if number == 0 {
+            return Vec::new();
+        }
+        let has_ws_tabs = !self.active_workspace().panes.is_empty();
+        if has_ws_tabs {
+            let root_is_tabbed = matches!(
+                self.active_workspace().root.and_then(|r| self.active_workspace().container(r)),
+                Some(Container::Tabbed { .. }) | Some(Container::Stacked { .. })
+            );
+            if !root_is_tabbed {
+                self.set_status("当前工作区根不是 Tabbed，无法用 1-9 切换 Tab", StatusKind::Info);
+                return Vec::new();
+            }
+            let tabs = self.tab_entries();
+            if number > tabs.len() {
+                self.set_status(format!("没有第 {number} 个会话/Tab"), StatusKind::Info);
+                return Vec::new();
+            }
+            let tab_idx = number - 1;
+            if self.active_workspace().root_active_tab() == Some(tab_idx) {
+                return Vec::new();
+            }
+            let before = self.active;
+            self.activate_tab_index(tab_idx);
+            if self.active == before {
+                return Vec::new();
+            }
+            let need_sftp = self.active_session().is_some_and(|r| r.is_connected())
+                && self.sftp_visible
+                && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id));
+            return if need_sftp { vec![Action::ReloadSftpForActive] } else { Vec::new() };
+        }
+        if number > self.sessions.len() {
             self.set_status(format!("没有第 {number} 个会话"), StatusKind::Info);
             return Vec::new();
         }
@@ -2616,6 +4011,7 @@ impl App {
     /// 移除会话记录并清理其凭据请求、连接任务、SFTP 面板；必要时调整 active。
     pub fn remove_session_record(&mut self, id: SessionId) -> Option<SessionRecord> {
         let idx = self.record_index_by_id(id)?;
+        let removed_pane = self.pane_for_session(id);
         let removed = self.sessions.remove(idx);
         if let Some(cancel) = &removed.connect_cancel {
             cancel.cancel();
@@ -2631,6 +4027,35 @@ impl App {
                 self.active = Some(active - 1);
             } else if active == idx {
                 self.active = Some(idx.min(self.sessions.len() - 1));
+            }
+        }
+        if let Some(pane) = removed_pane {
+            let mut next_session: Option<SessionId> = None;
+            let mut next_pane: Option<PaneId> = None;
+            if let Some(ws_id) = self.workspace_id_for_pane(pane) {
+                if let Some(ws) = self.workspaces.workspaces.get_mut(&ws_id) {
+                    ws.remove_pane(pane);
+                    if self.workspaces.active == ws_id {
+                        let next = ws.focused_pane();
+                        next_pane = next;
+                        next_session = next.and_then(|p| ws.panes.get(&p)).and_then(|p| p.session_id);
+                    }
+                }
+            }
+            if self.focused_pane == Some(pane) {
+                let next = next_pane.or_else(|| self.workspaces.active_workspace().focused_pane());
+                self.focused_pane = next;
+                if was_active {
+                    next_session = next
+                        .and_then(|p| self.workspaces.active_workspace().panes.get(&p))
+                        .and_then(|p| p.session_id);
+                }
+            }
+            if was_active {
+                self.active = next_session.and_then(|sid| self.record_index_by_id(sid));
+            }
+            if self.zoomed_pane == Some(pane) {
+                self.zoomed_pane = None;
             }
         }
         self.drop_credential_requests_for(id);
@@ -2805,6 +4230,28 @@ impl App {
         None
     }
 
+    /// 命中测试：工作区栏 chip。
+    pub fn hit_test_workspace_chip(&self, col: u16, row: u16) -> Option<u8> {
+        let pos = Position::new(col, row);
+        self.layout.workspace_chips.iter().find(|(r, _)| r.contains(pos)).map(|(_, id)| *id)
+    }
+
+    /// 命中测试：分割线拖动区。
+    pub fn hit_test_split_handle(&self, col: u16, row: u16) -> Option<(ContainerId, Orient)> {
+        let pos = Position::new(col, row);
+        self.layout
+            .split_handles
+            .iter()
+            .find(|(r, _, _)| r.contains(pos))
+            .map(|(_, cid, orient)| (*cid, *orient))
+    }
+
+    /// 命中测试：终端区域内的可见 Pane。
+    pub fn hit_test_pane(&self, col: u16, row: u16) -> Option<PaneId> {
+        let pos = Position::new(col, row);
+        self.layout.pane_rects.iter().find(|(_, r)| r.contains(pos)).map(|(p, _)| *p)
+    }
+
     /// 命中测试：鼠标位置落在哪个会话 chip 上（包含 chip 主体与关闭 ✕）。
     pub fn hit_test_session_chip(&self, col: u16, row: u16) -> Option<SessionChipHit> {
         let pos = Position::new(col, row);
@@ -2825,6 +4272,7 @@ impl App {
     pub fn open_bar_menu(&mut self, kind: MenuKind) {
         self.deactivate_filter_input();
         self.menu_target_session = None;
+        self.menu_target_pane = None;
         self.menu = Some(OpenMenu { kind, selected: 0, anchor: None, session_target: None });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -2835,16 +4283,46 @@ impl App {
     pub fn open_context_menu(&mut self, kind: MenuKind, col: u16, row: u16) {
         self.deactivate_filter_input();
         self.menu_target_session = None;
+        self.menu_target_pane = None;
         self.menu = Some(OpenMenu { kind, selected: 0, anchor: Some((col, row)), session_target: None });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
         self.force_redraw = true;
     }
 
-    /// 在会话 chip 上打开会话右键上下文菜单（“关闭会话”）。
+    /// 把右键菜单目标会话/Pane 设为焦点（仅用于窗格类菜单动作）。
+    fn focus_menu_target_pane(&mut self) {
+        if let Some(pane) = self.menu_target_pane {
+            self.focus_pane(pane, true);
+        } else if let Some(sid) = self.menu_target_session {
+            if let Some(pane) = self.pane_for_session(sid) {
+                self.focus_pane(pane, true);
+            }
+        }
+    }
+
+    /// 在终端 Pane（含恢复占位）上打开右键菜单。
+    fn open_pane_context_menu(&mut self, pane: PaneId, session_id: Option<SessionId>, col: u16, row: u16) {
+        self.deactivate_filter_input();
+        self.focus_pane(pane, false);
+        self.menu_target_session = session_id;
+        self.menu_target_pane = Some(pane);
+        self.menu = Some(OpenMenu {
+            kind: MenuKind::SessionContext,
+            selected: 0,
+            anchor: Some((col, row)),
+            session_target: session_id,
+        });
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.force_redraw = true;
+    }
+
+    /// 在会话 chip 上打开会话右键上下文菜单。
     fn open_session_context_menu(&mut self, session_id: SessionId, col: u16, row: u16) {
         self.deactivate_filter_input();
         self.menu_target_session = Some(session_id);
+        self.menu_target_pane = None;
         self.menu = Some(OpenMenu {
             kind: MenuKind::SessionContext,
             selected: 0,
@@ -2859,6 +4337,7 @@ impl App {
     /// 关闭当前菜单并清空菜单命中区域。
     pub fn close_menu(&mut self) {
         self.menu_target_session = None;
+        self.menu_target_pane = None;
         self.menu = None;
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -2882,7 +4361,7 @@ impl App {
         if let Some(id) = self.active_session().map(|r| r.id) {
             return self.sftp_runtimes.get(&id);
         }
-        if self.sftp_runtimes.len() == 1 {
+        if self.sessions.is_empty() && self.sftp_runtimes.len() == 1 {
             return self.sftp_runtimes.values().next();
         }
         None
@@ -2893,7 +4372,7 @@ impl App {
         if let Some(id) = self.active_session().map(|r| r.id) {
             return self.sftp_runtimes.get_mut(&id);
         }
-        if self.sftp_runtimes.len() == 1 {
+        if self.sessions.is_empty() && self.sftp_runtimes.len() == 1 {
             return self.sftp_runtimes.values_mut().next();
         }
         None
@@ -2901,7 +4380,11 @@ impl App {
 
     /// 当前活动会话是否允许使用 SFTP（无活动记录时保持既有测试/空状态行为）。
     pub fn active_sftp_allowed(&self) -> bool {
-        self.active_session().is_none_or(|r| r.is_connected())
+        if self.sessions.is_empty() {
+            true
+        } else {
+            self.active_session().is_some_and(|r| r.is_connected())
+        }
     }
 
     /// 当前可见的面板顺序：终端 → 侧栏（可见时）→ SFTP（可见时）。
@@ -3049,6 +4532,904 @@ impl App {
         visible
     }
 
+    /// 主机有效颜色值（主机色 > 显式 none > 组色 > 无）。
+    pub fn effective_color_for_host(&self, host: &HostConfig) -> Option<String> {
+        crate::config::effective_host_color(host, &self.config.groups)
+    }
+
+    /// 组颜色值。
+    pub fn effective_group_color(&self, group: &str) -> Option<String> {
+        crate::config::group_color(&self.config.groups, group)
+    }
+
+    /// 组列表（组配置 + 主机 group 推导，按组名不区分大小写排序）。
+    pub fn group_rows(&self) -> Vec<GroupRow> {
+        let mut names: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        for (name, cfg) in &self.config.groups {
+            let key = crate::config::group_name_key(name);
+            if key.is_empty() {
+                continue;
+            }
+            names.entry(key).or_insert_with(|| (name.trim().to_string(), cfg.color.clone()));
+        }
+        for h in &self.hosts {
+            let raw = h.group.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let key = crate::config::group_name_key(raw);
+            names.entry(key).or_insert_with(|| (raw.to_string(), None));
+        }
+        names
+            .into_iter()
+            .map(|(key, (name, color))| {
+                let host_count =
+                    self.hosts.iter().filter(|h| crate::config::group_name_key(&h.group) == key).count();
+                GroupRow { name, color, host_count }
+            })
+            .collect()
+    }
+
+    /// 打开分组管理（可从主机编辑器分组选择器返回）。
+    pub fn open_group_manager(&mut self, return_host_editor: Option<HostEditorModal>) {
+        self.modal = Some(Modal::GroupManager(GroupManagerModal {
+            selected: 0,
+            error: None,
+            return_host_editor: return_host_editor.map(Box::new),
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 关闭分组管理：若从主机编辑器进入则恢复主机编辑器。
+    pub fn close_group_manager(&mut self, mut m: GroupManagerModal) {
+        if let Some(editor) = m.return_host_editor.take() {
+            self.modal = Some(Modal::HostEditor(*editor));
+        } else {
+            self.modal = None;
+        }
+        self.force_redraw = true;
+    }
+
+    /// 打开新建/重命名组弹窗。
+    pub fn open_group_name_editor(
+        &mut self,
+        original: Option<String>,
+        return_host_editor: Option<HostEditorModal>,
+    ) {
+        let (input, color) = match original.as_deref() {
+            Some(name) => (
+                name.to_string(),
+                self.config
+                    .groups
+                    .get(name)
+                    .and_then(|g| g.color.clone())
+                    .or_else(|| self.effective_group_color(name)),
+            ),
+            None => (String::new(), None),
+        };
+        self.modal = Some(Modal::GroupNameEditor(GroupNameEditorModal {
+            original,
+            input,
+            color,
+            field: 0,
+            error: None,
+            return_host_editor: return_host_editor.map(Box::new),
+        }));
+        self.force_redraw = true;
+    }
+
+    fn group_name_taken(&self, name: &str, except: Option<&str>) -> bool {
+        let key = crate::config::group_name_key(name);
+        if key.is_empty() {
+            return false;
+        }
+        let except_key = except.map(crate::config::group_name_key);
+        let active = |k: &str| except_key.as_deref() != Some(k);
+        self.config
+            .groups
+            .keys()
+            .any(|k| active(&crate::config::group_name_key(k)) && crate::config::group_name_key(k) == key)
+            || self.hosts.iter().any(|h| {
+                active(&crate::config::group_name_key(&h.group))
+                    && crate::config::group_name_key(&h.group) == key
+            })
+    }
+
+    /// 保存分组新建/重命名并更新主机归属与颜色键（原子保存 config.toml）。
+    pub fn save_group_name_editor(&mut self, mut ed: GroupNameEditorModal) -> Result<String, String> {
+        let name = crate::config::normalize_group_name(&ed.input);
+        if name.is_empty() {
+            let msg = "组名不能为空".to_string();
+            ed.error = Some(msg.clone());
+            self.modal = Some(Modal::GroupNameEditor(ed));
+            return Err(msg);
+        }
+        if self.group_name_taken(&name, ed.original.as_deref()) {
+            let msg = format!("分组 “{name}” 已存在（组名不区分大小写）");
+            ed.error = Some(msg.clone());
+            self.modal = Some(Modal::GroupNameEditor(ed));
+            return Err(msg);
+        }
+        let color = match ed.color.as_deref() {
+            Some(raw) => Some(crate::config::normalize_color(raw, false)?),
+            None => None,
+        };
+        if let Some(old) = ed.original.clone() {
+            if let Some(key) = crate::config::find_group_key(&self.config.groups, &old) {
+                self.config.groups.remove(&key);
+            }
+            let old_key = crate::config::group_name_key(&old);
+            for h in &mut self.hosts {
+                if crate::config::group_name_key(&h.group) == old_key {
+                    h.group = name.clone();
+                }
+            }
+        }
+        self.config.groups.insert(name.clone(), crate::config::GroupConfig { color });
+        self.config.hosts = self.hosts.clone();
+        if let Err(e) = self.save_config_file_only() {
+            ed.error = Some(e.clone());
+            self.modal = Some(Modal::GroupNameEditor(ed));
+            return Err(e);
+        }
+        if let Some(editor) = ed.return_host_editor.take() {
+            let mut editor = *editor;
+            editor.draft.group = name.clone();
+            editor.error = None;
+            self.modal = Some(Modal::HostEditor(editor));
+        } else {
+            let selected =
+                self.group_rows().iter().position(|g| g.name.eq_ignore_ascii_case(&name)).unwrap_or(0);
+            self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                selected,
+                error: None,
+                return_host_editor: None,
+            }));
+        }
+        self.set_status("分组已保存", StatusKind::Success);
+        self.force_redraw = true;
+        Ok(name)
+    }
+
+    /// 删除分组：受影响主机置未分组并移除颜色（不删除主机）。
+    pub fn delete_group(&mut self, name: &str) -> Result<(), String> {
+        let key = crate::config::group_name_key(name);
+        if let Some(existing) = crate::config::find_group_key(&self.config.groups, name) {
+            self.config.groups.remove(&existing);
+        }
+        for h in &mut self.hosts {
+            if crate::config::group_name_key(&h.group) == key {
+                h.group.clear();
+            }
+        }
+        self.config.hosts = self.hosts.clone();
+        self.save_config_file_only()?;
+        self.open_group_manager(None);
+        self.set_status("分组已删除，相关主机已置为未分组", StatusKind::Success);
+        Ok(())
+    }
+
+    /// 设置/清除组颜色并原子保存。
+    pub fn set_group_color(&mut self, name: &str, color: Option<String>) -> Result<(), String> {
+        let clean = match color {
+            Some(c) => Some(crate::config::normalize_color(&c, false)?),
+            None => None,
+        };
+        let key = crate::config::find_group_key(&self.config.groups, name)
+            .unwrap_or_else(|| name.trim().to_string());
+        if key.is_empty() {
+            return Err("组名不能为空".to_string());
+        }
+        self.config.groups.insert(key, crate::config::GroupConfig { color: clean });
+        self.config.hosts = self.hosts.clone();
+        self.save_config_file_only()?;
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 多选分配主机到组：勾选移到该组，取消勾选且原属该组则置未分组；保存 config。
+    pub fn assign_hosts_to_group(&mut self, group: &str, checked_ids: &[String]) -> Result<(), String> {
+        let canonical = crate::config::find_group_key(&self.config.groups, group)
+            .unwrap_or_else(|| crate::config::normalize_group_name(group));
+        if canonical.is_empty() {
+            return Err("组名不能为空".to_string());
+        }
+        self.config.groups.entry(canonical.clone()).or_default();
+        let group_key = crate::config::group_name_key(&canonical);
+        for h in &mut self.hosts {
+            if checked_ids.iter().any(|id| id == &h.id) {
+                h.group = canonical.clone();
+            } else if crate::config::group_name_key(&h.group) == group_key {
+                h.group.clear();
+            }
+        }
+        self.config.hosts = self.hosts.clone();
+        self.save_config_file_only()?;
+        self.rebuild_visible_hosts();
+        self.set_status("主机分组已更新", StatusKind::Success);
+        Ok(())
+    }
+
+    /// 打开主机编辑器分组选择器。
+    pub fn open_group_chooser(&mut self, mut editor: HostEditorModal) {
+        editor.editing = false;
+        let mut items =
+            vec![GroupChooserItem { label: "不分组".to_string(), color: None, choice: GroupChoice::None }];
+        let mut selected = 0;
+        for g in self.group_rows() {
+            if g.name.eq_ignore_ascii_case(editor.draft.group.trim()) {
+                selected = items.len();
+            }
+            let label = if g.host_count > 0 {
+                format!("{}（{} 台主机）", g.name, g.host_count)
+            } else {
+                format!("{}（空组）", g.name)
+            };
+            items.push(GroupChooserItem { label, color: g.color, choice: GroupChoice::Existing(g.name) });
+        }
+        items.push(GroupChooserItem {
+            label: "新建分组…".to_string(),
+            color: None,
+            choice: GroupChoice::New,
+        });
+        items.push(GroupChooserItem {
+            label: "管理分组…".to_string(),
+            color: None,
+            choice: GroupChoice::Manage,
+        });
+        self.modal =
+            Some(Modal::GroupChooser(GroupChooserModal { host_editor: Box::new(editor), items, selected }));
+        self.force_redraw = true;
+    }
+
+    /// 激活分组选择器项。
+    pub fn activate_group_chooser_item(&mut self, chooser: GroupChooserModal, idx: usize) {
+        let Some(item) = chooser.items.get(idx).cloned() else {
+            self.modal = Some(Modal::GroupChooser(chooser));
+            return;
+        };
+        let mut editor = *chooser.host_editor;
+        match item.choice {
+            GroupChoice::None => {
+                editor.draft.group.clear();
+                editor.error = None;
+                self.modal = Some(Modal::HostEditor(editor));
+            }
+            GroupChoice::Existing(name) => {
+                editor.draft.group = name;
+                editor.error = None;
+                self.modal = Some(Modal::HostEditor(editor));
+            }
+            GroupChoice::New => {
+                self.open_group_name_editor(None, Some(editor));
+                return;
+            }
+            GroupChoice::Manage => {
+                self.open_group_manager(Some(editor));
+                return;
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 构造颜色选择器项。
+    pub fn color_picker_items(
+        &self,
+        target: &ColorPickerTarget,
+        current: Option<&str>,
+    ) -> Vec<ColorPickerItem> {
+        let mut items = Vec::new();
+        if matches!(target, ColorPickerTarget::Host(_)) {
+            items.push(ColorPickerItem {
+                label: "跟随分组颜色".to_string(),
+                swatch: None,
+                value: ColorPickerValue::Follow,
+            });
+            items.push(ColorPickerItem {
+                label: "无颜色".to_string(),
+                swatch: None,
+                value: ColorPickerValue::None,
+            });
+        } else {
+            items.push(ColorPickerItem {
+                label: "无颜色".to_string(),
+                swatch: None,
+                value: ColorPickerValue::None,
+            });
+        }
+        let names = [
+            ("红色", "red"),
+            ("橙色", "orange"),
+            ("黄色", "yellow"),
+            ("绿色", "green"),
+            ("青色", "cyan"),
+            ("蓝色", "blue"),
+            ("紫色", "purple"),
+            ("品红", "magenta"),
+            ("粉色", "pink"),
+            ("灰色", "gray"),
+        ];
+        for (zh, value) in names {
+            items.push(ColorPickerItem {
+                label: format!("{zh} {value}"),
+                swatch: Some(value.to_string()),
+                value: ColorPickerValue::Color(value.to_string()),
+            });
+        }
+        items.push(ColorPickerItem {
+            label: "自定义颜色 #RRGGBB…".to_string(),
+            swatch: None,
+            value: ColorPickerValue::Custom,
+        });
+        let _ = current;
+        items
+    }
+
+    /// 打开主机颜色选择器（从主机编辑器“颜色”字段）。
+    pub fn open_host_color_picker(&mut self, editor: HostEditorModal) {
+        let current = editor.draft.color.clone();
+        let target = ColorPickerTarget::Host(Box::new(editor));
+        let items = self.color_picker_items(&target, current.as_deref());
+        let mut custom_input = String::new();
+        let selected = match current.as_deref() {
+            None => 0,
+            Some("none") => 1,
+            Some(c) => items
+                .iter()
+                .position(|i| matches!(&i.value, ColorPickerValue::Color(v) if v.eq_ignore_ascii_case(c)))
+                .unwrap_or_else(|| {
+                    custom_input = c.to_string();
+                    items.len().saturating_sub(1)
+                }),
+        };
+        self.modal = Some(Modal::ColorPicker(ColorPickerModal {
+            target,
+            items,
+            selected,
+            custom_active: false,
+            custom_input,
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开新建/重命名组弹窗的颜色选择器（无“跟随分组”，首项为无颜色）。
+    pub fn open_group_name_color_picker(&mut self, editor: GroupNameEditorModal) {
+        let current = editor.color.clone();
+        let target = ColorPickerTarget::GroupDraft(Box::new(editor));
+        let items = self.color_picker_items(&target, current.as_deref());
+        let mut custom_input = String::new();
+        let selected = match current.as_deref() {
+            None => 0,
+            Some(c) => items
+                .iter()
+                .position(|i| matches!(&i.value, ColorPickerValue::Color(v) if v.eq_ignore_ascii_case(c)))
+                .unwrap_or_else(|| {
+                    custom_input = c.to_string();
+                    items.len().saturating_sub(1)
+                }),
+        };
+        self.modal = Some(Modal::ColorPicker(ColorPickerModal {
+            target,
+            items,
+            selected,
+            custom_active: false,
+            custom_input,
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开组颜色选择器。
+    pub fn open_group_color_picker(&mut self, group: &str) {
+        let current = self.effective_group_color(group);
+        let target = ColorPickerTarget::Group(group.to_string());
+        let items = self.color_picker_items(&target, current.as_deref());
+        let mut custom_input = String::new();
+        let selected = match current.as_deref() {
+            None => 0,
+            Some(c) => items
+                .iter()
+                .position(|i| matches!(&i.value, ColorPickerValue::Color(v) if v.eq_ignore_ascii_case(c)))
+                .unwrap_or_else(|| {
+                    custom_input = c.to_string();
+                    items.len().saturating_sub(1)
+                }),
+        };
+        self.modal = Some(Modal::ColorPicker(ColorPickerModal {
+            target,
+            items,
+            selected,
+            custom_active: false,
+            custom_input,
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 应用颜色选择器的具体值（调色板/无颜色/跟随）。
+    pub fn apply_color_picker_choice(
+        &mut self,
+        picker: ColorPickerModal,
+        value: ColorPickerValue,
+    ) -> Result<(), String> {
+        match value {
+            ColorPickerValue::Custom => {
+                let mut p = picker;
+                p.custom_active = true;
+                p.error = None;
+                self.modal = Some(Modal::ColorPicker(p));
+                return Ok(());
+            }
+            ColorPickerValue::Follow => {
+                if let ColorPickerTarget::Host(mut editor) = picker.target {
+                    editor.draft.color = None;
+                    editor.error = None;
+                    self.modal = Some(Modal::HostEditor(*editor));
+                }
+            }
+            ColorPickerValue::None => match picker.target {
+                ColorPickerTarget::Host(mut editor) => {
+                    editor.draft.color = Some("none".to_string());
+                    editor.error = None;
+                    self.modal = Some(Modal::HostEditor(*editor));
+                }
+                ColorPickerTarget::Group(name) => {
+                    self.set_group_color(&name, None)?;
+                    let selected = self
+                        .group_rows()
+                        .iter()
+                        .position(|g| g.name.eq_ignore_ascii_case(&name))
+                        .unwrap_or(0);
+                    self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                        selected,
+                        error: None,
+                        return_host_editor: None,
+                    }));
+                }
+                ColorPickerTarget::GroupDraft(mut editor) => {
+                    editor.color = None;
+                    editor.error = None;
+                    self.modal = Some(Modal::GroupNameEditor(*editor));
+                }
+            },
+            ColorPickerValue::Color(value) => {
+                let clean = crate::config::normalize_color(&value, false)?;
+                match picker.target {
+                    ColorPickerTarget::Host(mut editor) => {
+                        editor.draft.color = Some(clean);
+                        editor.error = None;
+                        self.modal = Some(Modal::HostEditor(*editor));
+                    }
+                    ColorPickerTarget::Group(name) => {
+                        self.set_group_color(&name, Some(clean))?;
+                        let selected = self
+                            .group_rows()
+                            .iter()
+                            .position(|g| g.name.eq_ignore_ascii_case(&name))
+                            .unwrap_or(0);
+                        self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                            selected,
+                            error: None,
+                            return_host_editor: None,
+                        }));
+                    }
+                    ColorPickerTarget::GroupDraft(mut editor) => {
+                        editor.color = Some(clean);
+                        editor.error = None;
+                        self.modal = Some(Modal::GroupNameEditor(*editor));
+                    }
+                }
+            }
+        }
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 取消颜色选择器（不修改草稿/配置）。
+    pub fn cancel_color_picker(&mut self, picker: ColorPickerModal) {
+        match picker.target {
+            ColorPickerTarget::Host(editor) => self.modal = Some(Modal::HostEditor(*editor)),
+            ColorPickerTarget::Group(name) => {
+                let selected =
+                    self.group_rows().iter().position(|g| g.name.eq_ignore_ascii_case(&name)).unwrap_or(0);
+                self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                    selected,
+                    error: None,
+                    return_host_editor: None,
+                }));
+            }
+            ColorPickerTarget::GroupDraft(editor) => {
+                self.modal = Some(Modal::GroupNameEditor(*editor));
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 取消分组名称编辑，返回来源弹窗。
+    pub fn cancel_group_name_editor(&mut self, ed: GroupNameEditorModal) {
+        if let Some(editor) = ed.return_host_editor {
+            self.modal = Some(Modal::HostEditor(*editor));
+        } else {
+            let selected = ed
+                .original
+                .as_deref()
+                .and_then(|name| self.group_rows().iter().position(|g| g.name.eq_ignore_ascii_case(name)))
+                .unwrap_or(0);
+            self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                selected,
+                error: None,
+                return_host_editor: None,
+            }));
+        }
+        self.force_redraw = true;
+    }
+
+    /// 激活颜色选择器一行：调色板/无颜色立即应用，自定义项激活输入框。
+    pub fn activate_color_picker_item(&mut self, picker: ColorPickerModal, idx: usize) {
+        let Some(item) = picker.items.get(idx).cloned() else {
+            self.modal = Some(Modal::ColorPicker(picker));
+            return;
+        };
+        match item.value {
+            ColorPickerValue::Custom => {
+                let mut p = picker;
+                p.selected = idx;
+                p.custom_active = true;
+                p.error = None;
+                self.modal = Some(Modal::ColorPicker(p));
+            }
+            value => {
+                let _ = self.apply_color_picker_choice(picker, value);
+            }
+        }
+        self.force_redraw = true;
+    }
+
+    /// 提交颜色选择器自定义输入。
+    pub fn submit_color_picker_custom(&mut self, mut picker: ColorPickerModal) -> Result<(), String> {
+        let allow_none = matches!(picker.target, ColorPickerTarget::Host(_));
+        match crate::config::normalize_color(&picker.custom_input, allow_none) {
+            Ok(clean) => {
+                let value = if allow_none && clean.eq_ignore_ascii_case("none") {
+                    ColorPickerValue::None
+                } else {
+                    ColorPickerValue::Color(clean)
+                };
+                self.apply_color_picker_choice(picker, value)
+            }
+            Err(e) => {
+                picker.error = Some(e.clone());
+                self.modal = Some(Modal::ColorPicker(picker));
+                Err(e)
+            }
+        }
+    }
+
+    /// 只写 config.toml 的统一原子入口（不动 vault/forwards）。
+    fn save_config_file_only(&mut self) -> Result<(), String> {
+        if let Some(path) = self.config_path.clone() {
+            self.config.save(&path).map_err(|e| format!("保存配置失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 打开设置面板。
+    pub fn open_settings_modal(&mut self) {
+        self.open_settings_modal_at(0, 0);
+    }
+
+    pub fn open_settings_modal_at(&mut self, category: usize, selected: usize) {
+        self.modal = Some(Modal::Settings(SettingsModal {
+            category: category.min(SETTING_CATEGORIES.len() - 1),
+            selected,
+            editing: false,
+            input: String::new(),
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 设置项的原始字符串值（供编辑/选择循环）。
+    pub fn setting_raw_value(&self, key: &str) -> String {
+        let g = &self.config.general;
+        match key {
+            "theme" => g.theme.clone(),
+            "key_bar" => g.key_bar.to_string(),
+            "workspace_bar" => g.workspace_bar.to_string(),
+            "session_bar" => g.session_bar.to_string(),
+            "sidebar_group_mode" => g.sidebar_group_mode.clone(),
+            "sidebar_visible" => self.sidebar_visible.to_string(),
+            "sidebar_width" => g.sidebar_width.to_string(),
+            "sftp_visible" => self.sftp_visible.to_string(),
+            "term" => g.term.clone(),
+            "color_mode" => g.color_mode.clone(),
+            "wheel_scroll_lines" => self.wheel_scroll_lines.to_string(),
+            "bell_enabled" => self.bell_enabled.to_string(),
+            "persist_scrollback_lines" => g.persist_scrollback_lines.to_string(),
+            "restore_workspace" => g.restore_workspace.clone(),
+            "restore_auto_connect" => g.restore_auto_connect.to_string(),
+            "window_mod_key" => g.window_mod_key.clone(),
+            "window_mod_in_terminal" => g.window_mod_in_terminal.to_string(),
+            "auto_reconnect" => g.auto_reconnect.to_string(),
+            "auto_reconnect_max_attempts" => g.auto_reconnect_max_attempts.to_string(),
+            "keepalive_interval_secs" => g.keepalive_interval_secs.to_string(),
+            "keepalive_max_misses" => g.keepalive_max_misses.to_string(),
+            "connect_timeout_secs" => g.connect_timeout_secs.to_string(),
+            "host_sort" => g.host_sort.clone(),
+            "download_dir" => g.download_dir.clone(),
+            "show_hidden_files" => g.show_hidden_files.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// 设置项展示值。
+    pub fn setting_display_value(&self, def: &SettingDef) -> String {
+        let raw = self.setting_raw_value(def.key);
+        match def.kind {
+            SettingKind::Bool => {
+                if raw == "true" {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
+            }
+            _ => raw,
+        }
+    }
+
+    fn apply_setting_to_config(&mut self, key: &str, raw: &str) -> Result<(), String> {
+        let value = raw.trim();
+        match key {
+            "theme" => self.config.general.theme = crate::config::validate_theme(value)?,
+            "key_bar" => self.config.general.key_bar = parse_bool_setting(value, "key_bar")?,
+            "workspace_bar" => {
+                self.config.general.workspace_bar = parse_bool_setting(value, "workspace_bar")?
+            }
+            "session_bar" => self.config.general.session_bar = parse_bool_setting(value, "session_bar")?,
+            "sidebar_group_mode" => {
+                self.config.general.sidebar_group_mode = crate::config::validate_sidebar_group_mode(value)?
+            }
+            "sidebar_visible" => {
+                let v = parse_bool_setting(value, "sidebar_visible")?;
+                self.config.general.sidebar_visible = v;
+                self.sidebar_visible = v;
+            }
+            "sidebar_width" => {
+                let v: u16 = value.parse().map_err(|_| "sidebar_width 必须是 1..=200 的整数".to_string())?;
+                if !(1..=200).contains(&v) {
+                    return Err("sidebar_width 必须是 1..=200 的整数".to_string());
+                }
+                self.config.general.sidebar_width = v;
+            }
+            "sftp_visible" => {
+                let v = parse_bool_setting(value, "sftp_visible")?;
+                self.config.general.sftp_visible = v;
+                self.sftp_visible = v;
+            }
+            "term" => {
+                if value.is_empty() {
+                    return Err("term 不能为空".to_string());
+                }
+                self.config.general.term = value.to_string();
+            }
+            "color_mode" => self.config.general.color_mode = crate::config::validate_color_mode(value)?,
+            "wheel_scroll_lines" => {
+                let v: usize =
+                    value.parse().map_err(|_| "wheel_scroll_lines 必须在 1..=50 之间".to_string())?;
+                if !(1..=50).contains(&v) {
+                    return Err("wheel_scroll_lines 必须在 1..=50 之间".to_string());
+                }
+                self.config.general.wheel_scroll_lines = v;
+                self.wheel_scroll_lines = v;
+            }
+            "bell_enabled" => {
+                let v = parse_bool_setting(value, "bell_enabled")?;
+                self.config.general.bell_enabled = v;
+                self.bell_enabled = v;
+            }
+            "persist_scrollback_lines" => {
+                self.config.general.persist_scrollback_lines = value
+                    .parse::<usize>()
+                    .map_err(|_| "persist_scrollback_lines 必须是非负整数".to_string())?;
+            }
+            "restore_workspace" => {
+                self.config.general.restore_workspace = crate::config::validate_restore_workspace(value)?
+            }
+            "restore_auto_connect" => {
+                self.config.general.restore_auto_connect = parse_bool_setting(value, "restore_auto_connect")?
+            }
+            "window_mod_key" => {
+                self.config.general.window_mod_key = crate::config::validate_window_mod_key(value)?;
+                let key_value = self.config.general.window_mod_key.clone();
+                self.effective_window_mod =
+                    keymap::effective_window_mod(&key_value, keymap::detect_super_keyboard_support());
+            }
+            "window_mod_in_terminal" => {
+                self.config.general.window_mod_in_terminal =
+                    parse_bool_setting(value, "window_mod_in_terminal")?
+            }
+            "auto_reconnect" => {
+                self.config.general.auto_reconnect = parse_bool_setting(value, "auto_reconnect")?
+            }
+            "auto_reconnect_max_attempts" => {
+                self.config.general.auto_reconnect_max_attempts =
+                    value.parse().map_err(|_| "auto_reconnect_max_attempts 必须是非负整数".to_string())?;
+            }
+            "keepalive_interval_secs" => {
+                self.config.general.keepalive_interval_secs =
+                    value.parse().map_err(|_| "keepalive_interval_secs 必须是非负整数".to_string())?;
+            }
+            "keepalive_max_misses" => {
+                let v: usize = value.parse().map_err(|_| "keepalive_max_misses 必须 ≥ 1".to_string())?;
+                if v < 1 {
+                    return Err("keepalive_max_misses 必须 ≥ 1".to_string());
+                }
+                self.config.general.keepalive_max_misses = v;
+            }
+            "connect_timeout_secs" => {
+                let v: u64 = value.parse().map_err(|_| "connect_timeout_secs 必须 ≥ 1".to_string())?;
+                if v < 1 {
+                    return Err("connect_timeout_secs 必须 ≥ 1".to_string());
+                }
+                self.config.general.connect_timeout_secs = v;
+            }
+            "host_sort" => {
+                validate_host_sort(value)?;
+                self.config.general.host_sort = value.to_string();
+                self.rebuild_visible_hosts();
+            }
+            "download_dir" => self.config.general.download_dir = value.to_string(),
+            "show_hidden_files" => {
+                let v = parse_bool_setting(value, "show_hidden_files")?;
+                self.config.general.show_hidden_files = v;
+                for rt in self.sftp_runtimes.values_mut() {
+                    rt.show_hidden = v;
+                }
+            }
+            _ => return Err(format!("未知设置项：{key}")),
+        }
+        Ok(())
+    }
+
+    /// 应用设置项（即时生效并写回 config.toml；不触碰 vault/forwards）。
+    pub fn apply_setting_value(&mut self, key: &str, raw: &str) -> Result<(), String> {
+        self.apply_setting_to_config(key, raw)?;
+        self.save_config_file_only()?;
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 设置面板：Enter 对 bool/choice 立即切换，文本/整数进入编辑。
+    pub fn activate_setting_item(&mut self, mut m: SettingsModal) -> SettingsModal {
+        let defs = setting_defs(m.category);
+        let Some(def) = defs.get(m.selected).copied() else {
+            return m;
+        };
+        if m.editing {
+            let raw = m.input.clone();
+            match self.apply_setting_value(def.key, &raw) {
+                Ok(()) => {
+                    m.editing = false;
+                    m.input.clear();
+                    m.error = None;
+                }
+                Err(e) => m.error = Some(e),
+            }
+            return m;
+        }
+        match def.kind {
+            SettingKind::Bool => {
+                let cur = self.setting_raw_value(def.key) == "true";
+                if let Err(e) = self.apply_setting_value(def.key, if cur { "false" } else { "true" }) {
+                    m.error = Some(e);
+                }
+            }
+            SettingKind::Choice(options) => {
+                let cur = self.setting_raw_value(def.key);
+                let pos = options.iter().position(|o| *o == cur).unwrap_or(0);
+                let next = options[(pos + 1) % options.len()];
+                if let Err(e) = self.apply_setting_value(def.key, next) {
+                    m.error = Some(e);
+                }
+            }
+            SettingKind::Text | SettingKind::Integer => {
+                m.editing = true;
+                m.input = self.setting_raw_value(def.key);
+                m.error = None;
+            }
+        }
+        m
+    }
+
+    /// 恢复默认：仅当前项或当前分类，并只写 config.toml。
+    pub fn reset_settings_scope(
+        &mut self,
+        category: usize,
+        index: usize,
+        whole_category: bool,
+    ) -> Result<(), String> {
+        let defaults = crate::config::GeneralConfig::default();
+        let defs = setting_defs(category);
+        let targets: Vec<SettingDef> =
+            if whole_category { defs } else { defs.get(index).copied().into_iter().collect() };
+        for def in targets {
+            let default_raw = match def.key {
+                "theme" => defaults.theme.clone(),
+                "key_bar" => defaults.key_bar.to_string(),
+                "workspace_bar" => defaults.workspace_bar.to_string(),
+                "session_bar" => defaults.session_bar.to_string(),
+                "sidebar_group_mode" => defaults.sidebar_group_mode.clone(),
+                "sidebar_visible" => defaults.sidebar_visible.to_string(),
+                "sidebar_width" => defaults.sidebar_width.to_string(),
+                "sftp_visible" => defaults.sftp_visible.to_string(),
+                "term" => defaults.term.clone(),
+                "color_mode" => defaults.color_mode.clone(),
+                "wheel_scroll_lines" => defaults.wheel_scroll_lines.to_string(),
+                "bell_enabled" => defaults.bell_enabled.to_string(),
+                "persist_scrollback_lines" => defaults.persist_scrollback_lines.to_string(),
+                "restore_workspace" => defaults.restore_workspace.clone(),
+                "restore_auto_connect" => defaults.restore_auto_connect.to_string(),
+                "window_mod_key" => defaults.window_mod_key.clone(),
+                "window_mod_in_terminal" => defaults.window_mod_in_terminal.to_string(),
+                "auto_reconnect" => defaults.auto_reconnect.to_string(),
+                "auto_reconnect_max_attempts" => defaults.auto_reconnect_max_attempts.to_string(),
+                "keepalive_interval_secs" => defaults.keepalive_interval_secs.to_string(),
+                "keepalive_max_misses" => defaults.keepalive_max_misses.to_string(),
+                "connect_timeout_secs" => defaults.connect_timeout_secs.to_string(),
+                "host_sort" => defaults.host_sort.clone(),
+                "download_dir" => defaults.download_dir.clone(),
+                "show_hidden_files" => defaults.show_hidden_files.to_string(),
+                _ => String::new(),
+            };
+            self.apply_setting_to_config(def.key, &default_raw)?;
+        }
+        self.save_config_file_only()?;
+        self.open_settings_modal_at(category, index);
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 按当前 `sidebar_group_mode` 生成侧栏显示行。
+    pub fn sidebar_view_rows(&self) -> Vec<SidebarRow> {
+        let filtered = self.filtered_host_indices();
+        if self.config.general.sidebar_group_mode.trim().eq_ignore_ascii_case("flat") {
+            return filtered.into_iter().map(|index| SidebarRow::Host { index }).collect();
+        }
+        let mut buckets: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
+        for &idx in &filtered {
+            let raw = self.hosts[idx].group.trim();
+            if raw.is_empty() {
+                buckets.entry(String::new()).or_insert_with(|| (String::new(), Vec::new())).1.push(idx);
+                continue;
+            }
+            let canonical =
+                crate::config::find_group_key(&self.config.groups, raw).unwrap_or_else(|| raw.to_string());
+            let key = crate::config::group_name_key(&canonical);
+            buckets.entry(key).or_insert_with(|| (canonical.clone(), Vec::new())).1.push(idx);
+        }
+        let only_ungrouped = buckets.len() == 1 && buckets.contains_key("");
+        if only_ungrouped {
+            return filtered.into_iter().map(|index| SidebarRow::Host { index }).collect();
+        }
+        let mut rows = Vec::new();
+        let ungrouped = buckets.remove("");
+        for (_, (name, hosts)) in buckets {
+            let color = self.effective_group_color(&name);
+            rows.push(SidebarRow::GroupHeader { name, color, count: hosts.len() });
+            rows.extend(hosts.into_iter().map(|index| SidebarRow::Host { index }));
+        }
+        if let Some((_, hosts)) = ungrouped {
+            rows.push(SidebarRow::GroupHeader {
+                name: "未分组".to_string(),
+                color: None,
+                count: hosts.len(),
+            });
+            rows.extend(hosts.into_iter().map(|index| SidebarRow::Host { index }));
+        }
+        rows
+    }
+
     /// 重新生成 `visible_hosts` 视图索引（并确保选中下标不越界）。
     pub fn rebuild_visible_hosts(&mut self) {
         self.visible_hosts = self.filtered_host_indices();
@@ -3182,6 +5563,13 @@ impl App {
         draft.validate()?;
         let draft_id = draft.id.clone();
         let mut host = draft.to_host();
+        if !host.group.trim().is_empty() {
+            if let Some(canonical) = crate::config::find_group_key(&self.config.groups, &host.group) {
+                host.group = canonical;
+            } else {
+                self.config.groups.entry(host.group.trim().to_string()).or_default();
+            }
+        }
         if host.name.trim().is_empty() {
             host.name = host.host.clone();
         }
@@ -3578,6 +5966,10 @@ impl App {
             ConfirmAction::UpdateVaultPassword { .. } => {
                 self.pending_vault_update_secret = None;
             }
+            ConfirmAction::DeleteGroup(_) => self.open_group_manager(None),
+            ConfirmAction::ResetSetting { category, index, .. } => {
+                self.open_settings_modal_at(*category, *index);
+            }
             _ => {}
         }
     }
@@ -3829,6 +6221,8 @@ impl App {
         if !user.is_empty() {
             out.username = user;
         }
+        out.pty_term = Some(self.config.general.term.clone());
+        out.pty_color_mode = Some(self.config.general.color_mode.clone());
         out
     }
 
@@ -4000,7 +6394,8 @@ impl App {
         let Some(Modal::CredentialManager(mut m)) = self.modal.take() else { return };
         if m.plaintext_verified {
             m.plaintext_shown = !m.plaintext_shown;
-            m.plaintext_until = if m.plaintext_shown { Some(Instant::now() + Duration::from_secs(60)) } else { None };
+            m.plaintext_until =
+                if m.plaintext_shown { Some(Instant::now() + Duration::from_secs(60)) } else { None };
             m.error = None;
             self.modal = Some(Modal::CredentialManager(m));
             self.force_redraw = true;
@@ -4051,11 +6446,9 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("主密码验证失败".to_string()),
         };
         self.plaintext_verify_rx = None;
-        let target_id = self.plaintext_pending_id.take().or_else(|| {
-            match self.modal.as_ref() {
-                Some(Modal::PlaintextVerify(v)) => Some(v.target_id.clone()),
-                _ => None,
-            }
+        let target_id = self.plaintext_pending_id.take().or_else(|| match self.modal.as_ref() {
+            Some(Modal::PlaintextVerify(v)) => Some(v.target_id.clone()),
+            _ => None,
         });
         match result {
             Ok(()) => {
@@ -4276,13 +6669,10 @@ impl App {
             }
             CredentialReturn::HostPairing(mut pair) => {
                 let saved_cred = self.vault.as_ref().and_then(|v| v.get(&saved_id)).cloned();
-                let full_label = saved_cred
-                    .as_ref()
-                    .map(|c| c.display_label())
-                    .unwrap_or_else(|| saved_name.clone());
-                let has_password = saved_cred
-                    .as_ref()
-                    .is_some_and(|c| c.password.as_deref().is_some_and(|p| !p.is_empty()));
+                let full_label =
+                    saved_cred.as_ref().map(|c| c.display_label()).unwrap_or_else(|| saved_name.clone());
+                let has_password =
+                    saved_cred.as_ref().is_some_and(|c| c.password.as_deref().is_some_and(|p| !p.is_empty()));
                 let has_key_passphrase = saved_cred
                     .as_ref()
                     .is_some_and(|c| c.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()));
@@ -4449,11 +6839,8 @@ impl App {
             return;
         }
         if let Some((cred_id, cred)) = valid_pairs.into_iter().next() {
-            let username = if cred.username.trim().is_empty() {
-                host.username.clone()
-            } else {
-                cred.username.clone()
-            };
+            let username =
+                if cred.username.trim().is_empty() { host.username.clone() } else { cred.username.clone() };
             self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
                 id: Some(cred_id),
                 name: cred.name,
@@ -4497,7 +6884,8 @@ impl App {
             self.set_status("找不到该凭证", StatusKind::Error);
             return;
         };
-        let username = if cred.username.trim().is_empty() { host.username.clone() } else { cred.username.clone() };
+        let username =
+            if cred.username.trim().is_empty() { host.username.clone() } else { cred.username.clone() };
         self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
             id: Some(cred_id.to_string()),
             name: cred.name,
@@ -4526,10 +6914,7 @@ impl App {
         self.validate_proxy_auth_ref(&host)?;
         if host.username.trim().is_empty() {
             let has_credential_user = host.normalized_credential_refs().iter().any(|id| {
-                self.vault
-                    .as_ref()
-                    .and_then(|v| v.get(id))
-                    .is_some_and(|c| !c.username.trim().is_empty())
+                self.vault.as_ref().and_then(|v| v.get(id)).is_some_and(|c| !c.username.trim().is_empty())
             });
             if !has_credential_user {
                 return Err("用户名不能为空：请填写用户名或配对至少一个带用户名的有效凭证".to_string());
@@ -4724,7 +7109,11 @@ impl App {
         }
         let name = {
             let d = &pair.host_editor.draft;
-            if d.name.trim().is_empty() { d.host.trim().to_string() } else { d.name.trim().to_string() }
+            if d.name.trim().is_empty() {
+                d.host.trim().to_string()
+            } else {
+                d.name.trim().to_string()
+            }
         };
         let username = pair.host_editor.draft.username.clone();
         self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
@@ -4884,10 +7273,8 @@ impl App {
         let mut new_ref: Option<String> = None;
         let result = (|| -> Result<(), String> {
             let vault = self.vault.as_mut().expect("已检查 vault");
-            if let Some(cid) = host
-                .normalized_credential_refs()
-                .into_iter()
-                .find(|id| vault.get(id).is_some())
+            if let Some(cid) =
+                host.normalized_credential_refs().into_iter().find(|id| vault.get(id).is_some())
             {
                 if let Some(mut cred) = vault.get(&cid).cloned() {
                     cred.key_passphrase = Some(input.clone());
@@ -4946,6 +7333,69 @@ impl App {
                     actions.extend(self.request_close_session(id));
                 }
             }
+            MenuCommand::ClosePane => {
+                self.focus_menu_target_pane();
+                let _ = self.menu_target_session.take();
+                actions.extend(self.request_close_focused_pane());
+            }
+            MenuCommand::CloseTab => {
+                let target = self.menu_target_session.take();
+                if let Some(id) = target {
+                    actions.extend(self.request_close_tab_for_session(id));
+                } else if let Some(pane) = self.menu_target_pane.take() {
+                    actions.extend(self.request_close_tab_for_pane(pane));
+                } else {
+                    actions.extend(self.request_close_current_tab());
+                }
+            }
+            MenuCommand::SplitVertical => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowSplitVertical));
+            }
+            MenuCommand::SplitHorizontal => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowSplitHorizontal));
+            }
+            MenuCommand::ToggleSplit => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowToggleSplit));
+            }
+            MenuCommand::LayoutTabbed => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowLayoutTabbed));
+            }
+            MenuCommand::LayoutStacked => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowLayoutStacked));
+            }
+            MenuCommand::ToggleFullscreen => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowToggleFullscreen));
+            }
+            MenuCommand::FocusParent => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowFocusParent));
+            }
+            MenuCommand::Balance => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowBalance));
+            }
+            MenuCommand::MoveLeft => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowMoveLeft));
+            }
+            MenuCommand::MoveRight => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowMoveRight));
+            }
+            MenuCommand::MoveUp => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowMoveUp));
+            }
+            MenuCommand::MoveDown => {
+                self.focus_menu_target_pane();
+                actions.extend(self.dispatch_window_intent(Intent::WindowMoveDown));
+            }
             MenuCommand::Quit => self.request_quit(),
             MenuCommand::ManageSnippets => self.open_snippet_list(),
             MenuCommand::ChangeMasterPassword => self.open_change_master_password(),
@@ -4956,6 +7406,7 @@ impl App {
             MenuCommand::DeleteHost => actions.push(Action::DeleteHost),
             MenuCommand::ImportSshConfig => actions.push(Action::ImportSshConfig),
             MenuCommand::ManageCredentials => actions.push(Action::ManageCredentials),
+            MenuCommand::ManageGroups => self.open_group_manager(None),
             MenuCommand::SetHostPassword => actions.push(Action::SetHostPassword),
             MenuCommand::SetHostKeyPassphrase => actions.push(Action::SetHostKeyPassphrase),
             MenuCommand::ConnectHost => {
@@ -4967,6 +7418,7 @@ impl App {
                 }
             }
             MenuCommand::CopyHostAddress => self.copy_host_address(),
+            MenuCommand::Settings => self.open_settings_modal(),
             MenuCommand::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 self.ensure_focus_visible();
@@ -4977,6 +7429,8 @@ impl App {
             MenuCommand::SearchScrollback => self.start_search(),
             MenuCommand::ShowHelp => {
                 self.help_scroll = 0;
+                self.help_search_active = false;
+                self.help_query.clear();
                 self.modal = Some(Modal::Help);
             }
             MenuCommand::ShowAbout => {
@@ -5034,6 +7488,7 @@ impl App {
             }
         }
         self.menu_target_session = None;
+        self.menu_target_pane = None;
         actions
     }
 
@@ -5104,6 +7559,7 @@ impl App {
 
     /// 处理鼠标事件（可注入当前时间，供滚轮手势合并测试使用）。
     pub fn handle_mouse_at(&mut self, m: MouseEvent, now: Instant) -> Vec<Action> {
+        self.reconcile_active_session_focus();
         // R7：任意鼠标输入刷新空闲自动锁定计时。
         self.touch_activity();
         self.touch_credential_manager_activity();
@@ -5136,6 +7592,18 @@ impl App {
                     self.open_host_context_menu(idx, m.column, m.row);
                 } else if let Some(idx) = self.hit_test_sftp(m.column, m.row) {
                     self.open_sftp_context_menu(idx, m.column, m.row);
+                } else if let Some(pane) = self.hit_test_pane(m.column, m.row) {
+                    let session_id = self.active_workspace().panes.get(&pane).and_then(|p| p.session_id);
+                    self.open_pane_context_menu(pane, session_id, m.column, m.row);
+                } else if self.hit_test_split_handle(m.column, m.row).is_some() {
+                    if let Some(sid) = self
+                        .focused_pane
+                        .and_then(|p| self.active_workspace().panes.get(&p))
+                        .and_then(|p| p.session_id)
+                        .or_else(|| self.active_session().map(|r| r.id))
+                    {
+                        self.open_session_context_menu(sid, m.column, m.row);
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -5146,21 +7614,110 @@ impl App {
                     self.open_bar_menu(kind);
                     return actions;
                 }
-                if let Some(hit) = self.hit_test_session_chip(m.column, m.row) {
-                    let pos = Position::new(m.column, m.row);
-                    if m.modifiers.contains(KeyModifiers::CONTROL) {
-                        self.open_session_context_menu(hit.session_id, m.column, m.row);
-                        return actions;
-                    }
-                    if hit.close_rect.contains(pos) {
-                        actions.extend(self.request_close_session(hit.session_id));
-                        return actions;
-                    }
-                    let need_sftp = self.activate_session_by_id(hit.session_id);
-                    if need_sftp {
+                if let Some(ws_id) = self.hit_test_workspace_chip(m.column, m.row) {
+                    self.switch_workspace(ws_id);
+                    if self.sftp_visible
+                        && self.active_session().is_some_and(|r| r.is_connected())
+                        && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id))
+                    {
                         actions.push(Action::ReloadSftpForActive);
                     }
                     return actions;
+                }
+                if let Some(hit) = self.hit_test_session_chip(m.column, m.row) {
+                    let pos = Position::new(m.column, m.row);
+                    let tab = self.tab_entries().get(hit.index).cloned();
+                    if m.modifiers.contains(KeyModifiers::CONTROL) {
+                        if hit.session_id != 0 {
+                            self.open_session_context_menu(hit.session_id, m.column, m.row);
+                        } else if let Some(tab) = tab {
+                            self.focus_pane(tab.pane, false);
+                        }
+                        return actions;
+                    }
+                    if hit.close_rect.contains(pos) {
+                        if hit.session_id == 0 {
+                            if let Some(tab) = tab {
+                                actions.extend(self.request_close_tab_for_pane(tab.pane));
+                            }
+                        } else {
+                            actions.extend(self.request_close_tab_for_session(hit.session_id));
+                        }
+                        return actions;
+                    }
+                    if hit.session_id == 0 {
+                        let _ = self.activate_tab_index(hit.index);
+                    } else {
+                        let need_sftp = self.activate_session_by_id(hit.session_id);
+                        if need_sftp {
+                            actions.push(Action::ReloadSftpForActive);
+                        }
+                    }
+                    return actions;
+                }
+                // 分割线：拖拽实时调整，双击 1:1。
+                if let Some((cid, orient)) = self.hit_test_split_handle(m.column, m.row) {
+                    let double = matches!(
+                        self.last_split_click,
+                        Some((prev_cid, prev_at))
+                            if prev_cid == cid && now.duration_since(prev_at) <= self.double_click_window
+                    );
+                    if double {
+                        self.last_split_click = None;
+                        self.active_workspace_mut().set_ratio(cid, 0.5);
+                        self.set_status("分割线已设为 1:1", StatusKind::Info);
+                        self.force_redraw = true;
+                        return actions;
+                    }
+                    self.last_split_click = Some((cid, now));
+                    if let Some(ws) = self.workspaces.workspaces.get(&self.workspaces.active) {
+                        if let Some(Container::Split { ratio, .. }) = ws.container(cid) {
+                            let area = self
+                                .layout
+                                .split_areas
+                                .iter()
+                                .find(|(c, _)| *c == cid)
+                                .map(|(_, r)| *r)
+                                .unwrap_or(self.layout.terminal);
+                            self.split_drag = Some(SplitDragState {
+                                container: cid,
+                                orient,
+                                area,
+                                origin: if orient == Orient::Horizontal { m.column } else { m.row },
+                                original_ratio: *ratio,
+                            });
+                        }
+                    }
+                    return actions;
+                }
+                // 点击终端 Pane：只切换焦点，不改变 Command/Terminal 模式。
+                if let Some(pane) = self.hit_test_pane(m.column, m.row) {
+                    let double = matches!(
+                        self.last_pane_click,
+                        Some((prev, prev_at))
+                            if prev == pane && now.duration_since(prev_at) <= self.double_click_window
+                    );
+                    self.last_pane_click = if double { None } else { Some((pane, now)) };
+                    let before = self.active_session().map(|r| r.id);
+                    self.focus_pane(pane, false);
+                    if self.sftp_visible
+                        && self.active_session().is_some_and(|r| Some(r.id) != before && r.is_connected())
+                        && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id))
+                    {
+                        actions.push(Action::ReloadSftpForActive);
+                    }
+                    if double {
+                        let pane_rec = self.active_workspace().panes.get(&pane).cloned();
+                        if let Some(p) = pane_rec {
+                            if p.session_id.is_none() {
+                                actions.extend(self.connect_placeholder_pane(pane));
+                                return actions;
+                            }
+                        }
+                    }
+                    if self.mode != Mode::Terminal || self.focus == Focus::Terminal {
+                        self.mouse_anchor = self.terminal_cell(&m);
+                    }
                 }
                 // Ctrl+左键等价于右键（外层终端截走右键时的替代入口）。
                 if m.modifiers.contains(KeyModifiers::CONTROL) {
@@ -5217,6 +7774,18 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = self.split_drag {
+                    let total = match drag.orient {
+                        Orient::Horizontal => drag.area.width.max(1) as f32,
+                        Orient::Vertical => drag.area.height.max(1) as f32,
+                    };
+                    let now_pos = if drag.orient == Orient::Horizontal { m.column } else { m.row };
+                    let delta = (now_pos as i32 - drag.origin as i32) as f32 / total;
+                    let ratio = crate::workspace::normalize_ratio(drag.original_ratio + delta);
+                    self.active_workspace_mut().set_ratio(drag.container, ratio);
+                    self.force_redraw = true;
+                    return actions;
+                }
                 if let Some(p) = self.url_press.as_mut() {
                     p.dragged = true;
                 }
@@ -5232,6 +7801,10 @@ impl App {
                 self.force_redraw = true;
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.split_drag.take().is_some() {
+                    self.force_redraw = true;
+                    return actions;
+                }
                 self.mouse_anchor = None;
                 if let Some(s) = self.active_session_mut() {
                     s.term.end_selection();
@@ -5379,6 +7952,14 @@ impl App {
                 false
             }
         };
+        if matches!(self.modal, Some(Modal::HostPicker(_))) {
+            let Some(Modal::HostPicker(mut p)) = self.modal.take() else { unreachable!() };
+            let before = p.selected;
+            self.host_picker_move_selection(&mut p, delta);
+            let moved = p.selected != before;
+            self.modal = Some(Modal::HostPicker(p));
+            return moved;
+        }
         match self.modal.as_mut() {
             Some(Modal::Credentials(c)) => move_sel(&mut c.selected, c.items.len(), delta),
             Some(Modal::CredentialManager(m)) => move_sel(&mut m.selected, m.entries.len(), delta),
@@ -5597,8 +8178,11 @@ impl App {
                     } else if idx == HOST_COLOR_FIELD {
                         h.field = idx;
                         h.editing = false;
-                        HostEditorModal::cycle_host_draft_color(&mut h.draft);
-                        self.modal = Some(Modal::HostEditor(h));
+                        self.open_host_color_picker(h);
+                    } else if idx == HOST_GROUP_FIELD {
+                        h.field = idx;
+                        h.editing = false;
+                        self.open_group_chooser(h);
                     } else if idx == HOST_JUMP_FIELD {
                         // 点击「跳板机」字段：直接打开跳板机选择列表。
                         h.field = idx;
@@ -5780,6 +8364,247 @@ impl App {
                     }
                 } else {
                     self.modal = Some(Modal::LoginCredentialChooser(c));
+                }
+            }
+            Modal::Settings(mut s) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Toggle => {
+                            let defs = setting_defs(s.category);
+                            if let Some(def) = defs.get(s.selected).copied() {
+                                self.modal = Some(Modal::Confirm(ConfirmModal {
+                                    message: format!("恢复设置项 “{}” 的默认值？", def.label),
+                                    action: ConfirmAction::ResetSetting {
+                                        category: s.category,
+                                        index: s.selected,
+                                        whole_category: false,
+                                    },
+                                }));
+                            } else {
+                                self.modal = Some(Modal::Settings(s));
+                            }
+                        }
+                        ModalButton::Delete => {
+                            self.modal = Some(Modal::Confirm(ConfirmModal {
+                                message: format!(
+                                    "恢复分类 “{}” 的全部默认值？不会改动主机/凭据/转发或其它分类。",
+                                    SETTING_CATEGORIES.get(s.category).copied().unwrap_or("")
+                                ),
+                                action: ConfirmAction::ResetSetting {
+                                    category: s.category,
+                                    index: 0,
+                                    whole_category: true,
+                                },
+                            }));
+                        }
+                        ModalButton::Close | ModalButton::Cancel => {}
+                        _ => self.modal = Some(Modal::Settings(s)),
+                    }
+                } else if let Some(idx) = row {
+                    if idx >= 1000 {
+                        s.category = idx - 1000;
+                        s.selected = 0;
+                        s.editing = false;
+                        s.error = None;
+                    } else if idx < setting_defs(s.category).len() {
+                        s.selected = idx;
+                        s.editing = false;
+                        s.error = None;
+                    }
+                    self.modal = Some(Modal::Settings(s));
+                } else {
+                    self.modal = Some(Modal::Settings(s));
+                }
+            }
+            Modal::GroupManager(m) => {
+                let rows = self.group_rows();
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::New => {
+                            self.open_group_name_editor(None, m.return_host_editor.map(|b| *b))
+                        }
+                        ModalButton::Edit => {
+                            if let Some(row) = rows.get(m.selected) {
+                                self.open_group_name_editor(
+                                    Some(row.name.clone()),
+                                    m.return_host_editor.map(|b| *b),
+                                );
+                            } else {
+                                self.modal = Some(Modal::GroupManager(m));
+                            }
+                        }
+                        ModalButton::Delete => {
+                            if let Some(row) = rows.get(m.selected) {
+                                self.modal = Some(Modal::Confirm(ConfirmModal {
+                                    message: format!(
+                                        "确定删除分组 “{}” 吗？将影响 {} 台主机（置为未分组）。",
+                                        row.name, row.host_count
+                                    ),
+                                    action: ConfirmAction::DeleteGroup(row.name.clone()),
+                                }));
+                            } else {
+                                self.modal = Some(Modal::GroupManager(m));
+                            }
+                        }
+                        ModalButton::Toggle => {
+                            if let Some(row) = rows.get(m.selected) {
+                                self.open_group_color_picker(&row.name);
+                            } else {
+                                self.modal = Some(Modal::GroupManager(m));
+                            }
+                        }
+                        ModalButton::Confirm => {
+                            if let Some(row) = rows.get(m.selected) {
+                                let checked = self
+                                    .hosts
+                                    .iter()
+                                    .map(|h| h.group.eq_ignore_ascii_case(&row.name))
+                                    .collect();
+                                self.modal = Some(Modal::GroupAssign(GroupAssignModal {
+                                    group: row.name.clone(),
+                                    selected: 0,
+                                    checked,
+                                    error: None,
+                                }));
+                            } else {
+                                self.modal = Some(Modal::GroupManager(m));
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => self.close_group_manager(m),
+                        _ => self.modal = Some(Modal::GroupManager(m)),
+                    }
+                } else if let Some(idx) = row {
+                    if idx < rows.len() {
+                        let mut m = m;
+                        m.selected = idx;
+                        m.error = None;
+                        self.modal = Some(Modal::GroupManager(m));
+                    } else {
+                        self.modal = Some(Modal::GroupManager(m));
+                    }
+                } else {
+                    self.modal = Some(Modal::GroupManager(m));
+                }
+            }
+            Modal::GroupNameEditor(mut e) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            let _ = self.save_group_name_editor(e);
+                        }
+                        ModalButton::Cancel | ModalButton::Close => self.cancel_group_name_editor(e),
+                        _ => self.modal = Some(Modal::GroupNameEditor(e)),
+                    }
+                } else if let Some(idx) = row {
+                    e.field = idx.min(1);
+                    e.error = None;
+                    self.modal = Some(Modal::GroupNameEditor(e));
+                } else {
+                    self.modal = Some(Modal::GroupNameEditor(e));
+                }
+            }
+            Modal::GroupChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.modal = Some(Modal::HostEditor(*c.host_editor));
+                        }
+                        _ => self.modal = Some(Modal::GroupChooser(c)),
+                    }
+                } else if let Some(idx) = row {
+                    self.activate_group_chooser_item(c, idx);
+                } else {
+                    self.modal = Some(Modal::GroupChooser(c));
+                }
+            }
+            Modal::GroupAssign(mut a) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            let checked_ids: Vec<String> = self
+                                .hosts
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| a.checked.get(*i).copied().unwrap_or(false))
+                                .map(|(_, h)| h.id.clone())
+                                .collect();
+                            match self.assign_hosts_to_group(&a.group, &checked_ids) {
+                                Ok(()) => {
+                                    let selected = self
+                                        .group_rows()
+                                        .iter()
+                                        .position(|g| g.name.eq_ignore_ascii_case(&a.group))
+                                        .unwrap_or(0);
+                                    self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                                        selected,
+                                        error: None,
+                                        return_host_editor: None,
+                                    }));
+                                }
+                                Err(err) => {
+                                    a.error = Some(err);
+                                    self.modal = Some(Modal::GroupAssign(a));
+                                }
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {
+                            let selected = self
+                                .group_rows()
+                                .iter()
+                                .position(|g| g.name.eq_ignore_ascii_case(&a.group))
+                                .unwrap_or(0);
+                            self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                                selected,
+                                error: None,
+                                return_host_editor: None,
+                            }));
+                        }
+                        _ => self.modal = Some(Modal::GroupAssign(a)),
+                    }
+                } else if let Some(idx) = row {
+                    if idx < a.checked.len() {
+                        a.checked[idx] = !a.checked[idx];
+                        a.selected = idx;
+                        a.error = None;
+                    }
+                    self.modal = Some(Modal::GroupAssign(a));
+                } else {
+                    self.modal = Some(Modal::GroupAssign(a));
+                }
+            }
+            Modal::ColorPicker(p) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            if p.custom_active {
+                                let _ = self.submit_color_picker_custom(p);
+                            } else {
+                                let idx = p.selected;
+                                self.activate_color_picker_item(p, idx);
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => self.cancel_color_picker(p),
+                        _ => self.modal = Some(Modal::ColorPicker(p)),
+                    }
+                } else if let Some(idx) = row {
+                    self.activate_color_picker_item(p, idx);
+                } else {
+                    self.modal = Some(Modal::ColorPicker(p));
+                }
+            }
+            Modal::HostPicker(p) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.modal = None;
+                            self.force_redraw = true;
+                        }
+                        _ => self.modal = Some(Modal::HostPicker(p)),
+                    }
+                } else if let Some(idx) = row {
+                    actions.extend(self.confirm_host_picker(p, idx));
+                } else {
+                    self.modal = Some(Modal::HostPicker(p));
                 }
             }
             Modal::AuthRecovery(m) => {
@@ -6299,11 +9124,20 @@ impl App {
                     self.modal = Some(Modal::SnippetEditor(e));
                 }
             }
+            Modal::QuickHelp => {
+                if button.is_none() {
+                    self.modal = Some(Modal::QuickHelp);
+                } else {
+                    self.help_scroll = 0;
+                }
+            }
             Modal::Help => {
                 if button.is_none() {
                     self.modal = Some(Modal::Help);
                 } else {
                     self.help_scroll = 0;
+                    self.help_search_active = false;
+                    self.help_query.clear();
                 }
             }
             Modal::Message { title, body } => {
@@ -6317,7 +9151,20 @@ impl App {
 
     /// 鼠标坐标 → 终端区域内的单元格坐标。
     fn terminal_cell(&self, m: &MouseEvent) -> Option<(u16, u16)> {
-        let area = self.layout.terminal;
+        let area = if self.layout.pane_rects.len() > 1 {
+            let rect = self
+                .focused_pane
+                .and_then(|p| self.layout.pane_rects.iter().find(|(id, _)| *id == p).map(|(_, r)| *r))?;
+            if rect.width > 2 && rect.height > 2 {
+                Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
+            } else {
+                rect
+            }
+        } else if let Some((_, rect)) = self.layout.pane_rects.first() {
+            *rect
+        } else {
+            self.layout.terminal
+        };
         if area.width == 0 || area.height == 0 {
             return None;
         }
@@ -6334,6 +9181,7 @@ impl App {
 
     /// 处理按键。
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        self.reconcile_active_session_focus();
         // R7：任意按键输入刷新空闲自动锁定计时。
         self.touch_activity();
         self.touch_credential_manager_activity();
@@ -6346,9 +9194,24 @@ impl App {
             return self.handle_menu_key(key);
         }
 
-        // 复制 / 粘贴：Ctrl+Shift+C/V 与 macOS 的 Command+C/V 都可以（两种模式下都可用）。
+        // 优先级 1：复制 / 粘贴（Ctrl+Shift+C/V、Command+C/V）；高于窗口 Mod 层。
         if let Some(action) = clipboard_action(&key) {
             return vec![action];
+        }
+
+        // resize 模式优先消费 hjkl/方向键与 Enter/Esc。
+        if let Some(actions) = self.handle_resize_mode_key(key) {
+            return actions;
+        }
+
+        // 优先级 2：窗口 Mod 层（Command 模式默认拦截；Terminal 模式由 window_mod_in_terminal 控制）。
+        let window_allowed = self.mode == Mode::Command || self.config.general.window_mod_in_terminal;
+        if window_allowed {
+            if let Some(intent) =
+                keymap::window_intent_for_key(&key, self.effective_window_mod, &self.key_overrides)
+            {
+                return self.dispatch_window_intent(intent);
+            }
         }
 
         // 过滤输入状态优先于命令模式单键。
@@ -6396,10 +9259,9 @@ impl App {
             && key.code == KeyCode::Char('p')
             && key.modifiers.is_empty()
             && self.active_auth_failure().is_some()
+            && self.open_auth_recovery_modal()
         {
-            if self.open_auth_recovery_modal() {
-                return Vec::new();
-            }
+            return Vec::new();
         }
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Vec::new();
@@ -6431,8 +9293,17 @@ impl App {
         match intent {
             Intent::Help => {
                 self.help_scroll = 0;
+                self.help_search_active = false;
+                self.help_query.clear();
+                self.modal = Some(Modal::QuickHelp);
+            }
+            Intent::ManualHelp => {
+                self.help_scroll = 0;
+                self.help_search_active = false;
+                self.help_query.clear();
                 self.modal = Some(Modal::Help);
             }
+            Intent::Settings => self.open_settings_modal(),
             Intent::Quit => self.request_quit(),
             Intent::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
@@ -6446,12 +9317,27 @@ impl App {
                     actions.push(Action::ToggleSftp);
                 }
             }
-            Intent::Reconnect => actions.push(Action::Reconnect),
+            Intent::Reconnect => {
+                let placeholder =
+                    (self.focus == Focus::Terminal).then_some(self.focused_pane).flatten().filter(|pane| {
+                        self.active_workspace().panes.get(pane).is_some_and(|p| p.session_id.is_none())
+                    });
+                if let Some(pane) = placeholder {
+                    actions.extend(self.connect_placeholder_pane(pane));
+                } else {
+                    actions.push(Action::Reconnect);
+                }
+            }
             Intent::Disconnect => actions.push(Action::Disconnect),
             Intent::CloseSession => {
-                if let Some(id) = self.active_session().map(|r| r.id) {
+                if self.focused_pane.is_some() && !self.active_workspace().panes.is_empty() {
+                    actions.extend(self.request_close_current_tab());
+                } else if let Some(id) = self.active_session().map(|r| r.id) {
                     actions.extend(self.request_close_session(id));
                 }
+            }
+            Intent::WindowNewTab => {
+                actions.extend(self.dispatch_window_intent(Intent::WindowNewTab));
             }
             Intent::SelectSession => {}
             Intent::ImportSshConfig => actions.push(Action::ImportSshConfig),
@@ -6466,7 +9352,17 @@ impl App {
             }
             Intent::CycleFocusNext => self.cycle_focus(),
             Intent::CycleFocusPrev => self.cycle_focus_back(),
-            Intent::EnterTerminalMode => self.enter_terminal_mode(),
+            Intent::EnterTerminalMode => {
+                let placeholder =
+                    (self.focus == Focus::Terminal).then_some(self.focused_pane).flatten().filter(|pane| {
+                        self.active_workspace().panes.get(pane).is_some_and(|p| p.session_id.is_none())
+                    });
+                if let Some(pane) = placeholder {
+                    actions.extend(self.connect_placeholder_pane(pane));
+                } else {
+                    self.enter_terminal_mode();
+                }
+            }
             Intent::StartFilter => self.start_filter(),
             Intent::ScrollLineDown => {
                 self.scroll_line(KeyCode::Down);
@@ -7383,9 +10279,10 @@ impl App {
                             } else if h.field == HOST_CREDENTIAL_FIELD {
                                 // 凭证字段：打开多选配对弹窗。
                                 self.open_credential_pairing(h);
+                            } else if h.field == HOST_GROUP_FIELD {
+                                self.open_group_chooser(h);
                             } else if h.field == HOST_COLOR_FIELD {
-                                HostEditorModal::cycle_host_draft_color(&mut h.draft);
-                                self.modal = Some(Modal::HostEditor(h));
+                                self.open_host_color_picker(h);
                             } else if h.field == HOST_JUMP_FIELD {
                                 // 跳板机字段：打开跳板机选择列表（已有主机 / 无）。
                                 self.open_jump_chooser(h);
@@ -7458,7 +10355,9 @@ impl App {
                             self.modal = Some(Modal::PlaintextVerify(v));
                         }
                         KeyCode::Char(c)
-                            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                            if !key.modifiers.intersects(
+                                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                            ) =>
                         {
                             v.input.push(c);
                             v.error = None;
@@ -7683,6 +10582,438 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::CredentialEditChooser(c)),
             },
+            Modal::Settings(mut s) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if s.editing {
+                    match key.code {
+                        KeyCode::Esc => {
+                            s.editing = false;
+                            s.input.clear();
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        KeyCode::Enter => {
+                            let next = self.activate_setting_item(s);
+                            self.modal = Some(Modal::Settings(next));
+                        }
+                        KeyCode::Backspace => {
+                            s.input.pop();
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        KeyCode::Char(c)
+                            if !ctrl
+                                && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                        {
+                            s.input.push(c);
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        _ => self.modal = Some(Modal::Settings(s)),
+                    }
+                } else {
+                    let defs = setting_defs(s.category);
+                    match key.code {
+                        KeyCode::Esc => {}
+                        KeyCode::Left | KeyCode::BackTab => {
+                            s.category =
+                                (s.category + SETTING_CATEGORIES.len() - 1) % SETTING_CATEGORIES.len();
+                            s.selected = 0;
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        KeyCode::Right | KeyCode::Tab => {
+                            s.category = (s.category + 1) % SETTING_CATEGORIES.len();
+                            s.selected = 0;
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            s.selected = s.selected.saturating_sub(1);
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if s.selected + 1 < defs.len() {
+                                s.selected += 1;
+                            }
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        }
+                        KeyCode::Enter => {
+                            let next = self.activate_setting_item(s);
+                            self.modal = Some(Modal::Settings(next));
+                        }
+                        KeyCode::Char('r') => {
+                            if let Some(def) = defs.get(s.selected).copied() {
+                                self.modal = Some(Modal::Confirm(ConfirmModal {
+                                    message: format!("恢复设置项 “{}” 的默认值？", def.label),
+                                    action: ConfirmAction::ResetSetting {
+                                        category: s.category,
+                                        index: s.selected,
+                                        whole_category: false,
+                                    },
+                                }));
+                            }
+                        }
+                        KeyCode::Char('R') => {
+                            self.modal = Some(Modal::Confirm(ConfirmModal {
+                                message: format!(
+                                    "恢复分类 “{}” 的全部默认值？不会改动主机/凭据/转发或其它分类。",
+                                    SETTING_CATEGORIES.get(s.category).copied().unwrap_or("")
+                                ),
+                                action: ConfirmAction::ResetSetting {
+                                    category: s.category,
+                                    index: 0,
+                                    whole_category: true,
+                                },
+                            }));
+                        }
+                        _ => self.modal = Some(Modal::Settings(s)),
+                    }
+                }
+            }
+            Modal::GroupManager(mut m) => {
+                let rows = self.group_rows();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => self.close_group_manager(m),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        m.selected = m.selected.saturating_sub(1);
+                        m.error = None;
+                        self.modal = Some(Modal::GroupManager(m));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if m.selected + 1 < rows.len() {
+                            m.selected += 1;
+                        }
+                        m.error = None;
+                        self.modal = Some(Modal::GroupManager(m));
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        m.selected = 0;
+                        self.modal = Some(Modal::GroupManager(m));
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        m.selected = rows.len().saturating_sub(1);
+                        self.modal = Some(Modal::GroupManager(m));
+                    }
+                    KeyCode::Char('n') => {
+                        self.open_group_name_editor(None, m.return_host_editor.map(|b| *b));
+                    }
+                    KeyCode::Char('e') | KeyCode::Enter => {
+                        if let Some(row) = rows.get(m.selected) {
+                            self.open_group_name_editor(
+                                Some(row.name.clone()),
+                                m.return_host_editor.map(|b| *b),
+                            );
+                        } else {
+                            m.error = Some("没有可编辑的分组".to_string());
+                            self.modal = Some(Modal::GroupManager(m));
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(row) = rows.get(m.selected) {
+                            self.modal = Some(Modal::Confirm(ConfirmModal {
+                                message: format!(
+                                    "确定删除分组 “{}” 吗？将影响 {} 台主机（置为未分组）。",
+                                    row.name, row.host_count
+                                ),
+                                action: ConfirmAction::DeleteGroup(row.name.clone()),
+                            }));
+                        } else {
+                            m.error = Some("没有可删除的分组".to_string());
+                            self.modal = Some(Modal::GroupManager(m));
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(row) = rows.get(m.selected) {
+                            self.open_group_color_picker(&row.name);
+                        } else {
+                            m.error = Some("没有可设置颜色的分组".to_string());
+                            self.modal = Some(Modal::GroupManager(m));
+                        }
+                    }
+                    KeyCode::Char('m') => {
+                        if let Some(row) = rows.get(m.selected) {
+                            let checked =
+                                self.hosts.iter().map(|h| h.group.eq_ignore_ascii_case(&row.name)).collect();
+                            self.modal = Some(Modal::GroupAssign(GroupAssignModal {
+                                group: row.name.clone(),
+                                selected: 0,
+                                checked,
+                                error: None,
+                            }));
+                        } else {
+                            m.error = Some("没有可分配主机的分组".to_string());
+                            self.modal = Some(Modal::GroupManager(m));
+                        }
+                    }
+                    _ => self.modal = Some(Modal::GroupManager(m)),
+                }
+            }
+            Modal::GroupNameEditor(mut e) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                    let _ = self.save_group_name_editor(e);
+                } else {
+                    match key.code {
+                        KeyCode::Esc => self.cancel_group_name_editor(e),
+                        KeyCode::Up => {
+                            e.field = e.field.saturating_sub(1);
+                            e.error = None;
+                            self.modal = Some(Modal::GroupNameEditor(e));
+                        }
+                        KeyCode::Down | KeyCode::Tab => {
+                            e.field = (e.field + 1) % 2;
+                            e.error = None;
+                            self.modal = Some(Modal::GroupNameEditor(e));
+                        }
+                        KeyCode::BackTab => {
+                            e.field = (e.field + 1) % 2;
+                            e.error = None;
+                            self.modal = Some(Modal::GroupNameEditor(e));
+                        }
+                        KeyCode::Enter if e.field == 0 => {
+                            e.field = 1;
+                            e.error = None;
+                            self.modal = Some(Modal::GroupNameEditor(e));
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') if e.field == 1 => {
+                            self.open_group_name_color_picker(e);
+                        }
+                        KeyCode::Backspace if e.field == 0 => {
+                            e.input.pop();
+                            e.error = None;
+                            self.modal = Some(Modal::GroupNameEditor(e));
+                        }
+                        KeyCode::Char(c)
+                            if e.field == 0
+                                && !ctrl
+                                && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                        {
+                            e.input.push(c);
+                            e.error = None;
+                            self.modal = Some(Modal::GroupNameEditor(e));
+                        }
+                        _ => self.modal = Some(Modal::GroupNameEditor(e)),
+                    }
+                }
+            }
+            Modal::GroupChooser(mut c) => match key.code {
+                KeyCode::Esc => self.modal = Some(Modal::HostEditor(*c.host_editor)),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::GroupChooser(c));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if c.selected + 1 < c.items.len() {
+                        c.selected += 1;
+                    }
+                    self.modal = Some(Modal::GroupChooser(c));
+                }
+                KeyCode::Enter => {
+                    let idx = c.selected;
+                    self.activate_group_chooser_item(c, idx);
+                }
+                _ => self.modal = Some(Modal::GroupChooser(c)),
+            },
+            Modal::GroupAssign(mut a) => match key.code {
+                KeyCode::Esc => {
+                    let selected = self
+                        .group_rows()
+                        .iter()
+                        .position(|g| g.name.eq_ignore_ascii_case(&a.group))
+                        .unwrap_or(0);
+                    self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                        selected,
+                        error: None,
+                        return_host_editor: None,
+                    }));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    a.selected = a.selected.saturating_sub(1);
+                    self.modal = Some(Modal::GroupAssign(a));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if a.selected + 1 < a.checked.len() {
+                        a.selected += 1;
+                    }
+                    self.modal = Some(Modal::GroupAssign(a));
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if let Some(slot) = a.checked.get_mut(a.selected) {
+                        *slot = !*slot;
+                    }
+                    self.modal = Some(Modal::GroupAssign(a));
+                }
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let checked_ids: Vec<String> = self
+                        .hosts
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| a.checked.get(*i).copied().unwrap_or(false))
+                        .map(|(_, h)| h.id.clone())
+                        .collect();
+                    match self.assign_hosts_to_group(&a.group, &checked_ids) {
+                        Ok(()) => {
+                            let selected = self
+                                .group_rows()
+                                .iter()
+                                .position(|g| g.name.eq_ignore_ascii_case(&a.group))
+                                .unwrap_or(0);
+                            self.modal = Some(Modal::GroupManager(GroupManagerModal {
+                                selected,
+                                error: None,
+                                return_host_editor: None,
+                            }));
+                        }
+                        Err(err) => {
+                            a.error = Some(err);
+                            self.modal = Some(Modal::GroupAssign(a));
+                        }
+                    }
+                }
+                _ => self.modal = Some(Modal::GroupAssign(a)),
+            },
+            Modal::ColorPicker(mut p) => {
+                if p.custom_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            p.custom_active = false;
+                            p.error = None;
+                            self.modal = Some(Modal::ColorPicker(p));
+                        }
+                        KeyCode::Enter => {
+                            let _ = self.submit_color_picker_custom(p);
+                        }
+                        KeyCode::Backspace => {
+                            p.custom_input.pop();
+                            p.error = None;
+                            self.modal = Some(Modal::ColorPicker(p));
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.intersects(
+                                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                            ) =>
+                        {
+                            p.custom_input.push(c);
+                            p.error = None;
+                            self.modal = Some(Modal::ColorPicker(p));
+                        }
+                        _ => self.modal = Some(Modal::ColorPicker(p)),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => self.cancel_color_picker(p),
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            p.selected = p.selected.saturating_sub(1);
+                            p.error = None;
+                            self.modal = Some(Modal::ColorPicker(p));
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if p.selected + 1 < p.items.len() {
+                                p.selected += 1;
+                            }
+                            p.error = None;
+                            self.modal = Some(Modal::ColorPicker(p));
+                        }
+                        KeyCode::Enter => {
+                            let idx = p.selected;
+                            self.activate_color_picker_item(p, idx);
+                        }
+                        _ => self.modal = Some(Modal::ColorPicker(p)),
+                    }
+                }
+            }
+            Modal::HostPicker(mut p) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if p.filter.active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            p.filter.reset();
+                            p.error = None;
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Enter => {
+                            let idx = p.selected;
+                            actions.extend(self.confirm_host_picker(p, idx));
+                        }
+                        KeyCode::Backspace => {
+                            p.filter.backspace();
+                            self.host_picker_move_selection(&mut p, 0);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Delete => {
+                            p.filter.delete();
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Left => {
+                            p.filter.move_left();
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Right => {
+                            p.filter.move_right();
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Home => {
+                            p.filter.move_home();
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::End => {
+                            p.filter.move_end();
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Char('u') if ctrl => {
+                            p.filter.clear();
+                            self.host_picker_move_selection(&mut p, 0);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.intersects(
+                                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                            ) =>
+                        {
+                            p.filter.insert_char(c);
+                            self.host_picker_move_selection(&mut p, 0);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        _ => self.modal = Some(Modal::HostPicker(p)),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.modal = None;
+                            self.force_redraw = true;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.host_picker_move_selection(&mut p, -1);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            self.host_picker_move_selection(&mut p, 1);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Home | KeyCode::Char('g') => {
+                            self.host_picker_move_selection(&mut p, -1000);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::End | KeyCode::Char('G') => {
+                            self.host_picker_move_selection(&mut p, 1000);
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Char('/') => {
+                            p.filter.active = true;
+                            p.filter.cursor = p.filter.char_len();
+                            self.modal = Some(Modal::HostPicker(p));
+                        }
+                        KeyCode::Enter => {
+                            let idx = p.selected;
+                            actions.extend(self.confirm_host_picker(p, idx));
+                        }
+                        _ => self.modal = Some(Modal::HostPicker(p)),
+                    }
+                }
+            }
             Modal::AuthRecovery(mut m) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.modal = None;
@@ -7698,7 +11029,10 @@ impl App {
                     }
                     self.modal = Some(Modal::AuthRecovery(m));
                 }
-                KeyCode::Enter => { let idx = m.selected; self.activate_auth_recovery_option(m, idx); }
+                KeyCode::Enter => {
+                    let idx = m.selected;
+                    self.activate_auth_recovery_option(m, idx);
+                }
                 _ => self.modal = Some(Modal::AuthRecovery(m)),
             },
             Modal::CredentialPair(mut p) => {
@@ -8568,38 +11902,136 @@ impl App {
                     }
                 }
             }
-            Modal::Help => match key.code {
+            Modal::QuickHelp => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     self.help_scroll = 0;
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.help_scroll = (self.help_scroll + 1).min(self.help_max_scroll);
-                    self.modal = Some(Modal::Help);
+                    self.modal = Some(Modal::QuickHelp);
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     self.help_scroll = self.help_scroll.saturating_sub(1);
-                    self.modal = Some(Modal::Help);
+                    self.modal = Some(Modal::QuickHelp);
                 }
                 KeyCode::PageDown => {
                     self.help_scroll = (self.help_scroll + 10).min(self.help_max_scroll);
-                    self.modal = Some(Modal::Help);
+                    self.modal = Some(Modal::QuickHelp);
                 }
                 KeyCode::PageUp => {
                     self.help_scroll = self.help_scroll.saturating_sub(10);
-                    self.modal = Some(Modal::Help);
+                    self.modal = Some(Modal::QuickHelp);
                 }
-                KeyCode::Char('g') | KeyCode::Home => {
+                KeyCode::Char('H') | KeyCode::F(1) => {
                     self.help_scroll = 0;
+                    self.help_search_active = false;
+                    self.help_query.clear();
                     self.modal = Some(Modal::Help);
                 }
-                KeyCode::Char('G') | KeyCode::End => {
-                    self.help_scroll = self.help_max_scroll;
-                    self.modal = Some(Modal::Help);
-                }
-                _ => {
-                    self.modal = Some(Modal::Help);
-                }
+                _ => self.modal = Some(Modal::QuickHelp),
             },
+            Modal::Help => {
+                if self.help_search_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.help_search_active = false;
+                            self.help_query.clear();
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Enter => {
+                            self.help_search_active = false;
+                            let q = self.help_query.trim().to_lowercase();
+                            if !q.is_empty() {
+                                let lines = keymap::help_lines(self, 106);
+                                if let Some(idx) =
+                                    lines.iter().position(|line| line.text.to_lowercase().contains(&q))
+                                {
+                                    self.help_scroll = idx;
+                                } else {
+                                    self.set_status(
+                                        format!("帮助中未找到 “{}”", self.help_query.trim()),
+                                        StatusKind::Info,
+                                    );
+                                }
+                            }
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Backspace => {
+                            self.help_query.pop();
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.intersects(
+                                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                            ) =>
+                        {
+                            self.help_query.push(c);
+                            self.modal = Some(Modal::Help);
+                        }
+                        _ => self.modal = Some(Modal::Help),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                            self.help_scroll = 0;
+                            self.help_search_active = false;
+                            self.help_query.clear();
+                        }
+                        KeyCode::Char('/') => {
+                            self.help_search_active = true;
+                            self.help_query.clear();
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char('n') if !self.help_query.is_empty() => {
+                            let q = self.help_query.trim().to_lowercase();
+                            if !q.is_empty() {
+                                let lines = keymap::help_lines(self, 106);
+                                let hits: Vec<usize> = lines
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, line)| line.text.to_lowercase().contains(&q))
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if !hits.is_empty() {
+                                    self.help_scroll = hits
+                                        .into_iter()
+                                        .find(|i| *i > self.help_scroll)
+                                        .unwrap_or(self.help_scroll);
+                                    self.help_scroll = self.help_scroll.min(self.help_max_scroll);
+                                }
+                            }
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            self.help_scroll = (self.help_scroll + 1).min(self.help_max_scroll);
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            self.help_scroll = self.help_scroll.saturating_sub(1);
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::PageDown => {
+                            self.help_scroll = (self.help_scroll + 10).min(self.help_max_scroll);
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::PageUp => {
+                            self.help_scroll = self.help_scroll.saturating_sub(10);
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char('g') | KeyCode::Home => {
+                            self.help_scroll = 0;
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char('G') | KeyCode::End => {
+                            self.help_scroll = self.help_max_scroll;
+                            self.modal = Some(Modal::Help);
+                        }
+                        _ => {
+                            self.modal = Some(Modal::Help);
+                        }
+                    }
+                }
+            }
             Modal::Message { title, body } => {
                 if !matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                     self.modal = Some(Modal::Message { title, body });
@@ -8682,10 +12114,7 @@ impl App {
                 if has_kp {
                     return None;
                 }
-                let Some(path) = host.private_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                else {
-                    return None;
-                };
+                let path = host.private_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
                 let path = crate::ssh::expand_tilde(path);
                 match russh::keys::load_secret_key(&path, None) {
                     Ok(_) => None,
@@ -8748,7 +12177,11 @@ impl App {
         if include_manual {
             items.push(LoginCredentialItem {
                 credential_id: None,
-                label: if role == Role::Jump { "手动输入跳板机密码…".to_string() } else { "手动输入…".to_string() },
+                label: if role == Role::Jump {
+                    "手动输入跳板机密码…".to_string()
+                } else {
+                    "手动输入…".to_string()
+                },
                 has_password: false,
                 has_key_passphrase: false,
                 current: false,
@@ -8800,11 +12233,9 @@ impl App {
         let CredentialTarget::ProtocolAuth { request } = target else { return };
         let slot = self.credential_slot_for_request(request);
         let (credential_id, credential_name, manual) = match source {
-            CredentialSource::Vault(id) => (
-                Some(id.clone()),
-                self.vault.as_ref().and_then(|v| v.get(id)).map(|c| c.name.clone()),
-                false,
-            ),
+            CredentialSource::Vault(id) => {
+                (Some(id.clone()), self.vault.as_ref().and_then(|v| v.get(id)).map(|c| c.name.clone()), false)
+            }
             CredentialSource::Manual => (None, None, true),
         };
         if let Some(rec) = self.record_by_id_mut(request.session_id) {
@@ -8827,16 +12258,17 @@ impl App {
             return None;
         }
         let kind = rec.auth_failure_kind?;
-        let slot = rec.auth_failure_slot.clone().or_else(|| rec.last_credential_slot.clone()).unwrap_or_else(|| {
-            crate::session::CredentialSlot::target(
-                rec.host_id.clone(),
-                rec.host_label.clone(),
-                match kind {
-                    AuthRejectKind::Password => CredentialKind::Password,
-                    _ => CredentialKind::KeyPassphrase,
-                },
-            )
-        });
+        let slot =
+            rec.auth_failure_slot.clone().or_else(|| rec.last_credential_slot.clone()).unwrap_or_else(|| {
+                crate::session::CredentialSlot::target(
+                    rec.host_id.clone(),
+                    rec.host_label.clone(),
+                    match kind {
+                        AuthRejectKind::Password => CredentialKind::Password,
+                        _ => CredentialKind::KeyPassphrase,
+                    },
+                )
+            });
         Some((rec.id, slot, kind))
     }
 
@@ -8861,7 +12293,11 @@ impl App {
     }
 
     /// 根据槽位找到目标/跳板机配置（优先当前内存配置，回退会话快照）。
-    pub fn host_for_slot(&self, session_id: SessionId, slot: &crate::session::CredentialSlot) -> Option<HostConfig> {
+    pub fn host_for_slot(
+        &self,
+        session_id: SessionId,
+        slot: &crate::session::CredentialSlot,
+    ) -> Option<HostConfig> {
         let rec = self.record_by_id(session_id)?;
         let live = self.hosts.iter().find(|h| h.id == slot.host_id).cloned();
         if slot.role == Role::Jump {
@@ -8872,7 +12308,12 @@ impl App {
     }
 
     /// 打开认证失败后的掩码重输框。
-    pub fn open_auth_reenter_input(&mut self, session_id: SessionId, slot: crate::session::CredentialSlot, kind: AuthRejectKind) {
+    pub fn open_auth_reenter_input(
+        &mut self,
+        session_id: SessionId,
+        slot: crate::session::CredentialSlot,
+        kind: AuthRejectKind,
+    ) {
         let host = self.host_for_slot(session_id, &slot);
         let label = host.as_ref().map(|h| h.display_name()).unwrap_or_else(|| slot.host_label.clone());
         let target_hint = host.as_ref().map(|h| h.target()).unwrap_or_default();
@@ -8902,7 +12343,11 @@ impl App {
     }
 
     /// 打开认证失败后的“更换凭证”列表（按该跳配对规则）。
-    pub fn open_auth_change_credential(&mut self, session_id: SessionId, slot: crate::session::CredentialSlot) -> bool {
+    pub fn open_auth_change_credential(
+        &mut self,
+        session_id: SessionId,
+        slot: crate::session::CredentialSlot,
+    ) -> bool {
         let origin = ConnectionOrigin::Recovery { session_id, slot: slot.clone() };
         let title = format!("更换凭证（{}）", slot.host_label);
         let current = self
@@ -8960,9 +12405,8 @@ impl App {
         slot: &crate::session::CredentialSlot,
     ) -> Result<(), String> {
         let (cred_id, secret, field_kind) = {
-            let rec = self
-                .record_by_id(session_id)
-                .ok_or_else(|| "会话已关闭，无法更新凭证库".to_string())?;
+            let rec =
+                self.record_by_id(session_id).ok_or_else(|| "会话已关闭，无法更新凭证库".to_string())?;
             let kind = if slot.kind == CredentialKind::KeyPassphrase
                 || rec.auth_failure_kind == Some(AuthRejectKind::KeyPassphrase)
             {
@@ -8975,10 +12419,8 @@ impl App {
                 .source_for(slot.role, kind)
                 .or_else(|| rec.creds.source_for(slot.role, slot.kind))
                 .ok_or_else(|| "找不到本次失败所用凭据来源".to_string())?;
-            let id = source
-                .credential_id
-                .clone()
-                .ok_or_else(|| "本次密码为手动输入，不写入凭据库".to_string())?;
+            let id =
+                source.credential_id.clone().ok_or_else(|| "本次密码为手动输入，不写入凭据库".to_string())?;
             let secret = rec
                 .creds
                 .secret_for(slot.role, kind)
@@ -9033,19 +12475,17 @@ impl App {
         };
         match target {
             CredentialTarget::ProtocolAuth { request } => match request.role {
-                Role::Jump => self
-                    .record_by_id(request.session_id)
-                    .and_then(|r| r.jump_host.as_ref())
-                    .and_then(primary),
+                Role::Jump => {
+                    self.record_by_id(request.session_id).and_then(|r| r.jump_host.as_ref()).and_then(primary)
+                }
                 Role::Proxy => None,
-                Role::Target => self
-                    .record_by_id(request.session_id)
-                    .and_then(|r| primary(&r.host))
-                    .or_else(|| {
+                Role::Target => {
+                    self.record_by_id(request.session_id).and_then(|r| primary(&r.host)).or_else(|| {
                         self.record_by_id(request.session_id)
                             .and_then(|r| self.hosts.iter().find(|h| h.id == r.host_id))
                             .and_then(primary)
-                    }),
+                    })
+                }
             },
             CredentialTarget::ShellPrompt { session } => {
                 self.record_by_id(*session).and_then(|r| primary(&r.host))
@@ -9131,10 +12571,7 @@ impl App {
             Role::Target => Some(rec.host.clone()),
             Role::Proxy => None,
         });
-        let pairs = host
-            .as_ref()
-            .map(|h| self.valid_paired_credentials_for_host(h))
-            .unwrap_or_default();
+        let pairs = host.as_ref().map(|h| self.valid_paired_credentials_for_host(h)).unwrap_or_default();
         if pairs.len() == 1 {
             let (cred_id, cred) = pairs[0].clone();
             let secret = match request.kind {
@@ -9176,9 +12613,15 @@ impl App {
             };
             self.modal = Some(Modal::TextInput(TextInputModal {
                 title,
-                hint: format!("配对凭证 “{}” 缺少{}；仅本次连接使用，不保存", cred.name, request.kind.label()),
+                hint: format!(
+                    "配对凭证 “{}” 缺少{}；仅本次连接使用，不保存",
+                    cred.name,
+                    request.kind.label()
+                ),
                 input: String::new(),
-                target: TextTarget::ManualPassword { target: Box::new(CredentialTarget::ProtocolAuth { request }) },
+                target: TextTarget::ManualPassword {
+                    target: Box::new(CredentialTarget::ProtocolAuth { request }),
+                },
                 error: None,
             }));
             self.force_redraw = true;
@@ -9238,10 +12681,7 @@ impl App {
                 self.record_by_id(*session).map(|rec| rec.host.clone())
             }
         };
-        let pairs = host
-            .as_ref()
-            .map(|h| self.valid_paired_credentials_for_host(h))
-            .unwrap_or_default();
+        let pairs = host.as_ref().map(|h| self.valid_paired_credentials_for_host(h)).unwrap_or_default();
         let mut items = Vec::new();
         if pairs.is_empty() {
             items = self.credential_items_for_kind(kind);
@@ -9540,7 +12980,9 @@ impl App {
             if let Some(auth_kind) = reason.auth_reject_kind() {
                 let rejected_role = reason.auth_reject_role().unwrap_or(Role::Target);
                 let fallback_kind = match auth_kind {
-                    AuthRejectKind::KeyPassphrase | AuthRejectKind::PublicKey => CredentialKind::KeyPassphrase,
+                    AuthRejectKind::KeyPassphrase | AuthRejectKind::PublicKey => {
+                        CredentialKind::KeyPassphrase
+                    }
                     AuthRejectKind::Password => CredentialKind::Password,
                 };
                 let (fallback_host_id, fallback_label) = {
@@ -9560,10 +13002,7 @@ impl App {
                     .clone()
                     .filter(|s| s.role == rejected_role)
                     .or_else(|| {
-                        self.sessions[idx]
-                            .auth_failure_slot
-                            .clone()
-                            .filter(|s| s.role == rejected_role)
+                        self.sessions[idx].auth_failure_slot.clone().filter(|s| s.role == rejected_role)
                     })
                     .unwrap_or_else(|| crate::session::CredentialSlot {
                         role: rejected_role,
@@ -11296,6 +14735,15 @@ impl HostEditorModal {
     }
 }
 
+/// 解析设置布尔文本。
+fn parse_bool_setting(value: &str, key: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" | "on" | "是" => Ok(true),
+        "false" | "no" | "0" | "off" | "否" => Ok(false),
+        _ => Err(format!("{key} 必须是布尔值（是/否）")),
+    }
+}
+
 /// 解析端口输入（1..=65535），返回中文错误。
 pub fn parse_port_input(input: &str, label: &str) -> Result<u16, String> {
     match input.trim().parse::<u32>() {
@@ -11334,6 +14782,16 @@ pub enum Action {
     /// 认证失败后以当前内存凭据立即开始新 attempt（不更新凭据库）。
     RetrySessionNow {
         session_id: SessionId,
+    },
+    /// 关闭指定 Pane（可选关联会话由主循环关闭会话记录）。
+    ClosePane {
+        pane: PaneId,
+        session: Option<SessionId>,
+    },
+    /// 关闭整个 Tab（占位 Pane 与会话记录都清理）。
+    CloseTab {
+        panes: Vec<PaneId>,
+        sessions: Vec<SessionId>,
     },
     /// 断开当前会话（保留记录与只读终端内容）。
     Disconnect,
@@ -11528,20 +14986,26 @@ fn clipboard_action(key: &KeyEvent) -> Option<Action> {
     let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
     // 统一匹配器：大写 spec + CONTROL|SHIFT 同时兼容 Char('C') 与 Char('c')+SHIFT
     // 两种终端上报形态；macOS 的 SUPER+C/V 保留小写与大写形态。
+    let super_only = key.modifiers == KeyModifiers::SUPER;
     let copy = [
         KeySpec { code: KeyCode::Char('C'), modifiers: ctrl_shift },
-        KeySpec { code: KeyCode::Char('c'), modifiers: KeyModifiers::SUPER },
-        KeySpec { code: KeyCode::Char('C'), modifiers: KeyModifiers::SUPER },
+        KeySpec { code: KeyCode::Char('c'), modifiers: ctrl_shift },
     ];
     let paste = [
         KeySpec { code: KeyCode::Char('V'), modifiers: ctrl_shift },
-        KeySpec { code: KeyCode::Char('v'), modifiers: KeyModifiers::SUPER },
-        KeySpec { code: KeyCode::Char('V'), modifiers: KeyModifiers::SUPER },
+        KeySpec { code: KeyCode::Char('v'), modifiers: ctrl_shift },
     ];
     if copy.iter().any(|s| s.matches(key)) {
         return Some(Action::CopySelection);
     }
     if paste.iter().any(|s| s.matches(key)) {
+        return Some(Action::PasteFromClipboard);
+    }
+    // macOS Cmd+C/V 仅在无额外 Shift 时作为复制粘贴；Cmd+Shift+V 留给窗口 Mod 分屏别名。
+    if super_only && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        return Some(Action::CopySelection);
+    }
+    if super_only && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
         return Some(Action::PasteFromClipboard);
     }
     None
@@ -11610,6 +15074,8 @@ mod tests {
     use super::*;
     use crate::clipboard::MemoryClipboard;
     use ratatui::layout::Rect;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use zeroize::Zeroizing;
 
     fn app() -> App {
@@ -11724,7 +15190,7 @@ mod tests {
 
             let actions = a.handle_key(ch('?'));
             assert!(actions.is_empty());
-            assert!(matches!(a.modal, Some(Modal::Help)), "焦点 {focus:?} 下 ? 应打开帮助");
+            assert!(matches!(a.modal, Some(Modal::QuickHelp)), "焦点 {focus:?} 下 ? 应打开速查帮助");
             a.modal = None;
 
             assert!(a.sidebar_visible);
@@ -11819,7 +15285,9 @@ mod tests {
         let actions = a.handle_key(ctrl('o'));
         assert!(actions.is_empty());
         let actions = a.handle_key(ch('n'));
-        assert!(actions.is_empty(), "旧 leader n 不应再触发 NewHost：{actions:?}");
+        assert!(actions.is_empty(), "命令模式 n 现打开主机选择器：{actions:?}");
+        assert!(matches!(a.modal, Some(Modal::HostPicker(_))));
+        a.handle_key(key(KeyCode::Esc));
         assert!(!a.quit);
         a.handle_key(ch('q'));
         assert!(a.quit);
@@ -13789,8 +17257,8 @@ mod tests {
         a.focus = Focus::Sidebar;
         a.sidebar_visible = true;
         a.key_overrides
-            .insert(crate::keymap::IntentId::NewHost, crate::keybind::KeyChord::parse("n").unwrap());
-        let actions = a.handle_key(ch('n'));
+            .insert(crate::keymap::IntentId::NewHost, crate::keybind::KeyChord::parse("m").unwrap());
+        let actions = a.handle_key(ch('m'));
         assert!(matches!(actions.as_slice(), [Action::NewHost]), "{actions:?}");
         let actions = a.handle_key(ch('a'));
         assert!(actions.is_empty(), "被覆盖的旧键 a 不应再触发 NewHost：{actions:?}");
@@ -15542,17 +19010,17 @@ mod tests {
     fn r8_app_loads_keybindings_and_help_keybar_show_overrides() {
         let mut cfg = AppConfig::default();
         cfg.keybindings.insert("quit".into(), "z".into());
-        cfg.keybindings.insert("scroll_line_down".into(), "n".into());
+        cfg.keybindings.insert("scroll_line_down".into(), "m".into());
         let mut a = app_with(cfg);
         assert_eq!(a.key_overrides.len(), 2);
         a.focus = Focus::Terminal;
         let items = keymap::key_bar_items(&a);
         assert!(items.iter().any(|i| i.display == "z" && i.label == "退出"), "{items:?}");
-        assert!(items.iter().any(|i| i.display == "n" && i.label == "向下回滚"), "{items:?}");
+        assert!(items.iter().any(|i| i.display == "m" && i.label == "向下回滚"), "{items:?}");
         assert!(!items.iter().any(|i| i.display == "q" || i.display == "j/↓"), "{items:?}");
         let help = keymap::help_lines(&a, 120).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
         assert!(help.contains("z 退出"), "{help}");
-        assert!(help.contains("n 向下回滚"), "{help}");
+        assert!(help.contains("m 向下回滚"), "{help}");
         // 实际按键：z 退出，q 不再触发退出。
         let actions = a.handle_key(ch('q'));
         assert!(actions.is_empty());
@@ -16768,11 +20236,8 @@ mod tests {
             rec.term.feed(b"old terminal history\r\n");
             rec.creds.password = Some(Zeroizing::new("old-target-secret".into()));
             rec.creds.jump_password = Some(Zeroizing::new("jump-keep".into()));
-            rec.last_credential_slot = Some(crate::session::CredentialSlot::target(
-                "h1",
-                "web",
-                CredentialKind::Password,
-            ));
+            rec.last_credential_slot =
+                Some(crate::session::CredentialSlot::target("h1", "web", CredentialKind::Password));
         }
         app.mode = Mode::Terminal;
         app.focus = Focus::Terminal;
@@ -16802,13 +20267,14 @@ mod tests {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        assert!(rendered.contains("按p重新输入密码/更换凭证"), "{rendered}");
-        assert!(rendered.contains("按R重试"), "{rendered}");
+        assert!(rendered.contains("p/R重输密码/换凭证"), "有旧历史时提示栏仍应显示 p 入口：{rendered}");
 
         let actions = app.handle_key(ch('p'));
         assert!(actions.is_empty(), "失败页 p 不得发送远端字符");
         match app.modal.as_ref() {
-            Some(Modal::AuthRecovery(m)) => assert_eq!(m.options(), vec!["重新输入密码/口令…", "更换凭证…", "取消"]),
+            Some(Modal::AuthRecovery(m)) => {
+                assert_eq!(m.options(), vec!["重新输入密码/口令…", "更换凭证…", "取消"])
+            }
             other => panic!("按 p 应打开认证恢复弹窗：{other:?}"),
         }
         app.handle_key(key(KeyCode::Esc));
@@ -16820,11 +20286,7 @@ mod tests {
     fn public_key_rejection_has_no_pure_reenter_option_and_non_auth_has_no_p_entry() {
         let mut app = App::new(AppConfig::default(), None);
         let id = app.create_session_record(HostConfig::new("h1", "web", "h"));
-        app.on_ssh_disconnected(
-            id,
-            1,
-            SshFailure::Auth("目标主机公钥被拒：root@h 拒绝了该密钥".into()),
-        );
+        app.on_ssh_disconnected(id, 1, SshFailure::Auth("目标主机公钥被拒：root@h 拒绝了该密钥".into()));
         let rec = app.record_by_id(id).unwrap();
         assert_eq!(rec.auth_failure_kind, Some(AuthRejectKind::PublicKey));
         app.handle_key(ch('p'));
@@ -16968,7 +20430,12 @@ mod tests {
         }
         let another = format!("manual-{}", rand::random::<u64>());
         assert!(app
-            .set_auth_failure_secret(id, &manual_slot, AuthRejectKind::Password, Zeroizing::new(another.clone()))
+            .set_auth_failure_secret(
+                id,
+                &manual_slot,
+                AuthRejectKind::Password,
+                Zeroizing::new(another.clone())
+            )
             .is_none());
 
         // 秘密不进入状态栏 / 配置 / 日志 / Debug。
@@ -16995,7 +20462,10 @@ mod tests {
         vault.save().unwrap();
         let vault = Vault::open(&vault_path, &random_master).unwrap();
         let cfg_path = dir.path().join("config.toml");
-        let mut app = App::new(AppConfig { hosts: vec![HostConfig::new("h1", "alpha", "1.1.1.1")], ..Default::default() }, Some(vault));
+        let mut app = App::new(
+            AppConfig { hosts: vec![HostConfig::new("h1", "alpha", "1.1.1.1")], ..Default::default() },
+            Some(vault),
+        );
         app.set_config_path(cfg_path.clone());
         app.open_credential_manager();
         let initial = render_lines_for_test(&mut app, 120, 30).join("\n");
@@ -17125,11 +20595,8 @@ mod tests {
             rec.jump_host = Some(jump);
             rec.creds.password = Some(Zeroizing::new("target-memory".into()));
             rec.creds.jump_password = Some(Zeroizing::new("jump-old".into()));
-            rec.last_credential_slot = Some(crate::session::CredentialSlot::jump(
-                "jump",
-                "bastion",
-                CredentialKind::Password,
-            ));
+            rec.last_credential_slot =
+                Some(crate::session::CredentialSlot::jump("jump", "bastion", CredentialKind::Password));
         }
         app.on_ssh_disconnected(
             id,
@@ -17188,5 +20655,725 @@ mod tests {
         let v = Vault::open(&_dir.path().join("vault.bin"), "master").unwrap();
         assert_eq!(v.password("cred-a"), Some("updated-a"));
         assert_eq!(v.password("cred-b"), Some("pb"));
+    }
+
+    // ---- v0.6 批次 3：i3 工作区 / 分屏 / Mod 层 -----------------------------
+
+    fn alt_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+    fn alt_shift_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT | KeyModifiers::SHIFT)
+    }
+
+    fn workspace_app_two_hosts() -> App {
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        cfg.hosts.push(HostConfig::new("h2", "beta", "10.0.0.2"));
+        App::new(cfg, None)
+    }
+
+    #[test]
+    fn workspace_mod_dispatch_new_tab_host_picker_cancel_and_move_between_workspaces() {
+        let mut app = workspace_app_two_hosts();
+        let h1 = app.hosts[0].clone();
+        let h2 = app.hosts[1].clone();
+        let id1 = app.create_session_record(h1);
+        let p1 = app.pane_for_session(id1).unwrap();
+        assert_eq!(app.active_workspace().root, Some(app.workspaces.active_workspace().root.unwrap()));
+
+        // Mod+n 打开主机选择器；Esc 取消不建空 Pane/会话。
+        let actions = app.handle_key(alt_key('n'));
+        assert!(actions.is_empty());
+        assert!(matches!(app.modal, Some(Modal::HostPicker(_))));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.active_workspace().leaf_ids(), vec![p1]);
+
+        // Mod+n 确认主机：仅返回 Action::Connect 并记录 NewTab placement，真正的 Session 在 main 流程创建。
+        app.handle_key(alt_key('n'));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(actions.as_slice(), [Action::Connect { host_id, .. }] if host_id == "h1"));
+        assert_eq!(app.pending_connect_placement, Some(PanePlacement::NewTab));
+        app.pending_connect_placement = None;
+
+        // Mod+v 分屏选择器；Esc 不留下空 Pane。
+        app.handle_key(alt_key('v'));
+        match app.modal.as_ref() {
+            Some(Modal::HostPicker(p)) => {
+                assert!(
+                    matches!(p.placement, PanePlacement::Split { target, orient: Orient::Horizontal } if target == p1)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_workspace().leaf_ids().len(), 1);
+
+        // 模拟选择主机后完成分屏连接：原 Pane + 新 Pane 构成二元 Split。
+        app.handle_key(alt_key('v'));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(actions.as_slice(), [Action::Connect { .. }]));
+        let placement = app.pending_connect_placement.take().unwrap();
+        let id2 = app.create_session_record_with_placement(h2.clone(), Some(placement));
+        let p2 = app.pane_for_session(id2).unwrap();
+        app.workspaces.active_workspace().validate_invariants().unwrap();
+        assert_eq!(app.active_workspace().leaf_ids(), vec![p1, p2]);
+        assert_eq!(app.focused_pane, Some(p2));
+
+        // Mod+Shift+2 将当前 Pane 移到工作区 2（源工作区不自动回收）。
+        app.handle_key(alt_shift_key('2'));
+        assert_eq!(app.workspaces.workspace(1).unwrap().leaf_ids(), vec![p1], "只移动焦点 Pane");
+        assert_eq!(app.workspaces.workspace(2).unwrap().leaf_ids(), vec![p2]);
+        // 切到不存在的工作区会按需创建，切走后空工作区不自动回收。
+        app.handle_key(alt_key('3'));
+        assert!(app.workspaces.workspace(3).unwrap().is_empty());
+        app.handle_key(alt_key('1'));
+        assert!(app.workspaces.workspace(3).is_some(), "空工作区不应自动回收");
+
+        // Mod+2 切换工作区并恢复焦点会话；Mod+1 回到源工作区。
+        app.handle_key(alt_key('2'));
+        assert_eq!(app.workspaces.active, 2);
+        assert_eq!(app.focused_pane, Some(p2));
+        assert_eq!(app.active_session().map(|r| r.id), Some(id2));
+        app.handle_key(alt_key('1'));
+        assert_eq!(app.workspaces.active, 1);
+
+        // Mod+Shift+n 打开重命名工作区输入，提交更新名称。
+        app.handle_key(alt_shift_key('n'));
+        match app.modal.as_ref() {
+            Some(Modal::TextInput(t)) => {
+                assert!(matches!(t.target, TextTarget::RenameWorkspace { workspace: 1 }));
+            }
+            other => panic!("{other:?}"),
+        }
+        app.modal = None;
+        app.rename_workspace(1, "dev");
+        assert_eq!(app.workspaces.workspace(1).unwrap().display_name(), "1:dev");
+    }
+
+    #[test]
+    fn split_geometry_directional_focus_resize_zoom_balance_and_layout_switching() {
+        let mut app = workspace_app_two_hosts();
+        let h1 = app.hosts[0].clone();
+        let h2 = app.hosts[1].clone();
+        let id1 = app.create_session_record(h1);
+        let p1 = app.pane_for_session(id1).unwrap();
+        let id2 = app.create_session_record_with_placement(
+            h2,
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        let p2 = app.pane_for_session(id2).unwrap();
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        assert_eq!(app.layout.pane_rects.len(), 2, "左右分屏应有两个 Pane 矩形");
+        assert_eq!(app.layout.split_handles.len(), 1);
+        let r1 = app.layout.pane_rects[0].1;
+        let r2 = app.layout.pane_rects[1].1;
+        assert!(r1.x < r2.x, "Horizontal 分屏应左右排列");
+        assert_eq!(r1.y, r2.y);
+        let rendered_compact: String = render_lines_for_test(&mut app, 120, 30)
+            .join("\n")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            rendered_compact.contains("alpha") && rendered_compact.contains("beta"),
+            "分屏渲染应同时显示两个 Pane 标题：{rendered_compact}"
+        );
+
+        // 方向性焦点（窗口 Mod 层）：右 Pane → 左 Pane → 右 Pane。
+        app.handle_key(alt_key('h'));
+        assert_eq!(app.focused_pane, Some(p1));
+        assert_eq!(app.active_session().map(|r| r.id), Some(id1));
+        app.handle_key(alt_key('l'));
+        assert_eq!(app.focused_pane, Some(p2));
+        assert_eq!(app.active_session().map(|r| r.id), Some(id2));
+
+        // Mod+0 平衡布局。
+        let split = app
+            .active_workspace()
+            .leaf_container(p2)
+            .and_then(|l| app.active_workspace().node(l).and_then(|n| n.parent))
+            .unwrap();
+        app.active_workspace_mut().set_ratio(split, 0.2);
+        app.handle_key(alt_key('0'));
+        assert!(matches!(
+            app.active_workspace().container(split),
+            Some(Container::Split { ratio, .. }) if (*ratio - 0.5).abs() < 1e-6
+        ));
+
+        // Mod+r 进入 resize 模式；l 调整 ±5%，Enter 退出。
+        app.handle_key(alt_key('r'));
+        assert!(app.resize_mode);
+        app.handle_key(ch('l'));
+        assert!(matches!(
+            app.active_workspace().container(split),
+            Some(Container::Split { ratio, .. }) if (*ratio - 0.45).abs() < 1e-6
+        ));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.resize_mode);
+
+        // Mod+f 最大化：布局只保留焦点 Pane 且占满终端区。
+        app.handle_key(alt_key('f'));
+        assert_eq!(app.zoomed_pane, Some(p2));
+        let zoom_layout = crate::ui::compute_layout(Rect::new(0, 0, 120, 30), &app);
+        assert_eq!(zoom_layout.pane_rects.len(), 1);
+        assert_eq!(zoom_layout.pane_rects[0].0, p2);
+        assert_eq!(zoom_layout.pane_rects[0].1, zoom_layout.terminal);
+        app.handle_key(alt_key('f'));
+        assert!(app.zoomed_pane.is_none());
+
+        // Mod+a 聚焦父容器，再按回到 active 子 Pane。
+        app.handle_key(alt_key('a'));
+        assert!(matches!(app.active_workspace().focus, Some(FocusTarget::Container(c)) if c == split));
+        app.handle_key(alt_key('a'));
+        assert!(matches!(app.active_workspace().focus, Some(FocusTarget::Pane(_))));
+
+        // Mod+Shift+h 向左交换 Pane 位置。
+        app.focus_pane(p2, false);
+        let before = app.active_workspace().leaf_ids();
+        app.handle_key(alt_shift_key('h'));
+        let after = app.active_workspace().leaf_ids();
+        assert_eq!(after, vec![before[1], before[0]], "左右交换应改变树中位置");
+
+        // 布局切换：Tabbed / Stacked / Split / 切换方向。
+        app.focus_pane(p2, false);
+        app.handle_key(alt_key('w'));
+        let root_child = app.active_workspace().root_tabs()[0];
+        assert!(
+            matches!(app.active_workspace().container(root_child), Some(Container::Tabbed { children, .. }) if children.len() == 2)
+        );
+        app.handle_key(alt_key('s'));
+        assert!(matches!(app.active_workspace().container(root_child), Some(Container::Stacked { .. })));
+        app.handle_key(alt_shift_key(' '));
+        let split_cid = app
+            .active_workspace()
+            .node(app.active_workspace().leaf_container(p2).unwrap())
+            .unwrap()
+            .parent
+            .unwrap();
+        assert!(matches!(
+            app.active_workspace().container(split_cid),
+            Some(Container::Split { orient: Orient::Horizontal, .. })
+        ));
+        app.handle_key(alt_key('e'));
+        assert!(matches!(
+            app.active_workspace().container(split_cid),
+            Some(Container::Split { orient: Orient::Vertical, .. })
+        ));
+        app.workspaces.active_workspace().validate_invariants().unwrap();
+    }
+
+    #[test]
+    fn mod_priority_clipboard_terminal_interception_and_status_mod_mode() {
+        let mut app = workspace_app_two_hosts();
+        let id1 = app.create_session_record(app.hosts[0].clone());
+        let p1 = app.pane_for_session(id1).unwrap();
+        let id2 = app.create_session_record_with_placement(
+            app.hosts[1].clone(),
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let p2 = app.pane_for_session(id2).unwrap();
+        assert_eq!(app.focused_pane, Some(p2));
+
+        // 终端模式下默认不拦截窗口 Mod：Alt+h 不改焦点（真实连接中会原样发给远端）。
+        app.mode = Mode::Terminal;
+        let actions = app.handle_key(alt_key('h'));
+        assert!(actions.is_empty());
+        assert_eq!(app.focused_pane, Some(p2), "Terminal 模式默认窗口 Mod 不应拦截");
+        let items = keymap::key_bar_items(&app);
+        assert!(items.iter().any(|i| i.display == "Mod:Alt" && i.label.contains("窗口键直通")), "{items:?}");
+
+        // window_mod_in_terminal=true：窗口 Mod 在终端模式也拦截。
+        app.config.general.window_mod_in_terminal = true;
+        let _ = app.handle_key(alt_key('h'));
+        assert_eq!(app.focused_pane, Some(p1));
+
+        // 优先级：Cmd+V 仍为粘贴；Cmd+Shift+V 让位给窗口分屏别名。
+        app.effective_window_mod = keymap::WindowMod::Super;
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER));
+        assert!(matches!(actions.as_slice(), [Action::PasteFromClipboard]), "{actions:?}");
+        let actions =
+            app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SUPER | KeyModifiers::SHIFT));
+        assert!(actions.is_empty());
+        assert!(
+            matches!(app.modal, Some(Modal::HostPicker(p)) if matches!(p.placement, PanePlacement::Split { .. }))
+        );
+        app.modal = None;
+
+        // 状态栏模式和生效 Mod 由 key bar 单一数据源展示。
+        app.mode = Mode::Command;
+        let items = keymap::key_bar_items(&app);
+        assert!(items.iter().any(|i| i.display == "Mod:Super" && i.label.contains("模式:命令")), "{items:?}");
+    }
+
+    #[test]
+    fn close_pane_and_tab_confirmation_defaults_and_tab_number_mapping_sftp_follow() {
+        let mut app = workspace_app_two_hosts();
+        let h1 = app.hosts[0].clone();
+        let h2 = app.hosts[1].clone();
+        let id1 = app.create_session_record(h1);
+        let p1 = app.pane_for_session(id1).unwrap();
+        let id2 = app.create_session_record_with_placement(
+            h2,
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        let p2 = app.pane_for_session(id2).unwrap();
+        app.sftp_visible = true;
+        app.sftp_runtimes.insert(id1, SftpRuntime::for_test(id1, "/one", Vec::new()));
+        app.sftp_runtimes.insert(id2, SftpRuntime::for_test(id2, "/two", Vec::new()));
+
+        // 同一 Tab 两个 Pane：Mod+Shift+q 确认框显示数量，默认只关焦点 Pane。
+        app.handle_key(alt_shift_key('q'));
+        match app.modal.as_ref() {
+            Some(Modal::Confirm(c)) => {
+                assert!(c.message.contains("2 个 Pane") && c.message.contains("只关闭焦点 Pane"));
+                assert!(
+                    matches!(c.action, ConfirmAction::ClosePane { pane, session: Some(sid) } if pane == p2 && sid == id2)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+
+        // 命令模式 w 关闭当前 Tab（含 2 个 Pane，二次确认）。
+        let actions = app.handle_key(ch('w'));
+        assert!(actions.is_empty());
+        match app.modal.as_ref() {
+            Some(Modal::Confirm(c)) => match &c.action {
+                ConfirmAction::CloseTab { panes, sessions } => {
+                    assert_eq!(panes.len(), 2);
+                    assert_eq!(sessions.len(), 2);
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        app.modal = None;
+
+        // SFTP 跟随当前焦点 Pane：焦点切换时 active_sftp 切到对应会话 runtime。
+        app.focus_pane(p1, false);
+        assert_eq!(app.active_sftp().map(|rt| rt.session_id), Some(id1));
+        app.focus_pane(p2, false);
+        assert_eq!(app.active_sftp().map(|rt| rt.session_id), Some(id2));
+
+        // 命令模式 1/2 选择根 Tabbed 子节点；两 Tab 时映射到对应会话。
+        let mut app2 = workspace_app_two_hosts();
+        let a1 = app2.create_session_record(app2.hosts[0].clone());
+        let a2 = app2.create_session_record(app2.hosts[1].clone());
+        let _ = app2.handle_key(ch('1'));
+        assert_eq!(app2.active_session().map(|r| r.id), Some(a1));
+        let _ = app2.handle_key(ch('2'));
+        assert_eq!(app2.active_session().map(|r| r.id), Some(a2));
+    }
+
+    #[test]
+    fn host_picker_filters_keyboard_and_enter_returns_selected_host_connection() {
+        let mut app = workspace_app_two_hosts();
+        app.open_host_picker(PanePlacement::NewTab);
+        app.handle_key(ch('/'));
+        for c in "beta".chars() {
+            app.handle_key(ch(c));
+        }
+        match app.modal.as_ref() {
+            Some(Modal::HostPicker(p)) => {
+                assert_eq!(app.host_picker_indices(p), vec![1], "过滤后仅保留 beta");
+                assert_eq!(p.selected, 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(actions.as_slice(), [Action::Connect { host_id, .. }] if host_id == "h2"));
+        assert!(app.modal.is_none());
+        assert_eq!(app.pending_connect_placement, Some(PanePlacement::NewTab));
+    }
+
+    #[test]
+    fn mouse_pane_click_split_drag_double_click_and_workspace_chip_switch() {
+        let mut app = workspace_app_two_hosts();
+        let id1 = app.create_session_record(app.hosts[0].clone());
+        let p1 = app.pane_for_session(id1).unwrap();
+        let _id2 = app.create_session_record_with_placement(
+            app.hosts[1].clone(),
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let r1 = app.layout.pane_rects.iter().find(|(p, _)| *p == p1).unwrap().1;
+        let sep = app.layout.split_handles[0].0;
+        let split_cid = app.layout.split_handles[0].1;
+
+        // 单击左 Pane 切换焦点，不改变 Command 模式。
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r1.x + 2,
+            row: r1.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = app.handle_mouse_at(click, Instant::now());
+        assert_eq!(app.focused_pane, Some(p1));
+        assert_eq!(app.mode, Mode::Command);
+
+        // 拖动分割线实时调整比例。
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sep.x,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let t0 = Instant::now();
+        let _ = app.handle_mouse_at(down, t0);
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sep.x + 12,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = app.handle_mouse_at(drag, t0 + Duration::from_millis(10));
+        let up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sep.x + 12,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = app.handle_mouse_at(up, t0 + Duration::from_millis(20));
+        let ratio = match app.active_workspace().container(split_cid) {
+            Some(Container::Split { ratio, .. }) => *ratio,
+            other => panic!("{other:?}"),
+        };
+        assert!(ratio > 0.55, "向右拖动应增大左侧比例：{ratio}");
+
+        // 双击分割线恢复 1:1。
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let sep2 = app.layout.split_handles[0].0;
+        let down2 = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sep2.x,
+            row: sep2.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = app.handle_mouse_at(down2, t0 + Duration::from_millis(100));
+        let _ = app.handle_mouse_at(
+            MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), ..down2 },
+            t0 + Duration::from_millis(110),
+        );
+        let _ = app.handle_mouse_at(down2, t0 + Duration::from_millis(150));
+        assert!(matches!(
+            app.active_workspace().container(split_cid),
+            Some(Container::Split { ratio, .. }) if (*ratio - 0.5).abs() < 1e-6
+        ));
+
+        // 工作区栏点击切换到工作区 2（不存在时按需创建）。
+        app.switch_workspace(2);
+        app.switch_workspace(1);
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let chip = app.layout.workspace_chips.iter().find(|(_, id)| *id == 2).unwrap().0;
+        let click_ws = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chip.x,
+            row: chip.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = app.handle_mouse_at(click_ws, Instant::now());
+        assert_eq!(app.workspaces.active, 2);
+    }
+    #[test]
+    fn group_manager_crud_color_assignment_and_atomic_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.groups.insert("Prod".into(), crate::config::GroupConfig { color: Some("red".into()) });
+        let mut h1 = HostConfig::new("h1", "alpha", "10.0.0.1");
+        h1.username = "root".into();
+        h1.group = "prod".into();
+        let mut h2 = HostConfig::new("h2", "beta", "10.0.0.2");
+        h2.username = "root".into();
+        h2.group = "Staging".into();
+        cfg.hosts.push(h1);
+        cfg.hosts.push(h2);
+        let mut app = App::new(cfg, None);
+        app.set_config_path(path.clone());
+
+        // 组列表含空组与主机推导组；名称不区分大小写排序，未分组不在组列表中。
+        let rows = app.group_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["Prod", "Staging"], "{names:?}");
+        assert_eq!(rows[0].host_count, 1);
+        assert_eq!(rows[0].color.as_deref(), Some("red"));
+
+        // 新建：空名/大小写不敏感重名拒绝，不写坏配置。
+        app.open_group_name_editor(None, None);
+        let Some(Modal::GroupNameEditor(mut ed)) = app.modal.take() else { panic!() };
+        ed.input = "   ".into();
+        assert!(app.save_group_name_editor(ed).is_err());
+        let Some(Modal::GroupNameEditor(mut ed)) = app.modal.take() else { panic!() };
+        ed.input = "prod".into();
+        assert!(app.save_group_name_editor(ed).unwrap_err().contains("已存在"));
+        let Some(Modal::GroupNameEditor(mut ed)) = app.modal.take() else { panic!() };
+        ed.input = "  Canary  ".into();
+        // 组名弹窗内颜色字段打开同一颜色选择器（无“跟随分组”，首项无颜色）。
+        app.open_group_name_color_picker(ed);
+        let Some(Modal::ColorPicker(p)) = app.modal.take() else { panic!() };
+        assert!(matches!(p.items[0].value, ColorPickerValue::None));
+        assert!(!p.items.iter().any(|i| matches!(i.value, ColorPickerValue::Follow)));
+        assert_eq!(p.items.last().unwrap().value, ColorPickerValue::Custom);
+        // 取消不改草稿，随后选自定义合法色并保存。
+        app.cancel_color_picker(p);
+        let Some(Modal::GroupNameEditor(mut ed)) = app.modal.take() else { panic!() };
+        ed.color = Some("12abef".into());
+        let saved = app.save_group_name_editor(ed).unwrap();
+        assert_eq!(saved, "Canary");
+        assert_eq!(app.config.groups["Canary"].color.as_deref(), Some("#12ABEF"));
+
+        // 重命名同步所有主机 group 与颜色键。
+        app.open_group_name_editor(Some("Prod".into()), None);
+        let Some(Modal::GroupNameEditor(mut ed)) = app.modal.take() else { panic!() };
+        ed.input = "Production".into();
+        app.save_group_name_editor(ed).unwrap();
+        assert_eq!(app.hosts[0].group, "Production");
+        assert!(!app.config.groups.contains_key("Prod"));
+        assert_eq!(app.config.groups["Production"].color.as_deref(), Some("red"));
+
+        // 多选分配：勾选 h1 移入 Canary；未勾选且原属 Canary 的主机置未分组。
+        app.assign_hosts_to_group("Canary", &["h1".into()]).unwrap();
+        assert_eq!(app.hosts[0].group, "Canary");
+        assert_eq!(app.hosts[1].group, "Staging", "未勾选且不在目标组的主机不动");
+        app.assign_hosts_to_group("Canary", &[]).unwrap();
+        assert_eq!(app.hosts[0].group, "", "取消勾选即移除分组");
+
+        // 颜色清除与非法值拒绝。
+        app.set_group_color("Staging", Some("#aabbcc".into())).unwrap();
+        assert_eq!(app.config.groups["Staging"].color.as_deref(), Some("#AABBCC"));
+        let err = app.set_group_color("Staging", Some("chartreuse".into())).unwrap_err();
+        assert!(err.contains("无效"), "{err}");
+        app.set_group_color("Staging", None).unwrap();
+        assert_eq!(app.config.groups["Staging"].color, None);
+
+        // 删除组：主机置未分组，组配置移除，落盘可重载。
+        app.delete_group("Staging").unwrap();
+        assert!(app.hosts.iter().all(|h| h.group != "Staging"));
+        let loaded = AppConfig::load(&path).unwrap();
+        assert!(!loaded.groups.contains_key("Staging"));
+        assert!(loaded.groups.contains_key("Canary"));
+        assert_eq!(loaded.groups["Canary"].color.as_deref(), Some("#12ABEF"));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn host_editor_group_chooser_color_picker_three_states_and_15_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.groups.insert("Prod".into(), crate::config::GroupConfig { color: Some("blue".into()) });
+        let mut host = HostConfig::new("h1", "alpha", "10.0.0.1");
+        host.username = "root".into();
+        cfg.hosts.push(host);
+        let mut app = app_with(cfg);
+        let editor = HostEditorModal::for_existing(&app.hosts[0], None);
+
+        // 分组选择器：不分组、已有组（带颜色）、新建、管理入口。
+        app.open_group_chooser(editor.clone());
+        let Some(Modal::GroupChooser(c)) = app.modal.take() else { panic!() };
+        assert_eq!(c.items[0].choice, GroupChoice::None);
+        assert_eq!(c.items[1].choice, GroupChoice::Existing("Prod".into()));
+        assert_eq!(c.items[1].color.as_deref(), Some("blue"));
+        assert!(c.items.iter().any(|i| i.choice == GroupChoice::New));
+        assert!(c.items.iter().any(|i| i.choice == GroupChoice::Manage));
+        app.activate_group_chooser_item(c, 1);
+        let Some(Modal::HostEditor(editor)) = app.modal.take() else { panic!() };
+        assert_eq!(editor.draft.group, "Prod");
+
+        // 颜色选择器三态 + 调色板 + 自定义。
+        app.open_host_color_picker(editor.clone());
+        let Some(Modal::ColorPicker(p)) = app.modal.take() else { panic!() };
+        assert!(matches!(p.items[0].value, ColorPickerValue::Follow));
+        assert!(matches!(p.items[1].value, ColorPickerValue::None));
+        assert!(p.items.iter().any(|i| matches!(&i.value, ColorPickerValue::Color(c) if c == "red")));
+        assert_eq!(p.items.last().unwrap().value, ColorPickerValue::Custom);
+        app.apply_color_picker_choice(p, ColorPickerValue::None).unwrap();
+        let Some(Modal::HostEditor(editor_none)) = app.modal.take() else { panic!() };
+        assert_eq!(editor_none.draft.color.as_deref(), Some("none"));
+        assert_eq!(editor_none.field_value_at(HOST_COLOR_FIELD), "无颜色");
+
+        app.open_host_color_picker(editor_none);
+        let Some(Modal::ColorPicker(p)) = app.modal.take() else { panic!() };
+        app.apply_color_picker_choice(p, ColorPickerValue::Follow).unwrap();
+        let Some(Modal::HostEditor(editor_follow)) = app.modal.take() else { panic!() };
+        assert_eq!(editor_follow.draft.color, None);
+        assert!(editor_follow.field_value_at(HOST_COLOR_FIELD).contains("跟随分组"));
+
+        app.open_host_color_picker(editor_follow);
+        let Some(Modal::ColorPicker(mut p)) = app.modal.take() else { panic!() };
+        p.custom_active = true;
+        p.custom_input = "nothex".into();
+        assert!(app.submit_color_picker_custom(p).is_err());
+        let Some(Modal::ColorPicker(mut p)) = app.modal.take() else { panic!() };
+        assert!(p.error.is_some());
+        p.custom_input = "12abef".into();
+        app.submit_color_picker_custom(p).unwrap();
+        let Some(Modal::HostEditor(editor_custom)) = app.modal.take() else { panic!() };
+        assert_eq!(editor_custom.draft.color.as_deref(), Some("#12ABEF"));
+        assert!(editor_custom.draft.validate().is_ok());
+
+        // 15 字段顺序/下标。
+        assert_eq!(HOST_FIELDS.len(), 15);
+        assert_eq!(HOST_GROUP_FIELD, 11);
+        assert_eq!(HOST_COLOR_FIELD, 12);
+        assert_eq!(HOST_FIELDS[HOST_COLOR_FIELD], "颜色");
+        assert!(HostDraft { color: Some("bad".into()), ..editor_custom.draft.clone() }.validate().is_err());
+    }
+
+    #[test]
+    fn sidebar_grouped_flat_order_filter_and_all_ungrouped_mode() {
+        let mut cfg = AppConfig::default();
+        cfg.groups.insert("Beta".into(), crate::config::GroupConfig { color: Some("blue".into()) });
+        cfg.groups.insert("Alpha".into(), crate::config::GroupConfig { color: Some("red".into()) });
+        let mut h1 = HostConfig::new("h1", "zhost", "10.0.0.1");
+        h1.group = "Beta".into();
+        let mut h2 = HostConfig::new("h2", "ahost-fav", "10.0.0.2");
+        h2.group = "Alpha".into();
+        h2.favorite = true;
+        let mut h3 = HostConfig::new("h3", "nohost", "10.0.0.3");
+        h3.username = "u".into();
+        let mut h4 = HostConfig::new("h4", "unfav", "10.0.0.4");
+        h4.group = "alpha".into();
+        cfg.hosts = vec![h1, h2, h3, h4];
+        let app = app_with(cfg);
+
+        let rows = app.sidebar_view_rows();
+        let rendered: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                SidebarRow::GroupHeader { name, .. } => format!("H:{name}"),
+                SidebarRow::Host { index } => format!("I:{}", app.hosts[*index].name),
+            })
+            .collect();
+        // 组按名称不区分大小写排序；组内收藏置顶；未分组最后；未分组标题存在。
+        assert_eq!(
+            rendered,
+            vec!["H:Alpha", "I:ahost-fav", "I:unfav", "H:Beta", "I:zhost", "H:未分组", "I:nohost"],
+            "{rendered:?}"
+        );
+        match &rows[0] {
+            SidebarRow::GroupHeader { name, color, count } => {
+                assert_eq!(name, "Alpha");
+                assert_eq!(color.as_deref(), Some("red"));
+                assert_eq!(*count, 2);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // 过滤只保留匹配主机，空组标题隐藏。
+        let mut app = app;
+        app.sidebar_filter.query = "zhost".into();
+        app.rebuild_visible_hosts();
+        let rows = app.sidebar_view_rows();
+        assert!(rows.iter().all(|r| !matches!(r, SidebarRow::GroupHeader { name, .. } if name == "Alpha")));
+        assert!(rows.iter().any(|r| matches!(r, SidebarRow::Host { index } if *index == 0)));
+
+        // flat 模式完全平铺。
+        app.config.general.sidebar_group_mode = "flat".into();
+        app.sidebar_filter.query.clear();
+        app.rebuild_visible_hosts();
+        assert!(app.sidebar_view_rows().iter().all(|r| matches!(r, SidebarRow::Host { .. })));
+
+        // 全部未分组：grouped 模式也不显示“未分组”标题。
+        let mut cfg2 = AppConfig::default();
+        cfg2.hosts.push(HostConfig::new("a", "a", "h"));
+        cfg2.hosts.push(HostConfig::new("b", "b", "h"));
+        let app2 = app_with(cfg2);
+        assert!(app2.sidebar_view_rows().iter().all(|r| matches!(r, SidebarRow::Host { .. })));
+    }
+
+    #[test]
+    fn settings_defs_writeback_immediate_apply_and_scoped_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
+        h.username = "root".into();
+        h.group = "Prod".into();
+        cfg.hosts.push(h);
+        cfg.groups.insert("Prod".into(), crate::config::GroupConfig { color: Some("green".into()) });
+        let mut app = App::new(cfg, None);
+        app.set_config_path(path.clone());
+
+        // 必须覆盖需求列出的全部设置项，并标注生效时机。
+        let all_keys: Vec<&str> =
+            (0..SETTING_CATEGORIES.len()).flat_map(|c| setting_defs(c).into_iter().map(|d| d.key)).collect();
+        for key in [
+            "theme",
+            "key_bar",
+            "workspace_bar",
+            "session_bar",
+            "sidebar_group_mode",
+            "sidebar_visible",
+            "sidebar_width",
+            "sftp_visible",
+            "term",
+            "color_mode",
+            "wheel_scroll_lines",
+            "bell_enabled",
+            "persist_scrollback_lines",
+            "restore_workspace",
+            "restore_auto_connect",
+            "window_mod_key",
+            "window_mod_in_terminal",
+            "auto_reconnect",
+            "keepalive_interval_secs",
+            "host_sort",
+            "download_dir",
+            "show_hidden_files",
+        ] {
+            assert!(all_keys.contains(&key), "设置面板缺少 {key}：{all_keys:?}");
+        }
+        for c in 0..SETTING_CATEGORIES.len() {
+            assert!(setting_defs(c).iter().all(|d| !d.timing.is_empty()));
+        }
+
+        // 即时主题 + 非法值拒绝 + 写回 config.toml（保留 hosts/groups）。
+        app.apply_setting_value("theme", "midnight").unwrap();
+        assert_eq!(app.config.general.theme, "midnight");
+        assert!(app.apply_setting_value("theme", "bogus").is_err());
+        assert_eq!(app.config.general.theme, "midnight");
+        app.apply_setting_value("workspace_bar", "false").unwrap();
+        app.apply_setting_value("sidebar_group_mode", "flat").unwrap();
+        app.apply_setting_value("color_mode", "256").unwrap();
+        app.apply_setting_value("term", "xterm-256color").unwrap();
+        app.apply_setting_value("window_mod_key", "super").unwrap();
+        assert_eq!(app.effective_window_mod, keymap::WindowMod::Super);
+        app.apply_setting_value("persist_scrollback_lines", "200").unwrap();
+        let saved = AppConfig::load(&path).unwrap();
+        assert_eq!(saved.general.theme, "midnight");
+        assert_eq!(saved.general.sidebar_group_mode, "flat");
+        assert_eq!(saved.general.persist_scrollback_lines, 200);
+        assert_eq!(saved.hosts, app.hosts);
+        assert_eq!(saved.groups, app.config.groups);
+
+        // 恢复当前项：只恢复 theme，不影响同类其它项及其它分类。
+        app.reset_settings_scope(0, 0, false).unwrap();
+        assert_eq!(app.config.general.theme, "default");
+        assert!(!app.config.general.workspace_bar, "当前项恢复不应重置其它项");
+        assert_eq!(app.config.general.sidebar_group_mode, "flat");
+        assert_eq!(app.config.general.color_mode, "256");
+
+        // 恢复本分类：只恢复「外观/主题」，不动终端分类、主机、分组。
+        app.apply_setting_value("sidebar_width", "44").unwrap();
+        app.reset_settings_scope(0, 0, true).unwrap();
+        assert!(app.config.general.workspace_bar);
+        assert_eq!(app.config.general.sidebar_group_mode, "grouped");
+        assert_eq!(app.config.general.sidebar_width, 34);
+        assert_eq!(app.config.general.color_mode, "256", "其它分类不应被恢复");
+        assert_eq!(app.config.general.persist_scrollback_lines, 200);
+        assert_eq!(app.hosts[0].group, "Prod");
+        assert_eq!(app.config.groups["Prod"].color.as_deref(), Some("green"));
+
+        // 设置弹窗入口与分类切换。
+        app.open_settings_modal();
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let Some(Modal::Settings(s)) = app.modal.as_ref() else { panic!() };
+        assert_eq!(s.category, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
     }
 }

@@ -374,7 +374,10 @@ async fn legacy_host_id_credential_still_authenticates_with_host_username() {
     let (item, pick_target) = match app.modal.take() {
         Some(Modal::Credentials(c)) => {
             assert_eq!(c.selected, 0);
-            assert_eq!(c.items[0].label, "legacy@oldhost（未设用户名）", "旧条目无用户名应统一显示未设用户名");
+            assert_eq!(
+                c.items[0].label, "legacy@oldhost（未设用户名）",
+                "旧条目无用户名应统一显示未设用户名"
+            );
             (c.items[0].clone(), c.target)
         }
         other => panic!("{other:?}"),

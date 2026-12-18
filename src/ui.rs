@@ -27,9 +27,14 @@ use crate::scrolling::ScrollWindow;
 use crate::session::{SessionRecord, SessionState};
 use crate::ssh::Role;
 use crate::term::CursorShape;
+use crate::theme::{self, Theme};
 
 /// 模态框列表一次最多显示的行数（超出使用 ScrollWindow 滚动窗口）。
 const MODAL_LIST_CAP: usize = 8;
+
+fn app_theme(app: &App) -> Theme {
+    theme::theme_by_name(&app.config.general.theme)
+}
 
 /// 计算布局。
 pub fn compute_layout(area: Rect, app: &App) -> Layout {
@@ -56,20 +61,43 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
         x += w;
     }
 
-    // 会话栏：菜单条下方 1 行；配置开启、至少 1 条记录且总高度 ≥8 才显示。
-    let show_session_bar = app.config.general.session_bar && !app.sessions.is_empty() && area.height >= 8;
+    // 工作区栏：有实际工作区布局/多工作区时显示在菜单条下一行（空启动界面不占行）。
+    let workspace_active = app.workspaces.workspaces.len() > 1 || !app.active_workspace().is_empty();
+    let show_workspace_bar = app.config.general.workspace_bar && workspace_active && area.height >= 8;
+    let workspace_height = u16::from(show_workspace_bar);
+    if show_workspace_bar {
+        let bar = Rect { x: area.x, y: area.y + menu_height, width: area.width, height: 1 };
+        layout.workspace_bar = Some(bar);
+        let mut x = bar.x;
+        for id in app.workspaces.workspaces.keys().copied() {
+            let ws = app.workspaces.workspace(id).expect("存在");
+            let label = format!(" {} ", ws.display_name());
+            let w = UnicodeWidthStr::width(label.as_str()) as u16;
+            if x + w > bar.x + bar.width {
+                break;
+            }
+            layout.workspace_chips.push((Rect::new(x, bar.y, w, 1), id));
+            x += w + 1;
+        }
+    }
+
+    // 会话/Tab 栏：至少 1 个 Tab 且总高度 ≥8 才显示。
+    let tab_count = app.tab_entries().len();
+    let show_session_bar = app.config.general.session_bar && tab_count > 0 && area.height >= 8;
     let session_height = u16::from(show_session_bar);
     if show_session_bar {
-        let bar = Rect { x: area.x, y: area.y + menu_height, width: area.width, height: 1 };
+        let bar =
+            Rect { x: area.x, y: area.y + menu_height + workspace_height, width: area.width, height: 1 };
         layout.session_bar = Some(bar);
         layout.session_chips = compute_session_chips(bar, app);
     }
 
     let status_height = 1u16;
     let key_bar_height = 1u16;
-    let body_y = area.y + menu_height + session_height;
-    let body_height =
-        area.height.saturating_sub(menu_height + session_height + key_bar_height + status_height);
+    let body_y = area.y + menu_height + workspace_height + session_height;
+    let body_height = area
+        .height
+        .saturating_sub(menu_height + workspace_height + session_height + key_bar_height + status_height);
     let body = Rect { x: area.x, y: body_y, width: area.width, height: body_height };
     layout.key_bar = Rect {
         x: area.x,
@@ -116,19 +144,34 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout.terminal = terminal_area;
     layout.sftp = sftp_area;
 
-    // 主机列表每一项的位置（Block 边框内，每项 1 行；滚动窗口内可见行 → 过滤后原始下标）。
+    // 工作区可见 Pane 矩形与分割线命中区（最大化时只渲染聚焦 Pane）。
+    if app.active_workspace().root.is_some() && !app.active_workspace().panes.is_empty() {
+        let (rects, handles, areas, stacks) = workspace_layout(app, terminal_area);
+        layout.pane_rects = rects;
+        layout.split_handles = handles;
+        layout.split_areas = areas;
+        layout.stack_titles = stacks;
+    }
+
+    // 主机列表每一项的位置（grouped 模式的组标题占行但不进入 host_rows 命中）。
     if let Some(sb) = sidebar {
         let inner_h = sb.height.saturating_sub(2) as usize;
-        let visible = app.filtered_host_indices();
-        if inner_h > 0 && !visible.is_empty() {
-            let selected_pos = visible.iter().position(|&i| i == app.selected_host).unwrap_or(0);
-            let win = ScrollWindow::new(visible.len(), inner_h, selected_pos);
+        let rows = app.sidebar_view_rows();
+        if inner_h > 0 && !rows.is_empty() {
+            let selected_pos = rows
+                .iter()
+                .position(
+                    |r| matches!(r, crate::app::SidebarRow::Host { index } if *index == app.selected_host),
+                )
+                .unwrap_or(0);
+            let win = ScrollWindow::new(rows.len(), inner_h, selected_pos);
             let list_y = sb.y + 1;
             let item_x = sb.x + 1;
             let item_w = sb.width.saturating_sub(2);
             for (row_i, pos) in win.visible_range().enumerate() {
-                let orig_idx = visible[pos];
-                layout.host_rows.push((Rect::new(item_x, list_y + row_i as u16, item_w, 1), orig_idx));
+                if let crate::app::SidebarRow::Host { index } = rows[pos] {
+                    layout.host_rows.push((Rect::new(item_x, list_y + row_i as u16, item_w, 1), index));
+                }
             }
         }
     }
@@ -206,8 +249,136 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout
 }
 
+type WorkspaceLayoutParts = (
+    Vec<(crate::workspace::PaneId, Rect)>,
+    Vec<(Rect, crate::workspace::ContainerId, crate::workspace::Orient)>,
+    Vec<(crate::workspace::ContainerId, Rect)>,
+    Vec<(Rect, Vec<String>, usize)>,
+);
+
+/// 递归计算工作区可见 Pane 矩形、分割线命中矩形与 Stacked 标题条。
+fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutParts {
+    let ws = app.active_workspace();
+    let mut rects = Vec::new();
+    let mut handles = Vec::new();
+    let mut areas = Vec::new();
+    let mut stacks = Vec::new();
+    if area.width == 0 || area.height == 0 {
+        return (rects, handles, areas, stacks);
+    }
+    if let Some(zoom) = app.zoomed_pane {
+        if ws.visible_leaf_ids().contains(&zoom) {
+            rects.push((zoom, area));
+            return (rects, handles, areas, stacks);
+        }
+    }
+    fn walk(
+        ws: &crate::workspace::Workspace,
+        id: crate::workspace::ContainerId,
+        rect: Rect,
+        rects: &mut Vec<(crate::workspace::PaneId, Rect)>,
+        handles: &mut Vec<(Rect, crate::workspace::ContainerId, crate::workspace::Orient)>,
+        areas: &mut Vec<(crate::workspace::ContainerId, Rect)>,
+        stacks: &mut Vec<(Rect, Vec<String>, usize)>,
+    ) {
+        let Some(node) = ws.node(id) else { return };
+        match &node.container {
+            crate::workspace::Container::Leaf { pane } => rects.push((*pane, rect)),
+            crate::workspace::Container::Split { orient, ratio, first, second } => {
+                areas.push((id, rect));
+                let ratio = crate::workspace::normalize_ratio(*ratio);
+                match orient {
+                    crate::workspace::Orient::Horizontal => {
+                        if rect.width < 3 {
+                            rects.push((
+                                ws.first_leaf_or_pane(*first).unwrap_or(crate::workspace::PaneId(0)),
+                                rect,
+                            ));
+                        } else {
+                            let avail = rect.width.saturating_sub(1);
+                            let first_w =
+                                (((avail as f32) * ratio).round() as u16).clamp(1, avail.saturating_sub(1));
+                            let sep = Rect::new(rect.x + first_w, rect.y, 1, rect.height);
+                            handles.push((sep, id, *orient));
+                            let r1 = Rect::new(rect.x, rect.y, first_w, rect.height);
+                            let r2 = Rect::new(rect.x + first_w + 1, rect.y, avail - first_w, rect.height);
+                            walk(ws, *first, r1, rects, handles, areas, stacks);
+                            walk(ws, *second, r2, rects, handles, areas, stacks);
+                        }
+                    }
+                    crate::workspace::Orient::Vertical => {
+                        if rect.height < 3 {
+                            rects.push((
+                                ws.first_leaf_or_pane(*first).unwrap_or(crate::workspace::PaneId(0)),
+                                rect,
+                            ));
+                        } else {
+                            let avail = rect.height.saturating_sub(1);
+                            let first_h =
+                                (((avail as f32) * ratio).round() as u16).clamp(1, avail.saturating_sub(1));
+                            let sep = Rect::new(rect.x, rect.y + first_h, rect.width, 1);
+                            handles.push((sep, id, *orient));
+                            let r1 = Rect::new(rect.x, rect.y, rect.width, first_h);
+                            let r2 = Rect::new(rect.x, rect.y + first_h + 1, rect.width, avail - first_h);
+                            walk(ws, *first, r1, rects, handles, areas, stacks);
+                            walk(ws, *second, r2, rects, handles, areas, stacks);
+                        }
+                    }
+                }
+            }
+            crate::workspace::Container::Tabbed { children, active } => {
+                let title_h = if Some(id) != ws.root && rect.height > 2 { 1 } else { 0 };
+                if title_h == 1 {
+                    let titles = children
+                        .iter()
+                        .map(|c| {
+                            ws.leaves_in(*c)
+                                .first()
+                                .and_then(|p| ws.panes.get(p))
+                                .map(|p| p.title.clone())
+                                .unwrap_or_else(|| "?".to_string())
+                        })
+                        .collect();
+                    stacks.push((Rect::new(rect.x, rect.y, rect.width, 1), titles, *active));
+                }
+                if let Some(child) = children.get(*active) {
+                    let child_rect =
+                        Rect::new(rect.x, rect.y + title_h, rect.width, rect.height.saturating_sub(title_h));
+                    walk(ws, *child, child_rect, rects, handles, areas, stacks);
+                }
+            }
+            crate::workspace::Container::Stacked { children, active } => {
+                let title_h = if rect.height > 2 { 1 } else { 0 };
+                if title_h == 1 {
+                    let titles = children
+                        .iter()
+                        .map(|c| {
+                            ws.leaves_in(*c)
+                                .first()
+                                .and_then(|p| ws.panes.get(p))
+                                .map(|p| p.title.clone())
+                                .unwrap_or_else(|| "?".to_string())
+                        })
+                        .collect();
+                    stacks.push((Rect::new(rect.x, rect.y, rect.width, 1), titles, *active));
+                }
+                if let Some(child) = children.get(*active) {
+                    let child_rect =
+                        Rect::new(rect.x, rect.y + title_h, rect.width, rect.height.saturating_sub(title_h));
+                    walk(ws, *child, child_rect, rects, handles, areas, stacks);
+                }
+            }
+        }
+    }
+    if let Some(root) = ws.root {
+        walk(ws, root, area, &mut rects, &mut handles, &mut areas, &mut stacks);
+    }
+    (rects, handles, areas, stacks)
+}
+
 /// 绘制整个界面。
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.reconcile_active_session_focus();
     let area = frame.area();
     let mut layout = compute_layout(area, app);
 
@@ -219,6 +390,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_sftp(frame, app, sp);
     }
     draw_menu_bar(frame, app, &layout);
+    if let Some(wb) = layout.workspace_bar {
+        draw_workspace_bar(frame, app, wb, &layout.workspace_chips);
+    }
     draw_session_bar(frame, app, &layout);
     if app.search.active {
         draw_search_bar(frame, app, layout.key_bar);
@@ -264,9 +438,6 @@ pub fn session_state_color(state: SessionState) -> Color {
     }
 }
 
-const SESSION_BAR_BG: Color = Color::Rgb(22, 24, 32);
-const SESSION_CHIP_ACTIVE_BG: Color = Color::Rgb(58, 78, 108);
-
 fn session_chip_prefix_w(index: usize) -> usize {
     format!("[{}] ", index + 1).len()
 }
@@ -276,14 +447,22 @@ fn session_chip_fixed_width(index: usize) -> usize {
     session_chip_prefix_w(index) + 4
 }
 
-fn session_chip_desired_width(rec: &SessionRecord, index: usize) -> usize {
-    session_chip_fixed_width(index) + UnicodeWidthStr::width(rec.host_label.as_str())
+fn tab_color_value(app: &App, tab: &crate::app::TabEntry) -> Option<String> {
+    let host_id = tab.host_id.as_deref()?;
+    let host = app.hosts.iter().find(|h| h.id == host_id)?;
+    app.effective_color_for_host(host)
+}
+
+fn session_chip_desired_width(app: &App, tab: &crate::app::TabEntry, index: usize) -> usize {
+    session_chip_fixed_width(index)
+        + UnicodeWidthStr::width(tab.title.as_str())
+        + usize::from(tab_color_value(app, tab).is_some()) * 2
 }
 
 /// 生成恰好 `width` 列宽的 chip 文本（名称过长时用 `…` 截断，并保持尾部符号与 `✕`）。
-fn session_chip_text(rec: &SessionRecord, index: usize, width: usize) -> String {
+fn session_chip_text(tab: &crate::app::TabEntry, index: usize, width: usize) -> String {
     let prefix = format!("[{}] ", index + 1);
-    let sym = session_state_symbol(rec.state);
+    let sym = tab.state.map(session_state_symbol).unwrap_or("○");
     let prefix_w = UnicodeWidthStr::width(prefix.as_str());
     if width <= prefix_w {
         return truncate_to_width(&prefix, width);
@@ -297,7 +476,7 @@ fn session_chip_text(rec: &SessionRecord, index: usize, width: usize) -> String 
     let name = if name_w == 0 {
         String::new()
     } else {
-        let truncated = truncate_to_width(&rec.host_label, name_w);
+        let truncated = truncate_to_width(&tab.title, name_w);
         let used = UnicodeWidthStr::width(truncated.as_str());
         format!("{truncated}{}", " ".repeat(name_w.saturating_sub(used)))
     };
@@ -306,13 +485,20 @@ fn session_chip_text(rec: &SessionRecord, index: usize, width: usize) -> String 
 
 /// 按可用宽度分配会话 chip：当前活动 chip 始终保留，其余按顺序截断 `…` 或省略。
 fn compute_session_chips(bar: Rect, app: &App) -> Vec<SessionChipHit> {
-    let n = app.sessions.len();
+    let tabs = app.tab_entries();
+    let n = tabs.len();
     if n == 0 || bar.width == 0 {
         return Vec::new();
     }
-    let active_idx = app.active.unwrap_or(0).min(n - 1);
+    let active_id = app.active_session().map(|r| r.id);
+    let active_idx = tabs
+        .iter()
+        .position(|t| t.session_id.is_some() && t.session_id == active_id)
+        .or_else(|| app.active_workspace().root_active_tab())
+        .unwrap_or(0)
+        .min(n - 1);
     let desired: Vec<usize> =
-        app.sessions.iter().enumerate().map(|(i, r)| session_chip_desired_width(r, i)).collect();
+        tabs.iter().enumerate().map(|(i, t)| session_chip_desired_width(app, t, i)).collect();
     let budget = bar.width as usize;
     let active_w = desired[active_idx].min(budget);
     let remaining = budget - active_w;
@@ -349,7 +535,12 @@ fn compute_session_chips(bar: Rect, app: &App) -> Vec<SessionChipHit> {
         let actual = (w as u16).min(bar.x + bar.width - x);
         let rect = Rect::new(x, bar.y, actual, 1);
         let close_rect = Rect::new(x + actual.saturating_sub(1), bar.y, 1, 1);
-        chips.push(SessionChipHit { session_id: app.sessions[i].id, index: i, rect, close_rect });
+        chips.push(SessionChipHit {
+            session_id: tabs[i].session_id.unwrap_or(0),
+            index: i,
+            rect,
+            close_rect,
+        });
         x += actual;
         rendered += 1;
     }
@@ -364,34 +555,74 @@ fn draw_session_bar(frame: &mut Frame, app: &App, layout: &Layout) {
     if bar.width == 0 || bar.height == 0 {
         return;
     }
-    frame.render_widget(Paragraph::new("").style(Style::default().bg(SESSION_BAR_BG)), bar);
+    let tabs = app.tab_entries();
+    let th = app_theme(app);
+    frame.render_widget(Paragraph::new("").style(Style::default().bg(th.session_bg)), bar);
     let mut right_edge = bar.x;
     for hit in &layout.session_chips {
-        let Some(rec) = app.sessions.get(hit.index) else {
+        let Some(tab) = tabs.get(hit.index) else {
             continue;
         };
-        if hit.session_id != rec.id || hit.rect.width == 0 {
+        if hit.session_id != tab.session_id.unwrap_or(0) || hit.rect.width == 0 {
             continue;
         }
-        let active = app.active == Some(hit.index);
-        let color = session_state_color(rec.state);
+        let active = tab.session_id == app.active_session().map(|r| r.id)
+            || app.active_workspace().root_active_tab() == Some(hit.index);
+        let color = tab.state.map(session_state_color).unwrap_or(Color::DarkGray);
         let style = if active {
-            Style::default().fg(color).bg(SESSION_CHIP_ACTIVE_BG).add_modifier(Modifier::BOLD)
+            Style::default().fg(color).bg(th.session_active_bg).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(color).bg(SESSION_BAR_BG)
+            Style::default().fg(color).bg(th.session_bg)
         };
-        let text = session_chip_text(rec, hit.index, hit.rect.width as usize);
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), hit.rect);
+        let color_value = tab_color_value(app, tab);
+        if let Some(c) = color_value
+            .as_deref()
+            .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()))
+        {
+            if hit.rect.width >= 4 {
+                let block_rect = Rect::new(hit.rect.x, hit.rect.y, 2, 1);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled("█ ", style.fg(c)))), block_rect);
+                let rest = Rect::new(hit.rect.x + 2, hit.rect.y, hit.rect.width - 2, 1);
+                let text = session_chip_text(tab, hit.index, rest.width as usize);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rest);
+            }
+        } else {
+            let text = session_chip_text(tab, hit.index, hit.rect.width as usize);
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), hit.rect);
+        }
         right_edge = right_edge.max(hit.rect.x + hit.rect.width);
     }
-    // 被省略的会话：若行尾有空余列，绘制 `…` 提示还有更多会话。
-    if layout.session_chips.len() < app.sessions.len() && right_edge < bar.x + bar.width && bar.width >= 2 {
+    // 被省略的 Tab：若行尾有空余列，绘制 `…` 提示还有更多 Tab。
+    if layout.session_chips.len() < tabs.len() && right_edge < bar.x + bar.width && bar.width >= 2 {
         let marker = Rect::new(right_edge, bar.y, 1, 1);
         frame.render_widget(
-            Paragraph::new(Span::styled("…", Style::default().fg(Color::DarkGray).bg(SESSION_BAR_BG))),
+            Paragraph::new(Span::styled("…", Style::default().fg(th.dim).bg(th.session_bg))),
             marker,
         );
     }
+}
+
+/// 绘制工作区栏（菜单条下方一行；活动 chip 高亮，点击切换）。
+fn draw_workspace_bar(frame: &mut Frame, app: &App, bar: Rect, chips: &[(Rect, u8)]) {
+    if bar.width == 0 || bar.height == 0 {
+        return;
+    }
+    let th = app_theme(app);
+    frame.render_widget(Paragraph::new("").style(Style::default().bg(th.workspace_bg)), bar);
+    let mut x = bar.x;
+    for (rect, id) in chips {
+        let Some(ws) = app.workspaces.workspace(*id) else { continue };
+        let active = *id == app.workspaces.active;
+        let style = if active {
+            Style::default().fg(Color::Black).bg(th.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.dim).bg(th.workspace_bg)
+        };
+        let label = format!(" {} ", ws.display_name());
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), *rect);
+        x = x.max(rect.x + rect.width);
+    }
+    let _ = x;
 }
 
 /// 绘制顶部菜单条。
@@ -400,7 +631,8 @@ fn draw_menu_bar(frame: &mut Frame, app: &App, layout: &Layout) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let bg = Style::default().bg(Color::Rgb(32, 32, 40));
+    let th = app_theme(app);
+    let bg = Style::default().bg(th.menu_bg);
     frame.render_widget(Paragraph::new("").style(bg), area);
     let active_kind = app.menu.as_ref().filter(|m| m.anchor.is_none()).map(|m| m.kind);
     for (rect, kind) in &layout.menu_bar_items {
@@ -426,8 +658,8 @@ fn draw_menu_dropdown(frame: &mut Frame, app: &App, layout: &Layout) {
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
+        .border_style(Style::default().fg(app_theme(app).accent))
+        .style(Style::default().bg(app_theme(app).modal_bg));
     frame.render_widget(block, popup);
     for (rect, idx) in &layout.menu_items {
         let Some(def) = defs.get(*idx) else {
@@ -437,7 +669,7 @@ fn draw_menu_dropdown(frame: &mut Frame, app: &App, layout: &Layout) {
         let style = if selected {
             Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().bg(Color::Rgb(24, 24, 24)).fg(Color::White)
+            Style::default().bg(app_theme(app).menu_bg).fg(app_theme(app).text)
         };
         let line = Line::from(Span::styled(format!(" {}", def.label), style));
         frame.render_widget(Paragraph::new(line).style(style), *rect);
@@ -509,15 +741,192 @@ fn render_placeholder(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) 
     frame.render_widget(p, rect);
 }
 
-/// 绘制终端内容。
+/// 绘制终端内容（工作区容器树或旧单会话回退）。
 fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
     let area = layout.terminal;
     if area.width == 0 || area.height == 0 {
         return;
     }
 
+    // Stacked 容器标题条。
+    for (rect, titles, active) in &layout.stack_titles {
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let mut spans = Vec::new();
+        for (i, title) in titles.iter().enumerate() {
+            let label = format!(" {} {} ", i + 1, title);
+            let style = if i == *active {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app_theme(app).dim).bg(app_theme(app).menu_bg)
+            };
+            spans.push(Span::styled(label, style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), *rect);
+    }
+
+    for (rect, _, orient) in &layout.split_handles {
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let text = match orient {
+            crate::workspace::Orient::Horizontal => {
+                std::iter::repeat_n("│", rect.height as usize).collect::<Vec<_>>().join("\n")
+            }
+            crate::workspace::Orient::Vertical => "─".repeat(rect.width as usize),
+        };
+        frame.render_widget(Paragraph::new(text).style(Style::default().fg(app_theme(app).border)), *rect);
+    }
+
+    if layout.pane_rects.is_empty() {
+        draw_legacy_terminal(frame, app, area);
+        return;
+    }
+
+    // 单 Pane 且关联会话：保持既有外观（不加边框）。
+    if layout.pane_rects.len() == 1 {
+        let (pane_id, rect) = layout.pane_rects[0];
+        if let Some(pane) = app.active_workspace().panes.get(&pane_id).cloned() {
+            if let Some(sid) = pane.session_id {
+                if let Some(idx) = app.record_index_by_id(sid) {
+                    draw_single_session_terminal(frame, app, idx, rect);
+                    return;
+                }
+            }
+            draw_disconnected_pane_placeholder(frame, app, &pane, rect);
+            return;
+        }
+    }
+
+    let focused_pane = app.focused_pane;
+    for (pane_id, rect) in &layout.pane_rects {
+        let Some(pane) = app.active_workspace().panes.get(pane_id).cloned() else { continue };
+        let focused = focused_pane == Some(*pane_id);
+        let rec = pane.session_id.and_then(|sid| app.record_index_by_id(sid));
+        let state_sym = rec.map(|i| session_state_symbol(app.sessions[i].state)).unwrap_or("○");
+        let title = format!(" {} {} ", pane.title, state_sym);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if focused {
+                app_theme(app).focus
+            } else {
+                app_theme(app).border
+            }))
+            .title(Span::styled(title, Style::default().fg(app_theme(app).accent)));
+        let inner = block.inner(*rect);
+        frame.render_widget(block, *rect);
+        if inner.width == 0 || inner.height == 0 {
+            continue;
+        }
+        let Some(idx) = rec else {
+            draw_disconnected_pane_placeholder(frame, app, &pane, inner);
+            continue;
+        };
+        let state = app.sessions[idx].state;
+        let placeholder =
+            if app.sessions[idx].term.is_empty() { placeholder_lines(&app.sessions[idx]) } else { None };
+        if let Some(lines) = placeholder {
+            render_placeholder(frame, inner, lines);
+            continue;
+        }
+        let (cursor_row, cursor_col, shape) = {
+            let term = &app.sessions[idx].term;
+            let search = if focused && app.active == Some(idx) && app.search.active {
+                Some(&app.search)
+            } else {
+                None
+            };
+            let _info = term.render_with_search(frame.buffer_mut(), inner, None, search);
+            term.cursor_info()
+        };
+        app.sessions[idx].term.reset_damage();
+        if focused
+            && state == SessionState::Connected
+            && shape != CursorShape::Hidden
+            && cursor_row < inner.height as usize
+            && cursor_col < inner.width as usize
+        {
+            let x = inner.x + cursor_col as u16;
+            let y = inner.y + cursor_row as u16;
+            if let Some(cell) = frame.buffer_mut().cell_mut(Position::new(x, y)) {
+                match shape {
+                    CursorShape::Bar => {
+                        cell.set_symbol("▏");
+                    }
+                    CursorShape::Underline => {
+                        cell.set_symbol("_");
+                    }
+                    _ => {}
+                }
+                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+}
+
+fn draw_disconnected_pane_placeholder(
+    frame: &mut Frame,
+    app: &App,
+    pane: &crate::workspace::PaneRecord,
+    area: Rect,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let host = pane.host_id.as_deref().and_then(|id| app.hosts.iter().find(|h| h.id == id));
+    // 恢复的纯文本回滚作为只读历史块显示，不注入 PTY。重连后 Pane 绑定会话即不再走此分支。
+    if !pane.restored_scrollback.is_empty() {
+        let cap = area.height as usize;
+        let history_cap = cap.saturating_sub(2).max(1);
+        let skip = pane.restored_scrollback.len().saturating_sub(history_cap);
+        let mut lines: Vec<Line> = pane.restored_scrollback[skip..]
+            .iter()
+            .map(|line| Line::from(Span::styled(line.clone(), Style::default().fg(Color::Gray))))
+            .collect();
+        lines.push(Line::from(Span::styled(
+            "── 只读历史（纯文本；连接后清除） ──",
+            Style::default().fg(app_theme(app).dim),
+        )));
+        if host.is_some() {
+            lines.push(Line::from(Span::styled(
+                "待连接 · 按 Enter / R 或双击连接",
+                Style::default().fg(Color::Yellow),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                if pane.title.trim().is_empty() { "未找到主机" } else { pane.title.as_str() },
+                Style::default().fg(Color::Red),
+            )));
+            lines.push(Line::from(Span::styled(
+                "按 Enter / 双击选择主机",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    let lines = if let Some(h) = host {
+        vec![
+            Line::from(Span::styled(h.display_name(), Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("待连接", Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled("按 Enter / R 或双击连接", Style::default().fg(Color::DarkGray))),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                if pane.title.trim().is_empty() { "未找到主机".to_string() } else { pane.title.clone() },
+                Style::default().fg(Color::Red),
+            )),
+            Line::from(Span::styled("未找到主机", Style::default().fg(Color::Red))),
+            Line::from(Span::styled("按 Enter / 双击选择主机", Style::default().fg(Color::DarkGray))),
+        ]
+    };
+    render_placeholder(frame, area, lines);
+}
+
+fn draw_legacy_terminal(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(session_idx) = app.active else {
-        // 没有会话：显示欢迎信息。
         let text = vec![
             Line::from(Span::styled(
                 "windterm-tui",
@@ -531,7 +940,10 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         frame.render_widget(p, area);
         return;
     };
+    draw_single_session_terminal(frame, app, session_idx, area);
+}
 
+fn draw_single_session_terminal(frame: &mut Frame, app: &mut App, session_idx: usize, area: Rect) {
     let state = app.sessions[session_idx].state;
     let placeholder = if app.sessions[session_idx].term.is_empty() {
         placeholder_lines(&app.sessions[session_idx])
@@ -542,20 +954,13 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         render_placeholder(frame, area, lines);
         return;
     }
-
-    // ratatui 每帧提供的是全新/清空的缓冲区，因此每帧都必须把终端可见区完整
-    // 写进 buffer；不能只画 `Term::damage()` 的脏行，否则未绘制的历史行在新帧
-    // 中会变成空白（表现为只显示当前输入行，选区/整屏重绘时闪一下又消失）。
     let (cursor_row, cursor_col, shape) = {
         let term = &app.sessions[session_idx].term;
         let search = if app.search.active { Some(&app.search) } else { None };
         let _info = term.render_with_search(frame.buffer_mut(), area, None, search);
         term.cursor_info()
     };
-    // 清空 damage 记录，避免跨帧累积（本帧已完整重绘，无需依赖增量信息）。
     app.sessions[session_idx].term.reset_damage();
-
-    // 仅在 Connected 状态绘制光标；断开/失败保留内容为只读。
     if state == SessionState::Connected
         && shape != CursorShape::Hidden
         && cursor_row < area.height as usize
@@ -578,12 +983,17 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
     }
 }
 
-/// 绘制主机列表侧栏。
+/// 绘制主机列表侧栏（grouped/flat、颜色块、组标题、宽字符安全截断）。
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Sidebar;
+    let th = app_theme(app);
     let visible = app.filtered_host_indices();
-    let selected_pos = visible.iter().position(|&i| i == app.selected_host).unwrap_or(0);
-    let win = ScrollWindow::new(visible.len(), area.height.saturating_sub(2) as usize, selected_pos);
+    let rows = app.sidebar_view_rows();
+    let selected_pos = rows
+        .iter()
+        .position(|r| matches!(r, crate::app::SidebarRow::Host { index } if *index == app.selected_host))
+        .unwrap_or(0);
+    let win = ScrollWindow::new(rows.len(), area.height.saturating_sub(2) as usize, selected_pos);
     let filter_info = if app.sidebar_filter.is_filtering() || app.sidebar_filter.active {
         let q = if app.sidebar_filter.query.is_empty() { "_" } else { app.sidebar_filter.query.as_str() };
         format!(" 过滤: {q} ({}/{})", visible.len(), app.hosts.len())
@@ -598,8 +1008,8 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }))
-        .title(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+        .border_style(Style::default().fg(if focused { th.focus } else { th.border }))
+        .title(Span::styled(title, Style::default().fg(th.accent).add_modifier(Modifier::BOLD)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -616,40 +1026,128 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    fn push_span(
+        spans: &mut Vec<Span<'static>>,
+        used: &mut usize,
+        max_width: usize,
+        text: impl Into<String>,
+        style: Style,
+    ) {
+        if *used >= max_width {
+            return;
+        }
+        let text = text.into();
+        let rem = max_width - *used;
+        let clipped = truncate_to_width(&text, rem);
+        let w = UnicodeWidthStr::width(clipped.as_str());
+        if w > 0 {
+            spans.push(Span::styled(clipped, style));
+            *used += w;
+        }
+    }
+
+    let max_width = inner.width as usize;
     let items: Vec<ListItem> = win
         .visible_range()
-        .map(|pos| {
-            let i = visible[pos];
-            let h = &app.hosts[i];
-            let connected = app.session_of_host(&h.id).is_some();
-            let star = if h.favorite { "★" } else { "" };
-            let marker = if connected { "● " } else { "○ " };
-            let mut meta = String::new();
-            if !h.group.trim().is_empty() {
-                meta.push_str(&format!(" [{}]", h.group.trim()));
+        .map(|pos| match &rows[pos] {
+            crate::app::SidebarRow::GroupHeader { name, color, count } => {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                let mut used = 0usize;
+                let group_fg = color
+                    .as_deref()
+                    .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()));
+                if used + 2 <= max_width {
+                    if let Some(c) = group_fg {
+                        spans.push(Span::styled("█ ", Style::default().fg(c).add_modifier(Modifier::BOLD)));
+                    } else {
+                        spans.push(Span::raw("  "));
+                    }
+                    used += 2;
+                }
+                push_span(
+                    &mut spans,
+                    &mut used,
+                    max_width,
+                    format!("{name} ({count})"),
+                    Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                );
+                ListItem::new(Line::from(spans))
             }
-            for tag in &h.tags {
-                meta.push_str(&format!(" #{tag}"));
+            crate::app::SidebarRow::Host { index } => {
+                let i = *index;
+                let h = &app.hosts[i];
+                let connected = app.session_of_host(&h.id).is_some();
+                let selected = i == app.selected_host;
+                let fg = if selected {
+                    th.selected_fg
+                } else if connected {
+                    th.success
+                } else {
+                    th.text
+                };
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                let mut used = 0usize;
+
+                let eff_color = app.effective_color_for_host(h);
+                let color = eff_color
+                    .as_deref()
+                    .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()));
+                if used + 2 <= max_width {
+                    if let Some(c) = color {
+                        spans.push(Span::styled("█ ", Style::default().fg(c)));
+                    } else {
+                        spans.push(Span::raw("  "));
+                    }
+                    used += 2;
+                }
+
+                let star = if h.favorite { "★" } else { "" };
+                let marker = if connected { "● " } else { "○ " };
+                push_span(
+                    &mut spans,
+                    &mut used,
+                    max_width,
+                    format!("{star}{marker}{}", h.name),
+                    Style::default().fg(fg),
+                );
+                if !h.group.trim().is_empty() {
+                    let group_name = crate::config::find_group_key(&app.config.groups, &h.group)
+                        .unwrap_or_else(|| h.group.trim().to_string());
+                    let group_fg = app
+                        .effective_group_color(&group_name)
+                        .as_deref()
+                        .and_then(|v| {
+                            crate::color::display_color(v, crate::color::outer_truecolor_supported())
+                        })
+                        .unwrap_or(fg);
+                    push_span(
+                        &mut spans,
+                        &mut used,
+                        max_width,
+                        format!(" [{group_name}]"),
+                        Style::default().fg(group_fg),
+                    );
+                }
+                for tag in &h.tags {
+                    push_span(&mut spans, &mut used, max_width, format!(" #{tag}"), Style::default().fg(fg));
+                }
+                push_span(
+                    &mut spans,
+                    &mut used,
+                    max_width,
+                    format!("  {}", app.effective_target(h)),
+                    Style::default().fg(if selected { fg } else { th.dim }),
+                );
+                let mut item = ListItem::new(Line::from(spans));
+                if selected {
+                    item = item.style(Style::default().bg(th.selected_bg).fg(th.selected_fg));
+                }
+                item
             }
-            let full = format!("{star}{marker}{}{meta}  {}", h.name, app.effective_target(h));
-            let text = truncate_to_width(&full, inner.width as usize);
-            let fg = if i == app.selected_host {
-                Color::White
-            } else if connected {
-                Color::Green
-            } else {
-                Color::White
-            };
-            let mut item = ListItem::new(Line::from(Span::styled(text, Style::default().fg(fg))));
-            if i == app.selected_host {
-                item = item.style(Style::default().bg(Color::DarkGray).fg(Color::White));
-            }
-            item
         })
         .collect();
 
-    let list = List::new(items);
-    frame.render_widget(list, inner);
+    frame.render_widget(List::new(items), inner);
 }
 
 /// SFTP 面板底部进度/队列行文本。
@@ -765,8 +1263,6 @@ fn draw_sftp(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// 快捷键提示栏统一背景色（略亮于状态栏的同色系）。
-const KEY_BAR_BG: Color = Color::Rgb(30, 30, 38);
-
 /// 绘制底部动态快捷键提示栏：单一 Line / Paragraph 整行绘制、统一背景。
 fn draw_key_bar(frame: &mut Frame, app: &App, area: Rect) {
     if area.width == 0 || area.height == 0 {
@@ -785,7 +1281,7 @@ fn draw_key_bar(frame: &mut Frame, app: &App, area: Rect) {
     if used < width {
         spans.push(Span::raw(" ".repeat(width - used)));
     }
-    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(KEY_BAR_BG));
+    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(app_theme(app).keybar_bg));
     frame.render_widget(p, area);
 }
 
@@ -832,13 +1328,11 @@ fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
     if show_right {
         spans.push(Span::styled(right, right_style));
     }
-    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(KEY_BAR_BG));
+    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(app_theme(app).keybar_bg));
     frame.render_widget(p, area);
 }
 
 /// 状态栏统一背景色。
-const STATUS_BG: Color = Color::Rgb(24, 24, 24);
-
 /// 绘制状态栏：整条一行、连续背景，固定字段、状态消息与右侧提示合并进同一个 Line。
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     if area.width == 0 || area.height == 0 {
@@ -879,21 +1373,31 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Focus::Sftp => "SFTP",
     };
 
+    let th = app_theme(app);
     let mut spans = vec![
-        Span::styled(" 主机 ", Style::default().fg(Color::Black).bg(Color::Cyan)),
+        Span::styled(" 主机 ", Style::default().fg(Color::Black).bg(th.accent)),
         Span::raw(host_text),
         Span::raw("  "),
-        Span::styled("状态 ", Style::default().fg(Color::Black).bg(Color::Green)),
+        Span::styled("状态 ", Style::default().fg(Color::Black).bg(th.success)),
         Span::raw(conn_text),
         Span::raw("  "),
-        Span::styled("目录 ", Style::default().fg(Color::Black).bg(Color::Magenta)),
+        Span::styled("目录 ", Style::default().fg(Color::Black).bg(th.accent)),
         Span::raw(cwd),
         Span::raw("  "),
-        Span::styled("焦点 ", Style::default().fg(Color::Black).bg(Color::Yellow)),
+        Span::styled("焦点 ", Style::default().fg(Color::Black).bg(th.focus)),
         Span::raw(focus),
         Span::raw("  "),
-        Span::styled("模式 ", Style::default().fg(Color::Black).bg(Color::LightBlue)),
-        Span::raw(app.mode.label()),
+        Span::styled("模式 ", Style::default().fg(Color::Black).bg(th.accent)),
+        Span::raw(if app.mode == crate::app::Mode::Terminal {
+            format!(
+                "{}·{}{}",
+                app.mode.label(),
+                app.effective_window_mod.label(),
+                if app.config.general.window_mod_in_terminal { "·拦截" } else { "·直通" }
+            )
+        } else {
+            format!("{}·{}", app.mode.label(), app.effective_window_mod.label())
+        }),
     ];
 
     // 固定字段宽度：右侧快捷键提示只为固定字段让路，不会被状态消息挤掉；
@@ -962,7 +1466,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let line = Line::from(spans);
-    let p = Paragraph::new(line).style(Style::default().bg(STATUS_BG));
+    let p = Paragraph::new(line).style(Style::default().bg(app_theme(app).status_bg));
     frame.render_widget(p, area);
 }
 
@@ -996,9 +1500,17 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> ModalLayout {
     let mut buttons: Vec<(&'static str, ModalButton)> = Vec::new();
     let is_help = matches!(modal, Modal::Help);
+    let is_quick = matches!(modal, Modal::QuickHelp);
+    let is_help_like = is_help || is_quick;
     let help_modal_w = 110u16.min(area.width.saturating_sub(4)).max(20);
     let help_pack_w = help_modal_w.saturating_sub(4) as usize;
-    let help_all = if is_help { keymap::help_lines(app, help_pack_w) } else { Vec::new() };
+    let help_all = if is_help {
+        keymap::help_lines(app, help_pack_w)
+    } else if is_quick {
+        keymap::quick_help_lines(app, help_pack_w)
+    } else {
+        Vec::new()
+    };
     let (mut title, lines) = match modal {
         Modal::MasterPassword(m) => (
             " 主密码 ".to_string(),
@@ -1037,6 +1549,80 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             )));
             buttons.push(("取消", ModalButton::Cancel));
             (format!(" {} [{}] ", c.title, win.position_label(c.selected)), lines)
+        }
+        Modal::HostPicker(p) => {
+            let mut lines = Vec::new();
+            let visible = app.host_picker_indices(p);
+            let selected_pos = visible.iter().position(|&i| i == p.selected).unwrap_or(0);
+            let win = ScrollWindow::new(visible.len(), MODAL_LIST_CAP, selected_pos);
+            if p.filter.active || p.filter.is_filtering() {
+                let q = if p.filter.query.is_empty() { "_" } else { p.filter.query.as_str() };
+                lines.push(Line::from(Span::styled(
+                    format!("过滤: {q} ({}/{})", visible.len(), app.hosts.len()),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            for pos in win.visible_range() {
+                let idx = visible[pos];
+                let h = &app.hosts[idx];
+                let marker = if idx == p.selected { "▶ " } else { "  " };
+                let style = if idx == p.selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let mut spans = vec![Span::styled(marker.to_string(), style)];
+                let eff = app.effective_color_for_host(h);
+                if let Some(c) = eff
+                    .as_deref()
+                    .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()))
+                {
+                    spans.push(Span::styled("█ ", Style::default().fg(c)));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans
+                    .push(Span::styled(format!("{} ({})", h.display_name(), app.effective_target(h)), style));
+                if !h.group.trim().is_empty() {
+                    let group_col = app
+                        .effective_group_color(&h.group)
+                        .as_deref()
+                        .and_then(|v| {
+                            crate::color::display_color(v, crate::color::outer_truecolor_supported())
+                        })
+                        .unwrap_or(app_theme(app).dim);
+                    spans.push(Span::styled(format!(" [{}]", h.group.trim()), style.fg(group_col)));
+                }
+                lines.push(Line::from(spans));
+            }
+            if app.hosts.is_empty() {
+                lines.push(Line::from("（暂无主机，请先在侧栏新建主机）"));
+            } else if visible.is_empty() {
+                lines.push(Line::from("（无匹配主机）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &p.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            let hint = if p.filter.active {
+                "过滤中：输入过滤词  Enter 确认  Esc 清除过滤"
+            } else {
+                "↑/↓ 选择  Enter 连接（新 Tab / 分屏）  / 过滤  Esc 取消（不留下空 Pane）"
+            };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))));
+            buttons.push(("取消", ModalButton::Cancel));
+            let title = match p.placement {
+                crate::workspace::PanePlacement::NewTab => " 选择主机（新 Tab） ",
+                crate::workspace::PanePlacement::Split { orient, .. } => match orient {
+                    crate::workspace::Orient::Horizontal => " 选择主机（左右分屏） ",
+                    crate::workspace::Orient::Vertical => " 选择主机（上下分屏） ",
+                },
+                crate::workspace::PanePlacement::ReplacePlaceholder(_) => " 选择主机（替换占位窗格） ",
+            };
+            (title.to_string(), lines)
         }
         Modal::AuthRecovery(m) => {
             let mut lines = vec![
@@ -1098,7 +1684,14 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         Modal::HostEditor(h) => {
             let mut lines = Vec::new();
             for (i, name) in crate::app::HOST_FIELDS.iter().enumerate() {
-                let value = if i == h.field { h.field_value() } else { h.field_value_at(i) };
+                let mut value = if i == h.field { h.field_value() } else { h.field_value_at(i) };
+                if i == crate::app::HOST_COLOR_FIELD && h.draft.color.is_none() {
+                    let group_name = crate::config::find_group_key(&app.config.groups, &h.draft.group)
+                        .unwrap_or_else(|| h.draft.group.trim().to_string());
+                    if let Some(c) = app.effective_group_color(&group_name) {
+                        value = format!("跟随分组（■ {c}）");
+                    }
+                }
                 let marker = if i == h.field { "▶ " } else { "  " };
                 let style = if i == h.field {
                     Style::default().fg(Color::Cyan)
@@ -1128,6 +1721,278 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             let title = if h.is_new { " 新建主机 ".to_string() } else { " 编辑主机 ".to_string() };
             (title, lines)
+        }
+        Modal::Settings(s) => {
+            let defs = crate::app::setting_defs(s.category);
+            let th = app_theme(app);
+            let mut tab_spans = Vec::new();
+            for (i, name) in crate::app::SETTING_CATEGORIES.iter().enumerate() {
+                let active = i == s.category;
+                let style = if active {
+                    Style::default().fg(Color::Black).bg(th.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(th.text).bg(th.modal_bg)
+                };
+                tab_spans.push(Span::styled(format!(" {name} "), style));
+            }
+            let mut lines = vec![Line::from(tab_spans), Line::from("")];
+            let win = ScrollWindow::new(defs.len(), MODAL_LIST_CAP, s.selected);
+            for i in win.visible_range() {
+                let def = &defs[i];
+                let marker = if i == s.selected { "▶ " } else { "  " };
+                let mut value = app.setting_display_value(def);
+                if s.editing && i == s.selected {
+                    value = format!("{}█", s.input);
+                }
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{:<18}", def.label), Style::default().fg(th.text)),
+                    Span::styled(
+                        value,
+                        if i == s.selected {
+                            Style::default().fg(th.accent)
+                        } else {
+                            Style::default().fg(th.text)
+                        },
+                    ),
+                    Span::styled(format!("  [{}]", def.timing), Style::default().fg(th.dim)),
+                ]));
+            }
+            if defs.is_empty() {
+                lines.push(Line::from("（本分类暂无设置项）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &s.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "←/→ 分类  ↑/↓ 设置项  Enter 切换/编辑  r 恢复当前项  R 恢复本分类  Esc 关闭",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("恢复本项", ModalButton::Toggle));
+            buttons.push(("恢复分类", ModalButton::Delete));
+            buttons.push(("关闭", ModalButton::Close));
+            (" 设置 ".to_string(), lines)
+        }
+        Modal::GroupManager(m) => {
+            let rows = app.group_rows();
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(rows.len(), MODAL_LIST_CAP, m.selected);
+            for i in win.visible_range() {
+                let row = &rows[i];
+                let marker = if i == m.selected { "▶ " } else { "  " };
+                let mut spans = vec![Span::raw(marker)];
+                if let Some(c) = row
+                    .color
+                    .as_deref()
+                    .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()))
+                {
+                    spans.push(Span::styled("█ ", Style::default().fg(c)));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    format!("{} ({})", row.name, row.host_count),
+                    if i == m.selected {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
+                ));
+                lines.push(Line::from(spans));
+            }
+            if rows.is_empty() {
+                lines.push(Line::from("（暂无分组，按 n 新建）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &m.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  n 新建  e/Enter 重命名  d 删除  c 颜色  m 分配主机  Esc 关闭",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("新建", ModalButton::New));
+            buttons.push(("重命名", ModalButton::Edit));
+            buttons.push(("删除", ModalButton::Delete));
+            buttons.push(("颜色", ModalButton::Toggle));
+            buttons.push(("分配主机", ModalButton::Confirm));
+            buttons.push(("关闭", ModalButton::Close));
+            (format!(" 分组管理 [{}] ", win.position_label(m.selected)), lines)
+        }
+        Modal::GroupNameEditor(e) => {
+            let color_text =
+                e.color.as_deref().map(|c| format!("■ {c}")).unwrap_or_else(|| "无颜色".to_string());
+            let mut lines = Vec::new();
+            for (i, (label, value)) in [("组名", e.input.clone()), ("颜色", color_text)].iter().enumerate()
+            {
+                let marker = if i == e.field { "▶ " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{label:<8}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        value.clone(),
+                        if i == e.field {
+                            Style::default().fg(Color::Cyan)
+                        } else {
+                            Style::default().fg(Color::White)
+                        },
+                    ),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &e.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Tab/↑/↓ 切换字段  Enter 下一项/切换颜色  Ctrl+S 保存  Esc 取消",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("保存", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (
+                if e.original.is_some() {
+                    " 重命名分组 ".to_string()
+                } else {
+                    " 新建分组 ".to_string()
+                },
+                lines,
+            )
+        }
+        Modal::GroupChooser(c) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let item = &c.items[i];
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                let mut spans = vec![Span::raw(marker)];
+                if let Some(col) = item
+                    .color
+                    .as_deref()
+                    .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()))
+                {
+                    spans.push(Span::styled("█ ", Style::default().fg(col)));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    item.label.clone(),
+                    if i == c.selected {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
+                ));
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 确认  Esc 返回主机编辑",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 选择分组 ".to_string(), lines)
+        }
+        Modal::GroupAssign(a) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(app.hosts.len(), MODAL_LIST_CAP, a.selected);
+            for i in win.visible_range() {
+                let h = &app.hosts[i];
+                let checked = a.checked.get(i).copied().unwrap_or(false);
+                let marker = if i == a.selected { "▶ " } else { "  " };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{marker}[{}] {} ({})  [{}]",
+                        if checked { "x" } else { " " },
+                        h.display_name(),
+                        app.effective_target(h),
+                        h.group
+                    ),
+                    if i == a.selected {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
+                )));
+            }
+            if app.hosts.is_empty() {
+                lines.push(Line::from("（暂无主机）"));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &a.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                format!("分配主机到分组 “{}”：Space/Enter 勾选/取消  Ctrl+S 保存  Esc 取消", a.group),
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (format!(" 分配主机 → {} ", a.group), lines)
+        }
+        Modal::ColorPicker(p) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(p.items.len(), MODAL_LIST_CAP, p.selected);
+            for i in win.visible_range() {
+                let item = &p.items[i];
+                let marker = if i == p.selected { "▶ " } else { "  " };
+                let mut spans = vec![Span::raw(marker)];
+                if let Some(c) = item
+                    .swatch
+                    .as_deref()
+                    .and_then(|v| crate::color::display_color(v, crate::color::outer_truecolor_supported()))
+                {
+                    spans.push(Span::styled("█ ", Style::default().fg(c)));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    item.label.clone(),
+                    if i == p.selected {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
+                ));
+                lines.push(Line::from(spans));
+            }
+            if p.custom_active {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::raw("自定义："),
+                    Span::styled(format!("{}█", p.custom_input), Style::default().fg(Color::Yellow)),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &p.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                if p.custom_active {
+                    "输入 #RRGGBB 或 6 位十六进制，Enter 确认  Esc 返回列表"
+                } else {
+                    "↑/↓ 选择  Enter 确认  Esc 取消（不改草稿）"
+                },
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 选择颜色 ".to_string(), lines)
         }
         Modal::CredentialManager(m) => {
             let mut lines = Vec::new();
@@ -1194,7 +2059,9 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                     "p 验证主密码并查看明文"
                 };
                 lines.push(Line::from(Span::styled(
-                    format!("↑/↓ 选择  Enter/e 编辑  n 新建  d 删除  {plaintext_hint}  Esc 关闭（可点击行/按钮）"),
+                    format!(
+                        "↑/↓ 选择  Enter/e 编辑  n 新建  d 删除  {plaintext_hint}  Esc 关闭（可点击行/按钮）"
+                    ),
                     Style::default().fg(Color::DarkGray),
                 )));
                 buttons.push(("新建", ModalButton::New));
@@ -1209,10 +2076,8 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             (format!(" 凭证管理 [{}] ", win.position_label(m.selected)), lines)
         }
         Modal::PlaintextVerify(v) => {
-            let mut lines = vec![
-                Line::from("输入数据主密码以查看密码明文（即使已解锁也需重新验证）"),
-                Line::from(""),
-            ];
+            let mut lines =
+                vec![Line::from("输入数据主密码以查看密码明文（即使已解锁也需重新验证）"), Line::from("")];
             if v.verifying {
                 lines.push(Line::from(Span::styled(
                     "验证中…",
@@ -1237,7 +2102,11 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 )));
             }
             lines.push(Line::from(Span::styled(
-                if v.verifying { "正在后台校验 Argon2id，请稍候…" } else { "Enter 验证  Esc 取消（输入以 * 掩码显示）" },
+                if v.verifying {
+                    "正在后台校验 Argon2id，请稍候…"
+                } else {
+                    "Enter 验证  Esc 取消（输入以 * 掩码显示）"
+                },
                 Style::default().fg(Color::DarkGray),
             )));
             buttons.push(("验证", ModalButton::Confirm));
@@ -1327,7 +2196,10 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                format!("已选 {} 个凭证；Space/Enter 切换勾选  n 新建  c 清空  Ctrl+S 确定  Esc 取消", p.checked_ids().len()),
+                format!(
+                    "已选 {} 个凭证；Space/Enter 切换勾选  n 新建  c 清空  Ctrl+S 确定  Esc 取消",
+                    p.checked_ids().len()
+                ),
                 Style::default().fg(Color::DarkGray),
             )));
             if let Some(err) = &p.error {
@@ -1955,6 +2827,10 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             }
             (format!(" {} ", t.title), lines)
         }
+        Modal::QuickHelp => {
+            buttons.push(("关闭", ModalButton::Close));
+            (" 快速帮助 ".to_string(), Vec::new())
+        }
         Modal::Help => {
             buttons.push(("关闭", ModalButton::Close));
             (" 帮助 ".to_string(), Vec::new())
@@ -1965,9 +2841,9 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         }
     };
 
-    let width = if is_help { help_modal_w } else { 76.min(area.width.saturating_sub(4)).max(20) };
+    let width = if is_help_like { help_modal_w } else { 76.min(area.width.saturating_sub(4)).max(20) };
     let reserve_buttons: u16 = if buttons.is_empty() { 0 } else { 2 };
-    let desired_height = if is_help {
+    let desired_height = if is_help_like {
         help_all.len() as u16 + reserve_buttons + 2
     } else {
         lines.len() as u16 + reserve_buttons + 2
@@ -1984,7 +2860,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
     let inner_height = rect.height.saturating_sub(2);
     let reserve_for_content = reserve_buttons.min(inner_height);
     let content_height = inner_height.saturating_sub(reserve_for_content);
-    let content_lines: Vec<Line> = if is_help {
+    let content_lines: Vec<Line> = if is_help_like {
         let total = help_all.len();
         let max_scroll = total.saturating_sub(content_height as usize);
         app.help_scroll = app.help_scroll.min(max_scroll);
@@ -1993,7 +2869,17 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         let end = (start + content_height as usize).min(total);
         let top = if total == 0 { 0 } else { start + 1 };
         let bottom = if total == 0 { 0 } else { end };
-        title = format!(" 帮助 [{top}-{bottom}/{total}] ");
+        title = if is_quick {
+            format!(" 快速帮助 [{top}-{bottom}/{total}] ")
+        } else if !app.help_query.is_empty() {
+            format!(
+                " 帮助 /{}{} [{top}-{bottom}/{total}] ",
+                app.help_query,
+                if app.help_search_active { "▏" } else { "" }
+            )
+        } else {
+            format!(" 帮助 [{top}-{bottom}/{total}] ")
+        };
         help_all[start..end]
             .iter()
             .map(|hl| {
@@ -2010,22 +2896,37 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
     };
 
     frame.render_widget(Clear, rect);
+    let th = app_theme(app);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+        .style(Style::default().bg(th.modal_bg))
+        .border_style(Style::default().fg(th.accent))
+        .title(Span::styled(title, Style::default().fg(th.accent).add_modifier(Modifier::BOLD)));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
     let mut rows = Vec::new();
     if content_height > 0 {
         let content_area = Rect::new(inner.x, inner.y, inner.width, content_height);
-        if is_help {
+        if is_help_like {
             frame.render_widget(Paragraph::new(content_lines), content_area);
         } else {
             frame.render_widget(Paragraph::new(content_lines).wrap(Wrap { trim: false }), content_area);
         }
         match modal {
+            Modal::HostPicker(p) => {
+                let visible = app.host_picker_indices(p);
+                let selected_pos = visible.iter().position(|&i| i == p.selected).unwrap_or(0);
+                let win = ScrollWindow::new(visible.len(), MODAL_LIST_CAP, selected_pos);
+                let offset = u16::from(p.filter.active || p.filter.is_filtering());
+                for (row_i, pos) in win.visible_range().enumerate() {
+                    let y = inner.y + offset + row_i as u16;
+                    if y >= inner.y + content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, y, inner.width, 1), visible[pos]));
+                }
+            }
             Modal::AuthRecovery(m) => {
                 // 选项位于标题/失败信息/空行（公钥被拒时另有提示两行）之后。
                 let start = if m.kind.can_reenter_secret() { 3 } else { 5 };
@@ -2081,6 +2982,70 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             }
             Modal::CredentialEditChooser(c) => {
                 let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::Settings(s) => {
+                // 分类标签行（索引 1000+cat）。
+                let mut x = inner.x;
+                for (i, name) in crate::app::SETTING_CATEGORIES.iter().enumerate() {
+                    let w = (UnicodeWidthStr::width(*name) + 2) as u16;
+                    if x + w > inner.x + inner.width {
+                        break;
+                    }
+                    rows.push((Rect::new(x, inner.y, w, 1), 1000 + i));
+                    x += w;
+                }
+                let defs = crate::app::setting_defs(s.category);
+                let win = ScrollWindow::new(defs.len(), MODAL_LIST_CAP, s.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    let y = inner.y + 2 + row_i as u16;
+                    if y >= inner.y + content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, y, inner.width, 1), i));
+                }
+            }
+            Modal::GroupManager(m) => {
+                let win = ScrollWindow::new(app.group_rows().len(), MODAL_LIST_CAP, m.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::GroupNameEditor(_) => {
+                for i in 0..2u16 {
+                    if i < content_height {
+                        rows.push((Rect::new(inner.x, inner.y + i, inner.width, 1), i as usize));
+                    }
+                }
+            }
+            Modal::GroupChooser(c) => {
+                let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::GroupAssign(a) => {
+                let win = ScrollWindow::new(app.hosts.len(), MODAL_LIST_CAP, a.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::ColorPicker(p) => {
+                let win = ScrollWindow::new(p.items.len(), MODAL_LIST_CAP, p.selected);
                 for (row_i, i) in win.visible_range().enumerate() {
                     if row_i as u16 >= content_height {
                         break;

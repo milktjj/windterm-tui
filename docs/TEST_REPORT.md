@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui` |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-18（阶段 5 最终验收；历史阶段记录保留于 §9–§19） |
+| 测试时间 | 2026-12-18（v0.6 阶段 A–D + F 最终验收；历史阶段记录保留于 §9–§20） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（553 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；最终验收见 §20）**；macOS 真机手工验证待做，不阻塞 Linux 自动验收 |
+| 总体结论 | **全部通过（634 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；v0.6 最终验收见 §21）**；macOS 真机 Mod 矩阵待做，不阻塞 Linux 自动验收 |
 
 ---
 
@@ -1443,3 +1443,40 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 * 每帧整屏渲染对终端尺寸（宽×高）复杂度为 O(宽×高)；当前 TUI 尺寸可接受，且避免了持久化后备缓冲的复杂状态同步。
 * `TerminalState::render/render_with_search` 的 `rows = Some(..)` 参数作为库 API 保留但 TUI 不再使用；如有外部调用需自行保证目标缓冲区持有未重绘行内容。
 * 未 push、未改版本号；仅修复本次终端渲染丢失历史问题，未做无关重构。
+
+
+---
+
+## 21. v0.6 阶段 A–D + F 最终验收（2026-12-18）
+
+本节是在 §1–§20（R1–R15 历史实现）之后的 v0.6 验收补充；完整权威需求见 `docs/WORKSPACE_REQUIREMENTS.md`（v0.6），未修改已确认需求。
+
+### 21.1 自动验收结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **634 passed / 0 failed**（425 lib + 23 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 66 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 全部 PASS（临时 sshd；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4） |
+
+> `scripts/pty_smoke.py` 已适配单实例锁：凭据库创建/错误主密码阶段先于长期持有 `.lock` 的主 TUI 进程执行，随后主 TUI 以 `--no-vault` 运行，避免同配置目录双实例冲突。
+
+### 21.2 实现范围与测试覆盖
+
+1. **i3 树与工作区**：`src/workspace.rs`（arena + `ContainerId` + `parent`、二元 Split/Tabbed/Stacked、`PaneId` 独立、比例 0.1–0.9、折叠/删除/移动/交换/平衡/focus parent、方向性几何焦点）；新增不变式、交换移动、工作区不回收、分屏取消、Tab 映射、鼠标拖分割线/双击 1:1、工作区 chip 点击等测试。
+2. **Mod / 输入优先级**：`src/keybind.rs`/`src/keymap.rs` 完整修饰键 KeyChord、窗口 intents 覆盖/冲突检测、`window_mod_key = auto|super|alt|ctrl+alt|ctrl+shift`（auto 保守回退 Alt）、`window_mod_in_terminal=false` 默认透传、复制粘贴 > 窗口 Mod > 命令单键 > 远端、`Mod+v/b` Super 冲突别名、`Mod+Shift+q/x`、resize 模式、最大化/平衡/focus parent；状态栏显示模式与生效 Mod，提示栏/帮助由 keymap 单一数据源生成。
+3. **凭证配对/安全查看/认证恢复（§11–§12）**：`HostConfig.credential_refs` 一次性迁移与清空不回填、双字段冲突告警、多选配对弹窗、0/1/多配对登录解析、跳板机独立配对、取消不建 Pending/空会话、`CredentialSlot` 元数据与槽位清理、统一用户名显示、凭据管理后台 Argon2 主密码复核/60 秒无操作自动掩码/关闭锁定退出强清、明文不落盘不进日志状态、认证失败强制 Command + `p` 重输/换凭证 + `R` 重新解析 + y/N 更新库（默认 N）+ 公钥被拒无纯重输项。
+4. **分组/颜色（§13）**：`AppConfig.groups`、主机颜色三态、10 色调色板 + `#RRGGBB`（含 6 位输入规范化大写）、非法加载告警/编辑拒绝、大小写不敏感组名合并、组管理模态框（新建/重命名/删除确认/颜色/多选分配主机）、主机编辑器 15 字段与分组/颜色选择器、侧栏 grouped（默认）/flat、组标题色块+计数无折叠箭头、未分组最后、过滤隐藏空组、主机行 `█ ` 固定色块、组标签组色、主机选择器与会话栏色块、主题/color_mode 与用户色块解耦、宽字符截断安全。
+5. **设置/主题/帮助/色彩（§7–§8）**：4 分类 26 项设置与生效时机标注、`SettingsModal` 原子写回 config.toml（不动 vault/forwards/hosts）、当前项/分类恢复默认确认、6 套主题（default 保持既有 chrome 外观）、`?` 速查 + `H`/F1/菜单完整手册（可滚动、`/` 搜索、`n` 下一处）、`TERM`/`COLORTERM`/`color_mode` 新会话生效、远端 PTY env 与 16/256/24-bit 渲染断言、CLI exec 复用 TERM/COLORTERM、README 5 分钟速查与远端 shell 彩色说明。
+6. **持久化（§6）**：`src/persist.rs` 版本 1 `workspace.json`（0600 原子写）、损坏备份 `workspace.json.bak`（0600）后空白启动、恢复工作区树/比例/active/focus/侧栏/SFTP 状态与每 Pane cwd、占位 Disconnected 不建会话、未找到主机禁止连接并用选择器替换 `host_id`、Enter/R/双击走凭证解析并绑定原 Pane、SFTP/cwd/转发恢复标记、`persist_scrollback_lines` 纯文本 `scrollback/<pane-id>.txt`（0600/0700）只读历史块与连接清除、`restore_workspace=off` 禁用、500ms 防抖 + 正常/信号退出保存、GUI 长期 `.lock`/CLI 写操作短锁、`single instance` 冲突中文提示。
+7. **兼容/导入导出/CLI**：WTEX1 保留 `groups`/主机 `color`/`credential_refs`，WindTerm `session.group` 导入为组名（不导入颜色），`hosts list` 追加组/颜色/配对数，CLI exec PTY 使用配置的 TERM/COLORTERM。
+
+### 21.3 实现差异与已知限制（如实记录）
+
+- **Mod 自适应的能力探测**：`auto` 仅在显式环境标记 `WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 时选择 Super；未确认时一律回退 Alt（不做事件丢失猜测）。程序未在运行时主动推送 kitty keyboard protocol 序列，Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Super 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 在 macOS 真机手工验证。
+- **`restore_auto_connect = true` 的安全范围**：自动连接仅针对“公钥认证 + 有私钥路径 + 无 `key_passphrase_ref` + 无 `credential_refs`”的安全候选；密码类和带绑定凭据的主机保持待连接占位，由用户按 Enter/R/双击触发 §11.3 解析，避免静默使用密码。
+- **完整手册搜索**为单次 `/查询` 跳转首命中、`n` 跳下一处（不回绕到首项、无高亮）；没有扩展为多词/正则搜索。
+- **远端 shell 彩色输出**：PTY 仅传递 TERM/COLORTERM；彩色提示符、`ls` 配色仍取决于远端 shell 配置，无法由 TUI 单方面保证。
+- **历史 R10 限制保留**：WindTerm 真实导出样本仍需主人脱敏样本校准；仅导入主机和组名，不解密凭据/颜色。

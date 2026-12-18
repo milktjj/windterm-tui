@@ -311,6 +311,40 @@ impl TerminalState {
         out
     }
 
+    /// 取最后 `max_lines` 行纯文本（含回滚历史，去 ANSI/样式与尾随空白）。
+    ///
+    /// 仅用于工作区回滚文本持久化；不修改终端状态，也不注入终端网格。
+    pub fn plain_text_tail(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let top = -(grid.history_size() as i32);
+        let bottom = grid.screen_lines() as i32;
+        let cols = self.columns().min(grid.columns());
+        let mut lines = Vec::new();
+        for line_idx in top..bottom {
+            let grid_row = &grid[Line(line_idx)];
+            let mut text = String::new();
+            for col in 0..cols {
+                let cell = &grid_row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' || cell.c.is_control() { ' ' } else { cell.c };
+                text.push(ch);
+            }
+            lines.push(text.trim_end().to_string());
+        }
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() > max_lines {
+            lines.drain(0..lines.len() - max_lines);
+        }
+        lines
+    }
+
     /// 当前视口中识别到的全部 URL（含行/列范围，可能包含重复 URL 的多个位置）。
     pub fn visible_urls(&self) -> Vec<ViewportUrl> {
         let offset = self.display_offset() as i32;
@@ -688,12 +722,24 @@ mod tests {
     }
 
     #[test]
-    fn truecolor_is_preserved() {
+    fn plain_text_tail_contains_history_without_ansi_and_limits_lines() {
+        let mut t = TerminalState::new(20, 4);
+        t.feed(b"line1\r\nline2\r\n\x1b[31mline3\x1b[0m\r\nline4\r\nline5\r\n");
+        let tail = t.plain_text_tail(3);
+        assert_eq!(tail, vec!["line3", "line4", "line5"]);
+        assert!(tail.iter().all(|l| !l.contains('\u{1b}')));
+        assert!(t.plain_text_tail(0).is_empty());
+    }
+
+    #[test]
+    fn renderer_preserves_16_256_and_24bit_colors() {
         let mut t = TerminalState::new(10, 2);
-        t.feed(b"\x1b[38;2;10;20;30mX");
+        t.feed(b"\x1b[31mA\x1b[38;5;123mB\x1b[38;2;10;20;30mC");
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
         t.render(&mut buf, Rect::new(0, 0, 10, 2), None);
-        assert_eq!(buf[(0, 0)].fg, Color::Rgb(10, 20, 30));
+        assert_eq!(buf[(0, 0)].fg, Color::Red, "16 色应渲染为命名色");
+        assert_eq!(buf[(1, 0)].fg, Color::Indexed(123), "256 色索引应保留");
+        assert_eq!(buf[(2, 0)].fg, Color::Rgb(10, 20, 30), "24-bit 真彩应保留");
     }
 
     #[test]

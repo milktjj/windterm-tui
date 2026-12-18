@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
@@ -326,7 +326,7 @@ fn status_bar_shows_mode_and_focus() {
 fn help_modal_documents_vim_modes_and_raw_esc() {
     let mut app = app_with_hosts();
     app.modal = Some(Modal::Help);
-    let buf = render(&mut app, 120, 40);
+    let buf = render(&mut app, 120, 100);
     let text = lines(&buf).join("\n");
     assert!(text.contains("命令"), "帮助缺少命令模式说明：\n{text}");
     assert!(text.contains("终端"), "帮助缺少终端模式说明：\n{text}");
@@ -672,7 +672,7 @@ fn status_bar_row_has_unified_background_and_right_aligned_hint() {
         assert_eq!(buf[(x, y)].bg, STATUS_BG, "右提示第 {x} 列应保留状态栏背景");
     }
     // 提示与固定字段之间是连续的填充空格，同样是统一背景。
-    let fixed_end = display_col(&line, "模式") + UnicodeWidthStr::width("模式 命令");
+    let fixed_end = display_col(&line, "模式") + UnicodeWidthStr::width("模式 命令·Alt");
     let hint_start = 120 - hint_w as usize;
     assert!(hint_start > fixed_end, "固定字段与右提示应分开：{line:?}");
     for x in fixed_end..hint_start {
@@ -962,14 +962,27 @@ fn context_help_is_generated_from_keymap_and_scrolls() {
     app.focus = Focus::Sidebar;
     let actions = app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
     assert!(actions.is_empty());
-    assert!(matches!(app.modal, Some(Modal::Help)));
+    assert!(matches!(app.modal, Some(Modal::QuickHelp)));
     let buf = render(&mut app, 120, 40);
     let text = lines(&buf).join("\n");
-    assert!(text.contains("全局快捷键"), "帮助缺少通用快捷键节：\n{text}");
-    assert!(text.contains("当前上下文：命令模式 · 焦点 侧栏"), "帮助缺少当前上下文：\n{text}");
-    assert!(text.contains("a 新建"), "侧栏上下文帮助缺少 a：\n{text}");
-    assert!(text.contains("说明"), "帮助缺少手册说明节：\n{text}");
-    assert!(text.contains("PgUp"), "帮助缺少回滚键说明：\n{text}");
+    assert!(text.contains("当前上下文：命令模式 · 焦点 侧栏"), "速查缺少当前上下文：\n{text}");
+    assert!(text.contains("当前上下文（常用）"), "速查缺少当前上下文按键：\n{text}");
+    assert!(text.contains("全局快捷键"), "速查缺少全局快捷键：\n{text}");
+    assert!(text.contains("窗口 Mod"), "速查缺少 Mod 摘要：\n{text}");
+    assert!(text.contains("a 新建"), "侧栏上下文速查缺少 a：\n{text}");
+    assert!(text.contains("按 H 或 F1 查看完整手册"), "速查缺少完整手册入口：\n{text}");
+
+    // `H` 打开完整长手册；内容由 keymap 生成并可滚动。
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::Help)));
+    let buf = render(&mut app, 120, 100);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("全局快捷键"), "完整手册缺少通用快捷键节：\n{text}");
+    assert!(text.contains("当前上下文：命令模式 · 焦点 侧栏"), "完整手册缺少当前上下文：\n{text}");
+    assert!(text.contains("a 新建"), "完整手册缺少 a：\n{text}");
+    assert!(text.contains("说明"), "完整手册缺少说明节：\n{text}");
+    assert!(text.contains("PgUp"), "完整手册缺少回滚键说明：\n{text}");
 
     // 小窗口中内容需要滚动，并显示滚动位置。
     let buf = render(&mut app, 90, 12);
@@ -1207,8 +1220,8 @@ fn session_bar_layout_hidden_rules_and_resize_recompute() {
     ]);
     let _ = render(&mut app, 80, 24);
     let bar = app.layout.session_bar.expect("有记录且高度足够时应显示会话栏");
-    assert_eq!(bar, ratatui::layout::Rect::new(0, 1, 80, 1));
-    assert_eq!(app.layout.terminal.y, 2, "会话栏占用菜单条下方 1 行");
+    assert_eq!(bar, ratatui::layout::Rect::new(0, 2, 80, 1), "工作区栏 + 会话/Tab 栏");
+    assert_eq!(app.layout.terminal.y, 3, "工作区栏与会话栏各占 1 行");
     assert_eq!(app.layout.session_chips.len(), 3);
     assert_eq!(app.layout.session_chips[0].index, 0);
     assert_eq!(app.layout.session_chips[0].session_id, app.sessions[0].id);
@@ -1233,12 +1246,12 @@ fn session_bar_layout_hidden_rules_and_resize_recompute() {
     );
     let _ = narrow_rects;
 
-    // 配置关闭：隐藏会话栏，终端回到菜单条下方。
+    // 配置关闭会话栏：工作区栏仍在，终端回到工作区栏下方。
     app.config.general.session_bar = false;
     let _ = render(&mut app, 80, 24);
     assert!(app.layout.session_bar.is_none());
     assert!(app.layout.session_chips.is_empty());
-    assert_eq!(app.layout.terminal.y, 1);
+    assert_eq!(app.layout.terminal.y, 2);
 
     // 总高度不足 8 行：即使开启也自动隐藏，优先保证终端空间。
     app.config.general.session_bar = true;
@@ -1277,13 +1290,14 @@ fn session_bar_chip_symbols_colors_active_highlight_and_truncation() {
         colors.insert(format!("{color:?}"));
         let mut app = app_with_records(&[("alpha", state)]);
         let buf = render(&mut app, 48, 24);
-        let row = lines(&buf)[1].clone();
+        let bar_y = app.layout.session_bar.expect("应显示会话栏").y;
+        let row = lines(&buf)[bar_y as usize].clone();
         assert!(row.contains("[1] alpha "), "chip 应包含编号和名称：{row:?}");
         assert!(row.contains(sym), "chip 应包含状态符号 {sym:?}：{row:?}");
         assert!(row.contains('✕'), "chip 应包含关闭 ✕：{row:?}");
         let byte_idx = row.find(sym).expect("行内应有符号");
         let col = UnicodeWidthStr::width(&row[..byte_idx]) as u16;
-        assert_eq!(buf[(col, 1)].fg, color, "{state:?} 符号颜色应匹配：{row:?}");
+        assert_eq!(buf[(col, bar_y)].fg, color, "{state:?} 符号颜色应匹配：{row:?}");
     }
     assert_eq!(symbols.len(), states.len(), "不同状态应有不同符号");
     assert_eq!(colors.len(), states.len(), "不同状态应有不同颜色");
@@ -1294,8 +1308,12 @@ fn session_bar_chip_symbols_colors_active_highlight_and_truncation() {
     assert_eq!(app.layout.session_chips.len(), 2);
     let active_rect = app.layout.session_chips[0].rect;
     let other_rect = app.layout.session_chips[1].rect;
-    assert_ne!(buf[(active_rect.x, 1)].bg, buf[(other_rect.x, 1)].bg, "活动 chip 应高亮显示");
-    let row = lines(&buf)[1].clone();
+    assert_ne!(
+        buf[(active_rect.x, active_rect.y)].bg,
+        buf[(other_rect.x, other_rect.y)].bg,
+        "活动 chip 应高亮显示"
+    );
+    let row = lines(&buf)[active_rect.y as usize].clone();
     assert!(row.contains("[1] alpha ◌ ✕"), "活动 chip 文本：{row:?}");
     assert!(row.contains("[2] beta ● ✕"), "其它 chip 文本：{row:?}");
 
@@ -1306,7 +1324,7 @@ fn session_bar_chip_symbols_colors_active_highlight_and_truncation() {
         ("gamma-long", SessionState::Connected),
     ]);
     let buf = render(&mut app, 20, 24);
-    let row = lines(&buf)[1].clone();
+    let row = lines(&buf)[app.layout.session_bar.expect("会话栏").y as usize].clone();
     assert_eq!(app.layout.session_chips.len(), 2, "剩余空间不足的 chip 省略：{row:?}");
     assert_eq!(app.layout.session_chips[0].index, 0);
     assert_eq!(app.layout.session_chips[1].index, 1);
@@ -1321,7 +1339,7 @@ fn session_bar_chip_symbols_colors_active_highlight_and_truncation() {
     ]);
     app.active = Some(2);
     let buf = render(&mut app, 20, 24);
-    let row = lines(&buf)[1].clone();
+    let row = lines(&buf)[app.layout.session_bar.expect("会话栏").y as usize].clone();
     assert_eq!(app.layout.session_chips.len(), 1);
     assert_eq!(app.layout.session_chips[0].index, 2);
     assert!(row.contains("[3] gamma-long ↻ ✕"), "活动 chip 应保留：{row:?}");
@@ -1477,7 +1495,8 @@ async fn switching_sessions_hides_sftp_for_non_live_and_requests_reload_for_live
     let buf = render(&mut app, 120, 24);
     assert!(app.layout.sftp.is_some(), "Live 活动会话应显示 SFTP 面板");
     assert!(status_line(&buf).contains("/home/live"), "状态栏应显示活动会话 SFTP 目录");
-    assert!(lines(&buf)[1].contains("[1] livehost"));
+    let session_y = app.layout.session_bar.expect("会话栏").y as usize;
+    assert!(lines(&buf)[session_y].contains("[1] livehost"), "{}", lines(&buf).join("\n"));
 
     // 命令模式 2 切到 Pending：SFTP 隐藏/禁用，焦点回终端，状态栏主机与目录跟随。
     let actions = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
@@ -1712,7 +1731,7 @@ fn ctrl_click_on_terminal_url_opens_and_drag_keeps_selection() {
 
 #[test]
 fn terminal_key_bar_shows_search_and_url_hints() {
-    let mut app = app_with_hosts();
+    let mut app = app_with_records(&[("alpha", SessionState::Connected)]);
     let line = key_bar_line(&render(&mut app, 140, 24));
     assert!(line.contains("f 搜索回滚"), "终端提示栏应包含 f 搜索回滚：{line:?}");
     assert!(line.contains("o 打开 URL"), "终端提示栏应包含 o 打开 URL：{line:?}");
@@ -2145,4 +2164,362 @@ fn terminal_history_survives_resize_between_frames() {
     let next = lines(&render(&mut app, 80, 20)).join("\n");
     assert!(next.contains("resize-line1"), "resize 后下一帧历史第 1 行丢失：\n{next}");
     assert!(next.contains("resize-line2"), "resize 后下一帧历史第 2 行丢失：\n{next}");
+}
+#[test]
+fn batch4_grouped_sidebar_colors_group_headers_flat_mode_and_mouse_mapping() {
+    use windterm_tui::color::palette_rgb;
+    use windterm_tui::config::GroupConfig;
+
+    let mut cfg = AppConfig::default();
+    cfg.general.sidebar_width = 38;
+    cfg.groups.insert("Prod".into(), GroupConfig { color: Some("red".into()) });
+    cfg.groups.insert("Ops".into(), GroupConfig { color: Some("green".into()) });
+    let mut a = HostConfig::new("h1", "alpha", "10.0.0.1");
+    a.username = "root".into();
+    a.group = "Prod".into();
+    let mut b = HostConfig::new("h2", "beta", "10.0.0.2");
+    b.username = "root".into();
+    b.group = "Prod".into();
+    b.color = Some("none".into());
+    let mut c = HostConfig::new("h3", "gamma", "10.0.0.3");
+    c.username = "root".into();
+    c.group = "Prod".into();
+    c.color = Some("blue".into());
+    let mut d = HostConfig::new("h4", "delta", "10.0.0.4");
+    d.username = "root".into();
+    d.group = "Ops".into();
+    cfg.hosts = vec![a, b, c, d];
+    let mut app = App::new(cfg, None);
+    let buf = render(&mut app, 110, 28);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("Prod (3)"), "grouped 侧栏应显示组标题计数：\n{text}");
+    assert!(text.contains("Ops (1)"), "grouped 侧栏应显示组标题计数：\n{text}");
+    assert!(!text.contains("▾"), "不实现折叠时组标题不得显示折叠箭头：\n{text}");
+
+    let alpha_rect = app.layout.host_rows.iter().find(|(_, i)| *i == 0).unwrap().0;
+    let alpha_cell = &buf[(alpha_rect.x, alpha_rect.y)];
+    assert_eq!(alpha_cell.symbol(), "█", "跟随组色主机行首应有色块");
+    assert_eq!(alpha_cell.fg, palette_rgb("red").unwrap(), "跟随组色应使用组色");
+    let beta_rect = app.layout.host_rows.iter().find(|(_, i)| *i == 1).unwrap().0;
+    assert_ne!(buf[(beta_rect.x, beta_rect.y)].symbol(), "█", "显式 none 应覆盖组色无色块");
+    let gamma_rect = app.layout.host_rows.iter().find(|(_, i)| *i == 2).unwrap().0;
+    assert_eq!(buf[(gamma_rect.x, gamma_rect.y)].fg, palette_rgb("blue").unwrap(), "主机自定义色优先");
+
+    // 点击组标题不选择主机、不触发连接。
+    let header_y =
+        lines(&buf).iter().position(|line| line.contains("Prod (3)")).expect("应渲染组标题") as u16;
+    let sidebar = app.layout.sidebar.unwrap();
+    let before_selected = app.selected_host;
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sidebar.x + 2,
+        row: header_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty(), "点击组标题不应触发连接：{actions:?}");
+    assert_eq!(app.selected_host, before_selected, "组标题不参与主机选择");
+
+    // 组标题存在时，主机行命中仍映射到原始 hosts 下标。
+    let gamma_rect = app.layout.host_rows.iter().find(|(_, i)| *i == 2).unwrap().0;
+    let actions = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: gamma_rect.x,
+        row: gamma_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    assert_eq!(app.selected_host, 2, "点击分组中的主机行应选中正确主机");
+
+    // flat 模式不显示组标题；色块仍保留。
+    app.config.general.sidebar_group_mode = "flat".into();
+    let buf = render(&mut app, 110, 28);
+    let text = lines(&buf).join("\n");
+    assert!(!text.contains("Prod (3)"), "flat 模式不应显示组标题：\n{text}");
+    let alpha_rect = app.layout.host_rows.iter().find(|(_, i)| *i == 0).unwrap().0;
+    assert_eq!(buf[(alpha_rect.x, alpha_rect.y)].symbol(), "█");
+}
+
+#[test]
+fn batch4_host_picker_session_chip_colors_and_theme_independence() {
+    use windterm_tui::color::palette_rgb;
+    use windterm_tui::config::GroupConfig;
+
+    let mut cfg = AppConfig::default();
+    cfg.groups.insert("Prod".into(), GroupConfig { color: Some("red".into()) });
+    let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h.username = "root".into();
+    h.group = "Prod".into();
+    h.color = Some("green".into());
+    cfg.hosts.push(h);
+
+    let mut app = App::new(cfg, None);
+    let _ = app.create_session_record(app.hosts[0].clone());
+    app.open_host_picker(windterm_tui::workspace::PanePlacement::NewTab);
+    let buf = render(&mut app, 100, 28);
+    let text = lines(&buf).join("\n");
+    assert!(text.contains("[Prod]"), "主机选择器应显示分组信息：\n{text}");
+    assert!(text.contains("█ "), "主机选择器应显示主机有效颜色块：\n{text}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+
+    let buf = render(&mut app, 120, 24);
+    let session_y = app.layout.session_bar.unwrap().y as usize;
+    let row = lines(&buf)[session_y].clone();
+    assert!(row.contains("█ [1] alpha"), "会话/Tab chip 应显示主机色块：{row:?}");
+    let chip = app.layout.session_chips[0].rect;
+    assert_eq!(buf[(chip.x, chip.y)].fg, palette_rgb("green").unwrap(), "Tab 色块使用主机色");
+
+    // 切换主题只改变 chrome，不改用户色块映射。
+    app.config.general.theme = "midnight".into();
+    let buf = render(&mut app, 120, 24);
+    let chip = app.layout.session_chips[0].rect;
+    assert_eq!(buf[(chip.x, chip.y)].fg, palette_rgb("green").unwrap(), "主题切换不得改变用户色块");
+    let menu_y = app.layout.menu_bar.y;
+    assert_eq!(buf[(0, menu_y)].bg, Color::Rgb(16, 20, 38), "midnight 菜单栏背景应生效");
+}
+
+#[test]
+fn batch4_settings_modal_marks_timing_and_restores_theme_without_losing_hosts() {
+    let mut app = app_with_hosts();
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE));
+    assert!(actions.is_empty());
+    assert!(matches!(app.modal, Some(Modal::Settings(_))));
+    let text = lines(&render(&mut app, 120, 30)).join("\n");
+    assert!(text.contains("外观/主题"), "设置弹窗缺少分类：\n{text}");
+    assert!(text.contains("即时生效"), "设置项应标注生效时机：\n{text}");
+    assert!(text.contains("主题"), "设置弹窗缺少主题项：\n{text}");
+
+    // 切到终端分类，能看到新会话生效标注。
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    let text = lines(&render(&mut app, 120, 30)).join("\n");
+    assert!(text.contains("终端/显示"), "{text}");
+    assert!(text.contains("新会话生效"), "终端设置应标注新会话生效：\n{text}");
+    assert!(text.contains("color_mode") || text.contains("远端色彩模式"), "{text}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert_eq!(app.hosts.len(), 2);
+}
+
+#[test]
+fn batch5_restored_placeholders_scrollback_render_and_mouse_connect() {
+    use windterm_tui::persist::{
+        load_workspace_file, restore_workspace_snapshot, save_workspace_state, WorkspaceLoad,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.general.persist_scrollback_lines = 4;
+    let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h.username = "root".into();
+    cfg.hosts.push(h.clone());
+    let mut orig = App::new(cfg.clone(), None);
+    let sid = orig.create_session_record(h);
+    orig.record_by_id_mut(sid).unwrap().term.feed(b"restored-history-line\r\n");
+    orig.sftp_visible = true;
+    orig.sftp_runtimes
+        .insert(sid, windterm_tui::app::SftpRuntime::for_test(sid, "/srv/restored", Vec::new()));
+    save_workspace_state(&orig, dir.path()).unwrap();
+
+    let WorkspaceLoad::Loaded(snapshot) = load_workspace_file(dir.path()).unwrap() else { panic!() };
+    let mut restored = App::new(cfg, None);
+    restore_workspace_snapshot(&mut restored, &snapshot, dir.path()).unwrap();
+    let pane = restored.focused_pane.expect("应恢复焦点占位");
+    assert!(restored.sessions.is_empty(), "恢复不得创建 SessionRecord");
+    let text = lines(&render(&mut restored, 100, 24)).join("\n");
+    assert!(text.contains("restored-history-line"), "只读历史应显示：\n{text}");
+    assert!(text.contains("只读历史"), "应提示只读历史块：\n{text}");
+    assert!(text.contains("按 Enter / R 或双击连接"), "占位应提示连接：\n{text}");
+
+    // 双击占位 Pane 触发正常连接动作（不新建 Pane）。
+    let rect = restored.layout.pane_rects.iter().find(|(p, _)| *p == pane).unwrap().1;
+    let t = Instant::now();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 1,
+        row: rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = restored.handle_mouse_at(click, t);
+    let actions = restored.handle_mouse_at(click, t + Duration::from_millis(10));
+    assert!(
+        matches!(actions.as_slice(), [Action::Connect { host_id, .. }] if host_id == "h1"),
+        "双击恢复占位应连接原主机：{actions:?}"
+    );
+    assert!(matches!(
+        restored.pending_connect_placement,
+        Some(windterm_tui::workspace::PanePlacement::ReplacePlaceholder(p)) if p == pane
+    ));
+    let before_len = restored.active_workspace().panes.len();
+    let placement = restored.pending_connect_placement.take();
+    let new_sid = restored.create_session_record_with_placement(restored.hosts[0].clone(), placement);
+    assert_eq!(restored.active_workspace().panes.len(), before_len, "连接成功后应替换原占位而非新建 Pane");
+    assert_eq!(restored.pane_for_session(new_sid), Some(pane));
+    assert!(restored.active_workspace().panes[&pane].restored_scrollback.is_empty(), "连接后应清除只读历史");
+    assert_eq!(
+        restored.sftp_resume_cwd.get(&new_sid).map(String::as_str),
+        Some("/srv/restored"),
+        "连接成功后应恢复每会话 SFTP cwd"
+    );
+    assert!(restored.record_by_id(new_sid).unwrap().reload_sftp_after_reconnect);
+}
+
+#[test]
+fn batch5_missing_host_placeholder_opens_replace_picker_and_cancel_does_nothing() {
+    use windterm_tui::persist::{
+        load_workspace_file, restore_workspace_snapshot, save_workspace_state, WorkspaceLoad,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h.username = "root".into();
+    cfg.hosts.push(h);
+    let mut orig = App::new(cfg, None);
+    orig.create_session_record(orig.hosts[0].clone());
+    save_workspace_state(&orig, dir.path()).unwrap();
+    let WorkspaceLoad::Loaded(snapshot) = load_workspace_file(dir.path()).unwrap() else { panic!() };
+
+    // 删除主机后恢复：该占位必须显示“未找到主机”且禁止直接连接。
+    let mut empty = App::new(AppConfig::default(), None);
+    restore_workspace_snapshot(&mut empty, &snapshot, dir.path()).unwrap();
+    let pane = empty.focused_pane.unwrap();
+    let text = lines(&render(&mut empty, 100, 24)).join("\n");
+    assert!(text.contains("未找到主机"), "{text}");
+    let actions = empty.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(actions.is_empty(), "未找到主机时不得直接发起连接");
+    assert!(
+        matches!(empty.modal, Some(Modal::HostPicker(ref p)) if p.placement == windterm_tui::workspace::PanePlacement::ReplacePlaceholder(pane))
+    );
+    let text = lines(&render(&mut empty, 100, 24)).join("\n");
+    assert!(text.contains("替换占位窗格"), "选择器标题应说明替换占位：\n{text}");
+    empty.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(empty.modal.is_none());
+    assert!(empty.sessions.is_empty());
+    assert_eq!(empty.active_workspace().panes[&pane].host_id.as_deref(), Some("h1"), "取消不得改 host_id");
+}
+
+#[test]
+fn batch5_restored_tab_chip_click_switches_placeholders() {
+    use windterm_tui::persist::{
+        load_workspace_file, restore_workspace_snapshot, save_workspace_state, WorkspaceLoad,
+    };
+    use windterm_tui::workspace::PanePlacement;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    for i in 0..2 {
+        let mut h = HostConfig::new(format!("h{i}"), format!("host{i}"), "10.0.0.1");
+        h.username = "root".into();
+        cfg.hosts.push(h);
+    }
+    let mut orig = App::new(cfg.clone(), None);
+    orig.create_session_record(orig.hosts[0].clone());
+    let p1 = orig.pane_for_session(1).unwrap();
+    orig.create_session_record_with_placement(
+        orig.hosts[1].clone(),
+        Some(PanePlacement::Split { target: p1, orient: windterm_tui::workspace::Orient::Horizontal }),
+    );
+    save_workspace_state(&orig, dir.path()).unwrap();
+    let WorkspaceLoad::Loaded(snapshot) = load_workspace_file(dir.path()).unwrap() else { panic!() };
+    let mut restored = App::new(cfg, None);
+    restore_workspace_snapshot(&mut restored, &snapshot, dir.path()).unwrap();
+    assert!(!restored.tab_entries().is_empty());
+    // 该布局是单 Tab 内分屏；点击同一 Tab 的 chip 不报错且保持 command 模式。
+    let _ = render(&mut restored, 100, 24);
+    let chip = restored.layout.session_chips.first().copied().unwrap();
+    let actions = restored.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chip.rect.x,
+        row: chip.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(actions.is_empty());
+    assert_eq!(restored.mode, Mode::Command);
+    assert!(restored.sessions.is_empty());
+}
+
+#[test]
+fn batch4_group_manager_keyboard_crud_color_and_multi_assign_flow() {
+    use windterm_tui::config::GroupConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.groups.insert("Prod".into(), GroupConfig { color: Some("red".into()) });
+    let mut h = HostConfig::new("h1", "alpha", "10.0.0.1");
+    h.username = "root".into();
+    h.group = "Prod".into();
+    cfg.hosts.push(h);
+    let mut app = App::new(cfg, None);
+    app.set_config_path(dir.path().join("config.toml"));
+
+    app.open_group_manager(None);
+    let text = lines(&render(&mut app, 100, 28)).join("\n");
+    assert!(text.contains("分组管理"), "{text}");
+    assert!(text.contains("Prod (1)"), "{text}");
+
+    // n → 输入新组名 → 颜色选择器（首项无颜色 + 自定义）→ Esc 返回 → Ctrl+S 保存。
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    for c in "Staging".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::ColorPicker(_))));
+    let text = lines(&render(&mut app, 100, 28)).join("\n");
+    assert!(text.contains("选择颜色") && text.contains("无颜色"), "{text}");
+    for _ in 0..12 {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let text = lines(&render(&mut app, 100, 28)).join("\n");
+    assert!(text.contains("自定义颜色"), "颜色选择器应可滚动到自定义颜色：\n{text}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::GroupNameEditor(_))));
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(app.config.groups.contains_key("Staging"));
+
+    // m 进入多选分配，Space 勾选当前主机，Ctrl+S 按原子入口保存。
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::GroupAssign(_))));
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert_eq!(app.hosts[0].group, "Staging");
+
+    // d 打开确认框；Esc 取消不改分组，再次 Enter 返回 DeleteGroup 确认动作。
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    match app.modal.as_ref() {
+        Some(Modal::Confirm(c)) => {
+            assert!(c.message.contains("Staging") && c.message.contains("1 台主机"), "{}", c.message);
+            assert!(matches!(c.action, ConfirmAction::DeleteGroup(ref name) if name == "Staging"));
+        }
+        other => panic!("{other:?}"),
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.config.groups.contains_key("Staging"));
+    // 取消确认会回到分组管理列表；重新选中 Staging 后再确认删除动作。
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::DeleteGroup(name))] if name == "Staging")
+    );
+}
+
+#[test]
+fn help_search_slash_finds_keymap_generated_entry_and_title_shows_query() {
+    let mut app = app_with_hosts();
+    app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Help)));
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "凭证管理".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let buf = render(&mut app, 120, 40);
+    assert!(lines(&buf).join("\n").contains("/凭证管理"), "手册标题应显示搜索词");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.help_scroll > 0, "搜索应跳转到命中行");
+    let text = lines(&render(&mut app, 120, 40)).join("\n");
+    assert!(text.contains("凭证管理"), "跳转后的手册应包含命中内容：\n{text}");
+    // 清空/退出搜索后 Esc 仍可关闭手册。
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
 }

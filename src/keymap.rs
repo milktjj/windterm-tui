@@ -68,6 +68,8 @@ pub enum Context {
 pub enum Intent {
     // 全局命令模式
     Help,
+    ManualHelp,
+    Settings,
     Quit,
     ToggleSidebar,
     ToggleSftp,
@@ -229,6 +231,8 @@ impl Binding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntentId {
     Help,
+    ManualHelp,
+    Settings,
     Quit,
     ToggleSidebar,
     ToggleSftp,
@@ -319,6 +323,8 @@ impl IntentId {
     /// 全部稳定英文名（顺序固定）。
     pub const ALL: &'static [IntentId] = &[
         IntentId::Help,
+        IntentId::ManualHelp,
+        IntentId::Settings,
         IntentId::Quit,
         IntentId::ToggleSidebar,
         IntentId::ToggleSftp,
@@ -408,6 +414,8 @@ impl IntentId {
     pub fn as_str(self) -> &'static str {
         match self {
             IntentId::Help => "help",
+            IntentId::ManualHelp => "manual_help",
+            IntentId::Settings => "settings",
             IntentId::Quit => "quit",
             IntentId::ToggleSidebar => "toggle_sidebar",
             IntentId::ToggleSftp => "toggle_sftp",
@@ -520,6 +528,8 @@ impl Intent {
     pub fn intent_id(self) -> Option<IntentId> {
         Some(match self {
             Intent::Help => IntentId::Help,
+            Intent::ManualHelp => IntentId::ManualHelp,
+            Intent::Settings => IntentId::Settings,
             Intent::Quit => IntentId::Quit,
             Intent::ToggleSidebar => IntentId::ToggleSidebar,
             Intent::ToggleSftp => IntentId::ToggleSftp,
@@ -721,10 +731,7 @@ pub fn detect_super_keyboard_support() -> bool {
         Some("0") => return false,
         _ => {}
     }
-    matches!(
-        std::env::var("WTUI_KEYBOARD_PROTOCOL").ok().as_deref(),
-        Some("kitty") | Some("kitty-enhanced")
-    )
+    matches!(std::env::var("WTUI_KEYBOARD_PROTOCOL").ok().as_deref(), Some("kitty") | Some("kitty-enhanced"))
 }
 
 pub struct WindowBindingDef {
@@ -776,8 +783,22 @@ pub static WINDOW_BINDINGS: &[WindowBindingDef] = &[
     wdef(KeyCode::Char('7'), true, None, Intent::WindowMoveToWorkspace7, "移动容器到工作区 7", 3),
     wdef(KeyCode::Char('8'), true, None, Intent::WindowMoveToWorkspace8, "移动容器到工作区 8", 3),
     wdef(KeyCode::Char('9'), true, None, Intent::WindowMoveToWorkspace9, "移动容器到工作区 9", 3),
-    wdef(KeyCode::Char('v'), false, Some((KeyCode::Char('v'), true)), Intent::WindowSplitVertical, "左右分屏", 2),
-    wdef(KeyCode::Char('b'), false, Some((KeyCode::Char('b'), true)), Intent::WindowSplitHorizontal, "上下分屏", 2),
+    wdef(
+        KeyCode::Char('v'),
+        false,
+        Some((KeyCode::Char('v'), true)),
+        Intent::WindowSplitVertical,
+        "左右分屏",
+        2,
+    ),
+    wdef(
+        KeyCode::Char('b'),
+        false,
+        Some((KeyCode::Char('b'), true)),
+        Intent::WindowSplitHorizontal,
+        "上下分屏",
+        2,
+    ),
     wdef(KeyCode::Char('e'), false, None, Intent::WindowToggleSplit, "切换分割方向", 3),
     wdef(KeyCode::Char('w'), false, None, Intent::WindowLayoutTabbed, "Tab 布局", 3),
     wdef(KeyCode::Char('s'), false, None, Intent::WindowLayoutStacked, "堆叠布局", 3),
@@ -902,11 +923,8 @@ pub fn find_window_conflicts(window_mod: WindowMod, overrides: &KeyOverrides) ->
             if !hit {
                 continue;
             }
-            let (_ov_def, ov_id, ov_specs, other_def, other_id, other_ov) = if *aov {
-                (ad, *aid, aspecs, bd, *bid, *bov)
-            } else {
-                (bd, *bid, bspecs, ad, *aid, *aov)
-            };
+            let (_ov_def, ov_id, ov_specs, other_def, other_id, other_ov) =
+                if *aov { (ad, *aid, aspecs, bd, *bid, *bov) } else { (bd, *bid, bspecs, ad, *aid, *aov) };
             let Some(intent) = ov_id else { continue };
             let key_display = ov_specs.first().map(|s| s.label()).unwrap_or_default();
             let message = if other_ov {
@@ -1206,8 +1224,11 @@ fn has_line_scroll_keys(app: &App) -> bool {
 /// 命令模式全局单键（任意焦点可用）。`h` 在 SFTP 焦点下被 SFTP 绑定覆盖。
 pub static GLOBAL_COMMAND: &[Binding] = &[
     bind(&[ch('?')], "?", Intent::Help, "帮助", always, always, 1, false),
+    // f/o 在提示栏中紧跟 `?`，避免新增窗口/设置提示把搜索与 URL 挤到截断区。
     bind(&[ch('f')], "f", Intent::SearchScrollback, "搜索回滚", focus_terminal, has_any_session, 2, false),
     bind(&[ch('o')], "o", Intent::OpenUrl, "打开 URL", always, has_any_session, 2, false),
+    bind(&[ch('H'), plain(KeyCode::F(1))], "H/F1", Intent::ManualHelp, "完整手册", always, always, 3, false),
+    bind(&[ch(',')], ",", Intent::Settings, "设置", always, always, 2, false),
     bind(&[ch('S')], "S", Intent::SendSnippet, "快捷片段", always, always, 2, false),
     bind(&[ch('q')], "q", Intent::Quit, "退出", always, always, 1, false),
     bind(&[ch('b')], "b", Intent::ToggleSidebar, "开关侧栏", always, always, 1, false),
@@ -1267,6 +1288,7 @@ pub static GLOBAL_COMMAND: &[Binding] = &[
 
 /// 命令模式、焦点在终端时的专属按键。
 pub static COMMAND_TERMINAL_EXTRA: &[Binding] = &[
+    bind(&[ch('n')], "n", Intent::WindowNewTab, "新 Tab", focus_terminal, always, 1, false),
     bind(
         &[plain(KeyCode::Enter)],
         "Enter",
@@ -1343,6 +1365,7 @@ pub static COMMAND_TERMINAL_EXTRA: &[Binding] = &[
 
 /// 命令模式、焦点在侧栏。
 pub static COMMAND_SIDEBAR: &[Binding] = &[
+    bind(&[ch('n')], "n", Intent::WindowNewTab, "新 Tab", sidebar_focused, always, 1, false),
     bind(&[ch('a')], "a", Intent::NewHost, "新建", sidebar_focused, always, 1, false),
     bind(&[ch('e')], "e", Intent::EditHost, "编辑", sidebar_focused, has_visible_selected_host, 2, false),
     bind(&[ch('d')], "d", Intent::DeleteHost, "删除", sidebar_focused, has_visible_selected_host, 2, false),
@@ -1948,7 +1971,7 @@ pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
     let mut items = Vec::new();
     if let Some((_, _, kind)) = app.active_auth_failure() {
         items.push(KeyBarItem {
-            display: if kind.can_reenter_secret() { "p/R" } else { "p/R" }.to_string(),
+            display: "p/R".to_string(),
             label: if kind.can_reenter_secret() {
                 "重输密码/换凭证 · 重试".to_string()
             } else {
@@ -1969,6 +1992,21 @@ pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
                 priority: b.priority,
             }),
     );
+    let intercept = if app.mode == crate::app::Mode::Terminal {
+        if app.config.general.window_mod_in_terminal {
+            "窗口键拦截"
+        } else {
+            "窗口键直通"
+        }
+    } else {
+        "窗口键拦截"
+    };
+    items.push(KeyBarItem {
+        display: format!("Mod:{}", app.effective_window_mod.label()),
+        label: format!("模式:{} · {intercept}", app.mode.label()),
+        enabled: true,
+        priority: 3,
+    });
     items
 }
 
@@ -2037,7 +2075,7 @@ pub fn build_key_bar(app: &App, width: usize) -> KeyBarLayout {
     // 更宽时显示全部。
     let max_priority: u8 = if width <= 80 {
         1
-    } else if width <= 120 {
+    } else if width <= 140 {
         2
     } else {
         u8::MAX
@@ -2193,9 +2231,72 @@ const MANUAL_LINES: &[&str] = &[
     "回滚搜索：命令模式终端焦点按 f（菜单「视图→搜索回滚」）打开底部搜索栏；输入实时增量搜索并从最新匹配定位，Enter 进入导航态，n/N 循环下/上一个，Esc 退出并清除高亮（保留滚动位置）；SFTP 焦点 f 仍为刷新。",
     "URL：命令模式按 o（任意焦点）打开当前视口 URL（多个弹出列表选择）；命令模式终端区域 Ctrl+左键单击 URL 打开（拖动仍为选择文本）；识别 http/https/ssh/sftp/mailto，自动清理尾部标点，失败时复制到剪贴板并提示原因。",
     "快捷片段：命令模式按 S（或会话菜单「快捷命令片段…」）打开列表；a 新建 e 编辑 d 删除 Enter 发送到当前已连接会话；内容存于 config.toml 的 [[snippets]]。",
-    "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；仅支持无修饰或 Shift+字母键，未知/冲突条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
+    "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；支持无修饰或 Super/Ctrl/Alt/Shift 任意组合，未知/冲突条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
     "自动锁定：general.vault_auto_lock_secs>0 时，任意键/鼠标/文本输入刷新计时；超时清空内存凭据并要求输入主密码解锁（活 SSH 会话保持，凭据请求排队待解锁后显示）；--no-vault 不启用。",
 ];
+
+/// `?` 一屏上下文速查（由同一 keymap 数据源生成）。
+pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
+    let width = width.max(16);
+    let mut out = Vec::new();
+    let focus = match app.focus {
+        Focus::Terminal => "终端",
+        Focus::Sidebar => "侧栏",
+        Focus::Sftp => "SFTP",
+    };
+    let ws = app.active_workspace().display_name();
+    let panes = app.active_workspace().visible_leaf_ids().len();
+    let context_line = format!(
+        "当前上下文：{}模式 · 焦点 {} · 工作区 {} · 分屏 {} 个可见 Pane",
+        app.mode.label(),
+        focus,
+        ws,
+        panes
+    );
+    out.push(HelpLine { text: context_line, style: HelpStyle::Header });
+    let intercept = if app.mode == crate::app::Mode::Terminal {
+        if app.config.general.window_mod_in_terminal {
+            "拦截"
+        } else {
+            "直通远端"
+        }
+    } else {
+        "拦截"
+    };
+    out.push(HelpLine {
+        text: format!(
+            "  生效 Mod：{} · Terminal 窗口键：{}（window_mod_in_terminal={}）",
+            app.effective_window_mod.label(),
+            intercept,
+            app.config.general.window_mod_in_terminal
+        ),
+        style: HelpStyle::Dim,
+    });
+    out.push(HelpLine { text: String::new(), style: HelpStyle::Normal });
+
+    let mut current: Vec<ResolvedBinding> = resolve_bindings(help_context(app), &app.key_overrides)
+        .into_iter()
+        .filter(|b| !b.hidden && (b.shown)(app))
+        .collect();
+    current.sort_by_key(|b| b.priority);
+    current.truncate(12);
+    pack_bindings(&mut out, "当前上下文（常用）", &current, width);
+
+    let mut global = resolve_table(GLOBAL_COMMAND, &app.key_overrides);
+    global.retain(|b| !b.hidden && b.priority <= 2);
+    global.truncate(10);
+    pack_bindings(&mut out, "全局快捷键", &global, width);
+
+    let mut window = window_bindings(app.effective_window_mod, &app.key_overrides);
+    window.retain(|b| b.priority <= 2);
+    window.truncate(10);
+    pack_bindings(&mut out, &format!("窗口 Mod（{}）", app.effective_window_mod.label()), &window, width);
+    out.push(HelpLine {
+        text: "  按 H 或 F1 查看完整手册；Esc/Enter 关闭".to_string(),
+        style: HelpStyle::Dim,
+    });
+    out
+}
 
 /// 根据当前焦点/模式生成上下文帮助内容。
 ///
@@ -2249,6 +2350,33 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         let refs = resolve_table(table, &app.key_overrides);
         pack_bindings(&mut out, title, &refs, width);
     }
+
+    let window_refs = window_bindings(app.effective_window_mod, &app.key_overrides);
+    pack_bindings(
+        &mut out,
+        &format!("窗口 Mod（{}）", app.effective_window_mod.label()),
+        &window_refs,
+        width,
+    );
+    let intercept = if app.mode == crate::app::Mode::Terminal {
+        if app.config.general.window_mod_in_terminal {
+            "拦截"
+        } else {
+            "直通远端"
+        }
+    } else {
+        "拦截"
+    };
+    out.push(HelpLine {
+        text: format!(
+            "  当前模式：{}；生效 Mod：{}；Terminal 窗口键：{}（window_mod_in_terminal={}）",
+            app.mode.label(),
+            app.effective_window_mod.label(),
+            intercept,
+            app.config.general.window_mod_in_terminal
+        ),
+        style: HelpStyle::Dim,
+    });
 
     out.push(HelpLine { text: "说明".to_string(), style: HelpStyle::Header });
     for text in MANUAL_LINES {
@@ -2475,7 +2603,7 @@ mod tests {
     fn overrides_replace_all_aliases_in_keybar_help_and_matching() {
         let mut a = app();
         a.focus = Focus::Terminal;
-        let chord = KeyChord::parse("n").unwrap();
+        let chord = KeyChord::parse("m").unwrap();
         let mut ov = KeyOverrides::new();
         ov.insert(IntentId::ScrollLineDown, chord);
         a.key_overrides = ov.clone();
@@ -2483,18 +2611,18 @@ mod tests {
         let resolved = resolve_bindings(Context::CommandTerminal, &ov);
         let b = resolved.iter().find(|b| b.intent == Intent::ScrollLineDown).unwrap();
         assert_eq!(b.keys, vec![chord.to_spec()], "多别名绑定应被单键替换全部默认别名");
-        assert_eq!(b.display, "n");
+        assert_eq!(b.display, "m");
         assert_eq!(b.label, "向下回滚");
-        assert!(b.matches(&ev(KeyCode::Char('n'), KeyModifiers::NONE)));
+        assert!(b.matches(&ev(KeyCode::Char('m'), KeyModifiers::NONE)));
         assert!(!b.matches(&ev(KeyCode::Char('j'), KeyModifiers::NONE)));
         assert!(!b.matches(&ev(KeyCode::Down, KeyModifiers::NONE)));
 
         let items = key_bar_items(&a);
-        assert!(items.iter().any(|i| i.display == "n" && i.label == "向下回滚"), "{items:?}");
+        assert!(items.iter().any(|i| i.display == "m" && i.label == "向下回滚"), "{items:?}");
         assert!(!items.iter().any(|i| i.display == "j/↓" && i.label == "向下回滚"));
         let help = help_lines(&a, 100).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
-        assert!(help.contains("n 向下回滚"), "帮助应使用解析后的覆盖绑定：\n{help}");
-        assert!(validate_overrides(&ov).is_empty(), "n 未与默认绑定冲突");
+        assert!(help.contains("m 向下回滚"), "帮助应使用解析后的覆盖绑定：\n{help}");
+        assert!(validate_overrides(&ov).is_empty(), "m 未与默认绑定冲突");
     }
 
     #[test]
@@ -2645,21 +2773,29 @@ mod tests {
     fn window_bindings_cover_required_keys_and_override_with_full_modifiers() {
         let empty = KeyOverrides::new();
         let alt = window_bindings(WindowMod::Alt, &empty);
-        assert!(alt.iter().any(|b| b.intent == Intent::WindowFocusLeft
-            && b.matches(&ev(KeyCode::Char('h'), KeyModifiers::ALT))));
+        assert!(alt
+            .iter()
+            .any(|b| b.intent == Intent::WindowFocusLeft
+                && b.matches(&ev(KeyCode::Char('h'), KeyModifiers::ALT))));
         assert!(alt.iter().any(|b| b.intent == Intent::WindowSplitVertical
             && b.matches(&ev(KeyCode::Char('v'), KeyModifiers::ALT))
             && b.matches(&ev(KeyCode::Char('V'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
         assert!(alt.iter().any(|b| b.intent == Intent::WindowClosePane
             && b.matches(&ev(KeyCode::Char('q'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
-        assert!(!alt.iter().any(|b| b.intent == Intent::WindowClosePane
-            && b.matches(&ev(KeyCode::Char('c'), KeyModifiers::ALT))));
+        assert!(!alt
+            .iter()
+            .any(|b| b.intent == Intent::WindowClosePane
+                && b.matches(&ev(KeyCode::Char('c'), KeyModifiers::ALT))));
         assert_eq!(
             window_intent_for_key(&ev(KeyCode::Char('1'), KeyModifiers::ALT), WindowMod::Alt, &empty),
             Some(Intent::WindowWorkspace1)
         );
         assert_eq!(
-            window_intent_for_key(&ev(KeyCode::Char('1'), KeyModifiers::ALT | KeyModifiers::SHIFT), WindowMod::Alt, &empty),
+            window_intent_for_key(
+                &ev(KeyCode::Char('1'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                WindowMod::Alt,
+                &empty
+            ),
             Some(Intent::WindowMoveToWorkspace1)
         );
         // 显式 Super 模式下 split 主键仍可由优先级让给粘贴，但 Shift 别名存在。
@@ -2676,7 +2812,11 @@ mod tests {
         assert_eq!(b.keys, vec![KeySpec::parse("ctrl+alt+h").unwrap()]);
         assert!(b.display.contains("Ctrl+Alt+H") || b.display.contains("Ctrl+Alt+h"));
         assert_eq!(
-            window_intent_for_key(&ev(KeyCode::Char('h'), KeyModifiers::CONTROL | KeyModifiers::ALT), WindowMod::Alt, &ov),
+            window_intent_for_key(
+                &ev(KeyCode::Char('h'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+                WindowMod::Alt,
+                &ov
+            ),
             Some(Intent::WindowFocusLeft)
         );
     }
@@ -2686,7 +2826,12 @@ mod tests {
         let mut ov = KeyOverrides::new();
         ov.insert(IntentId::WindowFocusLeft, KeyChord::parse("alt+j").unwrap());
         let conflicts = validate_overrides(&ov);
-        assert!(conflicts.iter().any(|c| c.context == Context::WindowMod && c.intent == IntentId::WindowFocusLeft), "{conflicts:?}");
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.context == Context::WindowMod && c.intent == IntentId::WindowFocusLeft),
+            "{conflicts:?}"
+        );
         let mut raw = BTreeMap::new();
         raw.insert("focus_left".to_string(), "super+alt+j".to_string());
         raw.insert("focus_right".to_string(), "super+alt+j".to_string());

@@ -29,6 +29,8 @@ pub struct HostCandidate {
     pub username: String,
     pub auth: AuthKind,
     pub private_key_path: Option<String>,
+    /// WindTerm `session.group`（只保留组名，不导入颜色）。
+    pub group: String,
     /// 该会话中被跳过（不导入/不解密）的密码/口令/加密字段数量。
     pub skipped_sensitive_fields: usize,
 }
@@ -505,6 +507,16 @@ fn process_session(obj: &serde_json::Map<String, Value>, state: &mut ParseState)
         None => None,
     };
 
+    // 分组名（`session.group` / `group`；仅文本，不导入颜色）。
+    let group = match get_field(obj, &["group"]) {
+        Some((_, Value::String(s))) => sanitize_text(s.trim(), 128),
+        Some((k, _)) => {
+            state.warn(format!("会话 “{display}” 的字段 “{k}” 类型异常（分组应为字符串），已忽略"));
+            String::new()
+        }
+        None => String::new(),
+    };
+
     // 未知字段警告（不输出字段值）。
     for key in obj.keys() {
         if is_sensitive_key(key) {
@@ -542,6 +554,7 @@ fn process_session(obj: &serde_json::Map<String, Value>, state: &mut ParseState)
         username,
         auth,
         private_key_path,
+        group,
         skipped_sensitive_fields: sensitive_count,
     });
 }
@@ -744,6 +757,13 @@ pub fn import_into_config<C: AsRef<[HostCandidate]>>(cfg: &mut AppConfig, candid
         host.auth = cand.auth;
         host.private_key_path =
             cand.private_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        host.group = cand.group.trim().to_string();
+        if !host.group.is_empty() {
+            let g = host.group.clone();
+            if crate::config::find_group_key(&cfg.groups, &g).is_none() {
+                cfg.groups.insert(g, crate::config::GroupConfig::default());
+            }
+        }
         cfg.hosts.push(host);
         summary.added += 1;
         summary.added_names.push(name);
@@ -1193,6 +1213,8 @@ mod tests {
         assert_eq!(summary.skipped_protocol, 7);
         assert_eq!(summary.skipped_invalid, 0);
         assert_eq!(summary.skipped_sensitive, 0);
+        assert!(cfg.groups.contains_key("default"), "WindTerm session.group 应成为组");
+        assert!(cfg.hosts.iter().all(|h| h.group == "default"), "主机应保留导入组名");
         let line = summary.summary_line();
         assert!(line.contains("新增 39 台主机"), "{line}");
         assert!(line.contains("跳过已存在/重复 6 台"), "{line}");
@@ -1245,6 +1267,7 @@ mod tests {
             username: "u".into(),
             auth: AuthKind::Password,
             private_key_path: None,
+            group: "Prod".into(),
             skipped_sensitive_fields: 1,
         };
         let summary2 = import_into_config(&mut cfg2, vec![cand.clone(), cand.clone()]);

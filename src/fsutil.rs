@@ -115,7 +115,11 @@ fn flock_fd(file: &File, op: i32) -> std::io::Result<()> {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     let rc = unsafe { flock(file.as_raw_fd(), op) };
-    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(not(unix))]

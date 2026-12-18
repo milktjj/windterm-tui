@@ -84,8 +84,9 @@ fn run_tui(cli: &Cli) -> Result<()> {
         }
     };
 
+    let config_root = paths.config_root.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(run(config, vault, cfg_path, paths.forwards, forwards))
+    runtime.block_on(run(config, vault, cfg_path, paths.forwards, forwards, config_root))
 }
 
 /// 解锁（或创建）凭据库。
@@ -124,10 +125,36 @@ async fn run(
     cfg_path: PathBuf,
     forwards_path: PathBuf,
     forwards: ForwardsFile,
+    config_root: PathBuf,
 ) -> Result<()> {
+    let restore_workspace = config.general.restore_workspace != "off";
     let mut app = App::new(config, vault);
     app.set_config_path(cfg_path.clone());
     app.set_forwards(forwards, Some(forwards_path));
+
+    // 启动直接恢复布局（不弹询问）；损坏文件已在加载时备份为 workspace.json.bak。
+    if restore_workspace {
+        match windterm_tui::persist::load_workspace_file(&config_root) {
+            Ok(windterm_tui::persist::WorkspaceLoad::Missing) => {}
+            Ok(windterm_tui::persist::WorkspaceLoad::Loaded(snapshot)) => {
+                match windterm_tui::persist::restore_workspace_snapshot(&mut app, &snapshot, &config_root) {
+                    Ok(n) if n > 0 => app.set_status(
+                        format!("已恢复工作区：{n} 个待连接窗格（Enter/R 连接）"),
+                        StatusKind::Info,
+                    ),
+                    Ok(_) => {}
+                    Err(e) => app.set_status(format!("恢复工作区失败：{e}"), StatusKind::Error),
+                }
+            }
+            Ok(windterm_tui::persist::WorkspaceLoad::Invalid { backup, reason }) => {
+                app.set_status(
+                    format!("工作区文件损坏（{reason}），已备份到 {} 并从头开始", backup.display()),
+                    StatusKind::Error,
+                );
+            }
+            Err(e) => app.set_status(format!("读取工作区文件失败：{e}"), StatusKind::Error),
+        }
+    }
 
     let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
     let (ssh_tx, mut ssh_rx) = mpsc::unbounded_channel::<SshEvent>();
@@ -156,6 +183,27 @@ async fn run(
         });
     }
 
+    // 外部 SIGINT/SIGTERM：投递正常退出事件，确保工作区保存。
+    #[cfg(unix)]
+    {
+        let signal_tx = app_tx.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = async { match sigint.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
+                _ = async { match sigterm.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
+            }
+            let _ = signal_tx.send(AppEvent::QuitSignal);
+        });
+    }
+
+    // 恢复后可选安全自动连接（密码类仍由用户显式触发）；默认关闭。
+    if app.config.general.restore_auto_connect {
+        auto_connect_restored_panes(&mut app, &ssh_tx);
+    }
+
     // 初始化终端。
     let mut stdout = std::io::stdout();
     enable_raw_mode()?;
@@ -168,7 +216,14 @@ async fn run(
         app.term_size = (w, h);
     }
 
-    let result = event_loop(&mut terminal, &mut app, &mut app_rx, &ssh_tx, &app_tx, &cfg_path).await;
+    let result =
+        event_loop(&mut terminal, &mut app, &mut app_rx, &ssh_tx, &app_tx, &cfg_path, &config_root).await;
+    // 正常退出/信号退出：无论本轮是否有待防抖改动，都保存最后一份工作区与回滚文本。
+    if restore_workspace && result.is_ok() {
+        if let Err(e) = windterm_tui::persist::save_workspace_state(&app, &config_root) {
+            log::warn!("保存工作区失败：{e}");
+        }
+    }
     // 退出程序：停止全部转发监听并 best-effort 取消远端转发。
     app.stop_all_forwards().await;
 
@@ -187,7 +242,11 @@ async fn event_loop(
     ssh_tx: &mpsc::UnboundedSender<SshEvent>,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
     cfg_path: &std::path::Path,
+    config_root: &std::path::Path,
 ) -> Result<()> {
+    let persist_enabled = app.config.general.restore_workspace != "off";
+    let mut last_snapshot = windterm_tui::persist::snapshot_from_app(app);
+    let mut persist_dirty_since: Option<Instant> = None;
     loop {
         // 1. 等待事件（最多 60ms 一轮，保证界面刷新）。
         tokio::select! {
@@ -207,6 +266,10 @@ async fn event_loop(
                     }
                     AppEvent::UrlOpenResult { url, result } => {
                         app.on_url_open_result(&url, result);
+                        Vec::new()
+                    }
+                    AppEvent::QuitSignal => {
+                        app.quit = true;
                         Vec::new()
                     }
                 };
@@ -238,6 +301,23 @@ async fn event_loop(
 
         // 3. 同步终端尺寸。
         sync_terminal_size(app).await;
+
+        // 3.5 结构变化 ~500ms 防抖保存（崩溃保留上次成功写入的快照）。
+        if persist_enabled {
+            let current = windterm_tui::persist::snapshot_from_app(app);
+            if current != last_snapshot {
+                last_snapshot = current;
+                persist_dirty_since = Some(Instant::now());
+            }
+            if persist_dirty_since.is_some_and(|since| {
+                since.elapsed() >= Duration::from_millis(windterm_tui::persist::WORKSPACE_DEBOUNCE_MS)
+            }) {
+                if let Err(e) = windterm_tui::persist::save_workspace_state(app, config_root) {
+                    app.set_status(format!("保存工作区失败：{e}"), StatusKind::Error);
+                }
+                persist_dirty_since = None;
+            }
+        }
 
         // 4. 绘制。
         terminal.draw(|f| ui::draw(f, app))?;
@@ -389,19 +469,35 @@ async fn sync_terminal_size(app: &mut App) {
     if cols == 0 || rows == 0 {
         return;
     }
-    let mut changed: Vec<SessionId> = Vec::new();
+    let multi = layout.pane_rects.len() > 1;
+    let pane_sizes: std::collections::HashMap<SessionId, (u16, u16)> = app
+        .sessions
+        .iter()
+        .filter_map(|rec| {
+            let pane = app.pane_for_session(rec.id)?;
+            let rect = layout.pane_rects.iter().find(|(p, _)| *p == pane).map(|(_, r)| *r)?;
+            let size = if multi {
+                (rect.width.saturating_sub(2).max(2), rect.height.saturating_sub(2).max(1))
+            } else {
+                (cols, rows)
+            };
+            Some((rec.id, size))
+        })
+        .collect();
+    let mut changed: Vec<(SessionId, u16, u16)> = Vec::new();
     for rec in &mut app.sessions {
-        if rec.term.size() != (cols, rows) {
-            rec.term.resize(cols, rows);
+        let (c, r) = pane_sizes.get(&rec.id).copied().unwrap_or((cols, rows));
+        if rec.term.size() != (c, r) {
+            rec.term.resize(c, r);
             if rec.is_connected() {
-                changed.push(rec.id);
+                changed.push((rec.id, c, r));
             }
         }
     }
-    for id in changed {
+    for (id, c, r) in changed {
         if let Some(rec) = app.record_by_id(id) {
             if let Some(live) = rec.live() {
-                let _ = live.resize(cols, rows).await;
+                let _ = live.resize(c, r).await;
             }
         }
     }
@@ -434,6 +530,17 @@ async fn exec_action(
         }
         Action::RetrySessionNow { session_id } => {
             retry_session_with_current_creds(app, session_id, ssh_tx);
+        }
+        Action::ClosePane { pane, session } => {
+            if let Some(session) = session {
+                close_session_by_id(app, session).await;
+            }
+            if app.workspace_id_for_pane(pane).is_some() {
+                app.remove_pane_record(pane);
+            }
+        }
+        Action::CloseTab { panes, sessions } => {
+            close_tab_now(app, panes, sessions).await;
         }
         Action::Disconnect => {
             disconnect_active(app).await;
@@ -540,43 +647,45 @@ async fn exec_action(
         Action::PickCredential { item, target } => {
             app.note_credential_source(&target, &item.source);
             match item.source {
-            CredentialSource::Manual => {
-                let kind = App::credential_kind_for_target(&target);
-                let (title, hint) = match kind {
-                    CredentialKind::Password => ("手动输入密码", "输入密码后回车"),
-                    CredentialKind::KeyPassphrase => ("手动输入私钥口令", "输入私钥口令后回车"),
-                    CredentialKind::ProxyPassword => ("手动输入代理密码", "输入代理密码后回车"),
-                };
-                app.modal = Some(Modal::TextInput(TextInputModal {
-                    title: title.into(),
-                    hint: hint.into(),
-                    input: String::new(),
-                    target: TextTarget::ManualPassword { target: Box::new(target) },
-                    error: None,
-                }));
-            }
-            CredentialSource::Vault(id) => {
-                let kind = App::credential_kind_for_target(&target);
-                let (secret, username) = app
-                    .vault
-                    .as_ref()
-                    .and_then(|v| v.get(&id))
-                    .map(|c| {
-                        let username = if c.username.trim().is_empty() {
-                            None
-                        } else {
-                            Some(c.username.trim().to_string())
-                        };
-                        let secret = match kind {
-                            CredentialKind::Password | CredentialKind::ProxyPassword => c.password.clone(),
-                            CredentialKind::KeyPassphrase => c.key_passphrase.clone(),
-                        };
-                        (secret, username)
-                    })
-                    .unwrap_or((None, None));
-                let answer = secret.map(|s| CredentialAnswer { username, secret: Zeroizing::new(s) });
-                app.apply_credential(target, answer).await;
-            }
+                CredentialSource::Manual => {
+                    let kind = App::credential_kind_for_target(&target);
+                    let (title, hint) = match kind {
+                        CredentialKind::Password => ("手动输入密码", "输入密码后回车"),
+                        CredentialKind::KeyPassphrase => ("手动输入私钥口令", "输入私钥口令后回车"),
+                        CredentialKind::ProxyPassword => ("手动输入代理密码", "输入代理密码后回车"),
+                    };
+                    app.modal = Some(Modal::TextInput(TextInputModal {
+                        title: title.into(),
+                        hint: hint.into(),
+                        input: String::new(),
+                        target: TextTarget::ManualPassword { target: Box::new(target) },
+                        error: None,
+                    }));
+                }
+                CredentialSource::Vault(id) => {
+                    let kind = App::credential_kind_for_target(&target);
+                    let (secret, username) = app
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.get(&id))
+                        .map(|c| {
+                            let username = if c.username.trim().is_empty() {
+                                None
+                            } else {
+                                Some(c.username.trim().to_string())
+                            };
+                            let secret = match kind {
+                                CredentialKind::Password | CredentialKind::ProxyPassword => {
+                                    c.password.clone()
+                                }
+                                CredentialKind::KeyPassphrase => c.key_passphrase.clone(),
+                            };
+                            (secret, username)
+                        })
+                        .unwrap_or((None, None));
+                    let answer = secret.map(|s| CredentialAnswer { username, secret: Zeroizing::new(s) });
+                    app.apply_credential(target, answer).await;
+                }
             }
         }
         Action::CancelCredential { target } => {
@@ -802,7 +911,11 @@ async fn submit_text_input(
                         message: format!(
                             "是否同时更新凭据库中凭证 “{name}” 的{}？(y/N 默认 N；y 才写库)
 不更新时仅本次重连使用新值。",
-                            if kind == windterm_tui::ssh::AuthRejectKind::KeyPassphrase { "私钥口令" } else { "密码" }
+                            if kind == windterm_tui::ssh::AuthRejectKind::KeyPassphrase {
+                                "私钥口令"
+                            } else {
+                                "密码"
+                            }
                         ),
                         action: ConfirmAction::UpdateVaultPassword { session_id, slot },
                     }));
@@ -845,7 +958,23 @@ async fn submit_text_input(
             let local = windterm_tui::ssh::expand_tilde(&input);
             app.start_local_upload(session, local, app_tx).await;
         }
+        TextTarget::RenameWorkspace { workspace } => {
+            app.rename_workspace(workspace, &input);
+        }
     }
+}
+
+/// 关闭整个 Tab：先关闭关联会话（含 SFTP/转发清理），再清理任何占位 Pane。
+async fn close_tab_now(app: &mut App, panes: Vec<windterm_tui::workspace::PaneId>, sessions: Vec<SessionId>) {
+    for session in sessions {
+        close_session_by_id(app, session).await;
+    }
+    for pane in panes {
+        if app.workspace_id_for_pane(pane).is_some() {
+            app.remove_pane_record(pane);
+        }
+    }
+    app.set_status("Tab 已关闭", StatusKind::Info);
 }
 
 /// 执行确认动作。
@@ -886,10 +1015,33 @@ async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unb
         ConfirmAction::ConfirmImportConfig => {
             let _ = app.confirm_pending_import();
         }
+        ConfirmAction::ClosePane { pane, session } => {
+            if let Some(session) = session {
+                close_session_by_id(app, session).await;
+            }
+            if app.workspace_id_for_pane(pane).is_some() {
+                app.remove_pane_record(pane);
+            }
+        }
+        ConfirmAction::CloseTab { panes, sessions } => {
+            close_tab_now(app, panes, sessions).await;
+        }
+        ConfirmAction::DeleteGroup(name) => match app.delete_group(&name) {
+            Ok(()) => {}
+            Err(e) => app.set_status(format!("删除分组失败：{e}"), StatusKind::Error),
+        },
+        ConfirmAction::ResetSetting { category, index, whole_category } => {
+            if let Err(e) = app.reset_settings_scope(category, index, whole_category) {
+                app.set_status(format!("恢复默认设置失败：{e}"), StatusKind::Error);
+            }
+        }
         ConfirmAction::UpdateVaultPassword { session_id, slot } => {
             match app.update_vault_secret_after_auth_failure(session_id, &slot) {
                 Ok(()) => app.set_status("凭据库已更新，正在使用新密码重试", StatusKind::Success),
-                Err(e) => app.set_status(format!("更新凭据库失败：{e}（将仅使用本次内存密码重试）"), StatusKind::Error),
+                Err(e) => app.set_status(
+                    format!("更新凭据库失败：{e}（将仅使用本次内存密码重试）"),
+                    StatusKind::Error,
+                ),
             }
             let _ = app_tx.send(AppEvent::AuthRetryNow { session_id });
         }
@@ -918,10 +1070,13 @@ fn do_connect(
         };
         let host = app.prepare_host_for_connect(&host_cfg);
         let prepared_jump = jump_cfg.map(|j| app.prepare_host_for_connect(&j));
-        let mut creds = SessionCreds::default();
-        creds.password = password.map(Zeroizing::new);
-        creds.key_passphrase = app.key_passphrase_for_host(&host_cfg).map(Zeroizing::new);
-        let session_id = app.create_session_record(host.clone());
+        let creds = SessionCreds {
+            password: password.map(Zeroizing::new),
+            key_passphrase: app.key_passphrase_for_host(&host_cfg).map(Zeroizing::new),
+            ..Default::default()
+        };
+        let placement = app.pending_connect_placement.take();
+        let session_id = app.create_session_record_with_placement(host.clone(), placement);
         if let Some(rec) = app.record_by_id_mut(session_id) {
             rec.creds = creds.clone();
             rec.jump_host = prepared_jump;
@@ -937,8 +1092,32 @@ fn do_connect(
         );
         return;
     }
-    let origin = windterm_tui::app::ConnectionOrigin::New { host_id: host_id.to_string() };
+    let placement =
+        app.pending_connect_placement.take().unwrap_or(windterm_tui::workspace::PanePlacement::NewTab);
+    let origin = windterm_tui::app::ConnectionOrigin::New { host_id: host_id.to_string(), placement };
     start_connect_flow(app, origin, None, None, ssh_tx);
+}
+
+/// 恢复后按 `restore_auto_connect` 仅自动连接安全公钥主机；密码/交互类保持占位等待用户。
+fn auto_connect_restored_panes(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent>) {
+    let candidates: Vec<(windterm_tui::workspace::PaneId, String)> = app
+        .workspaces
+        .workspaces
+        .values()
+        .flat_map(|ws| ws.panes.values())
+        .filter(|pane| pane.session_id.is_none())
+        .filter_map(|pane| {
+            let host_id = pane.host_id.as_deref()?;
+            let host = app.hosts.iter().find(|h| h.id == host_id)?;
+            windterm_tui::persist::safe_for_restore_auto_connect(&app.config, host)
+                .then(|| (pane.id, host.id.clone()))
+        })
+        .collect();
+    for (pane, host_id) in candidates {
+        app.pending_connect_placement =
+            Some(windterm_tui::workspace::PanePlacement::ReplacePlaceholder(pane));
+        do_connect(app, &host_id, None, ssh_tx);
+    }
 }
 
 /// 启动连接前解析流程：可弹多配对选择/缺失秘密输入；取消时不创建 SessionRecord。
@@ -957,7 +1136,7 @@ fn start_connect_flow(
         other => other,
     };
     let host_id = match &origin {
-        windterm_tui::app::ConnectionOrigin::New { host_id } => host_id.clone(),
+        windterm_tui::app::ConnectionOrigin::New { host_id, .. } => host_id.clone(),
         windterm_tui::app::ConnectionOrigin::RetrySession { session_id } => {
             let Some(rec) = app.record_by_id(*session_id) else {
                 app.set_status("会话已关闭，无法重试", StatusKind::Error);
@@ -1105,11 +1284,7 @@ fn start_connect_flow(
                 _ => CredentialKind::Password,
             };
             creds.set_source(windterm_tui::session::CredentialSourceMeta {
-                slot: windterm_tui::session::CredentialSlot::jump(
-                    j.id.clone(),
-                    j.display_name(),
-                    kind,
-                ),
+                slot: windterm_tui::session::CredentialSlot::jump(j.id.clone(), j.display_name(), kind),
                 credential_id: Some(jid.clone()),
                 credential_name: Some(jcred.name.clone()),
                 manual: false,
@@ -1136,16 +1311,16 @@ fn start_connect_flow(
     };
     let is_retry_session = matches!(origin, windterm_tui::app::ConnectionOrigin::RetrySession { .. });
     let status = match (is_retry_session, selected_name.as_deref()) {
-        (true, Some(name)) => format!(
-            "正在重试 {via}；将使用配对凭证 “{name}” 重试；按 p 可重新输入/更新密码"
-        ),
+        (true, Some(name)) => {
+            format!("正在重试 {via}；将使用配对凭证 “{name}” 重试；按 p 可重新输入/更新密码")
+        }
         (false, Some(name)) => format!("正在连接 {via}（凭证：{name}）..."),
         (_, None) => format!("正在连接 {via} ..."),
     };
 
     match origin {
-        windterm_tui::app::ConnectionOrigin::New { .. } => {
-            let session_id = app.create_session_record(host.clone());
+        windterm_tui::app::ConnectionOrigin::New { placement, .. } => {
+            let session_id = app.create_session_record_with_placement(host.clone(), Some(placement));
             if let Some(rec) = app.record_by_id_mut(session_id) {
                 rec.creds = creds.clone();
                 rec.jump_host = prepared_jump.as_ref().map(|(j, _)| j.clone());
@@ -1281,7 +1456,11 @@ fn start_recovery_flow(
             }
             let mut meta_kind = slot.kind;
             if let Some(pw) = cred.password.as_deref().filter(|p| !p.is_empty()) {
-                rec.creds.set_slot_secret(slot.role, CredentialKind::Password, Zeroizing::new(pw.to_string()));
+                rec.creds.set_slot_secret(
+                    slot.role,
+                    CredentialKind::Password,
+                    Zeroizing::new(pw.to_string()),
+                );
                 meta_kind = CredentialKind::Password;
             }
             if let Some(kp) = cred.key_passphrase.as_deref().filter(|p| !p.is_empty()) {
@@ -1335,7 +1514,11 @@ fn retry_session_with_current_creds_and_status(
     app.drop_credential_requests_for(session_id);
     app.clear_sftp_for_session(session_id);
     app.forward_pending_restart.retain(|rule_id| {
-        app.forwards.rules.iter().find(|r| r.id == *rule_id).is_some_and(|r| r.host_id != app.sessions[idx].host_id)
+        app.forwards
+            .rules
+            .iter()
+            .find(|r| r.id == *rule_id)
+            .is_some_and(|r| r.host_id != app.sessions[idx].host_id)
     });
     let (cols, rows) = app.sessions[idx].term.size();
     let (host, jump_host, creds, attempt) = {
@@ -1354,14 +1537,14 @@ fn retry_session_with_current_creds(
     session_id: SessionId,
     ssh_tx: &mpsc::UnboundedSender<SshEvent>,
 ) {
-    let target = app
-        .record_by_id(session_id)
-        .map(|r| r.host.target())
-        .unwrap_or_else(|| "会话".to_string());
+    let target = app.record_by_id(session_id).map(|r| r.host.target()).unwrap_or_else(|| "会话".to_string());
     retry_session_with_current_creds_and_status(
         app,
         session_id,
-        format!("正在重试 {target}（认证恢复，第 {} 次）...", app.record_by_id(session_id).map(|r| r.attempt + 1).unwrap_or(1)),
+        format!(
+            "正在重试 {target}（认证恢复，第 {} 次）...",
+            app.record_by_id(session_id).map(|r| r.attempt + 1).unwrap_or(1)
+        ),
         ssh_tx,
     );
 }
@@ -1498,15 +1681,29 @@ async fn close_session_by_id(app: &mut App, id: SessionId) {
     app.set_status("会话已关闭", StatusKind::Info);
 }
 
-/// `[` / `]` 循环切换活动会话，并在需要时重载该会话的 SFTP 面板。
+/// `[` / `]` 循环切换当前工作区 Tab（含恢复的待连接占位），并在需要时重载 SFTP。
 async fn switch_active_session(app: &mut App, delta: isize, app_tx: &mpsc::UnboundedSender<AppEvent>) {
-    if app.sessions.is_empty() {
-        return;
+    let tabs = app.tab_entries();
+    if !tabs.is_empty() && app.active_workspace().root.is_some() {
+        if tabs.len() <= 1 {
+            return;
+        }
+        let cur = app.active_workspace().root_active_tab().unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(tabs.len() as isize) as usize;
+        let _ = app.activate_tab_index(next);
+    } else {
+        let indices = app.tab_session_indices();
+        if indices.is_empty() {
+            return;
+        }
+        let cur_pos =
+            app.active.and_then(|active| indices.iter().position(|i| *i == active)).unwrap_or(0) as isize;
+        let next_pos = (cur_pos + delta).rem_euclid(indices.len() as isize) as usize;
+        let _ = app.activate_session_index(indices[next_pos]);
     }
-    let len = app.sessions.len();
-    let cur = app.active.unwrap_or(0) as isize;
-    let next = (cur + delta).rem_euclid(len as isize) as usize;
-    let need_sftp = app.activate_session_index(next);
+    let need_sftp = app.sftp_visible
+        && app.active_session().is_some_and(|r| r.is_connected())
+        && app.active_session().is_some_and(|r| !app.sftp_runtimes.contains_key(&r.id));
     if need_sftp {
         if let Some(id) = app.active_session().map(|r| r.id) {
             app.open_sftp_session(id, app_tx).await;
@@ -2129,10 +2326,7 @@ mod tests {
         assert_eq!(rec.state, SessionState::Pending);
         assert_eq!(rec.host.username, "deploy", "单配对自动使用凭证用户名");
         assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(secret.as_str()));
-        assert_eq!(
-            rec.creds.credential_id_for(Role::Target, CredentialKind::Password),
-            Some("cred-1")
-        );
+        assert_eq!(rec.creds.credential_id_for(Role::Target, CredentialKind::Password), Some("cred-1"));
         let status = app.status.as_ref().unwrap().text.clone();
         assert!(status.contains("凭证：生产") && !status.contains(&secret), "{status}");
         let id = rec.id;
@@ -2313,11 +2507,7 @@ mod tests {
         let (tx, _ssh_rx) = mpsc::unbounded_channel::<SshEvent>();
         let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
         let id = app.create_session_record(host);
-        let slot = windterm_tui::session::CredentialSlot::target(
-            "h1",
-            "web",
-            CredentialKind::Password,
-        );
+        let slot = windterm_tui::session::CredentialSlot::target("h1", "web", CredentialKind::Password);
         {
             let rec = app.record_by_id_mut(id).unwrap();
             rec.creds.password = Some(Zeroizing::new(old.clone()));
@@ -2464,11 +2654,8 @@ mod tests {
         {
             let rec = app.record_by_id_mut(id).unwrap();
             rec.creds.password = Some(Zeroizing::new(old.clone()));
-            rec.last_credential_slot = Some(windterm_tui::session::CredentialSlot::target(
-                "h1",
-                "web",
-                CredentialKind::Password,
-            ));
+            rec.last_credential_slot =
+                Some(windterm_tui::session::CredentialSlot::target("h1", "web", CredentialKind::Password));
         }
         app.active = Some(0);
         app.on_ssh_disconnected(
@@ -2547,5 +2734,77 @@ mod tests {
         assert_eq!(rec3.state, SessionState::Pending);
         assert_eq!(rec3.attempt, 2);
         assert!(rec3.creds.password.is_none());
+    }
+    #[tokio::test]
+    async fn restore_auto_connect_only_auto_attaches_safe_key_placeholders() {
+        use windterm_tui::persist::{
+            load_workspace_file, restore_workspace_snapshot, save_workspace_state, WorkspaceLoad,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        let mut key = HostConfig::new("key", "keyhost", "127.0.0.1");
+        key.port = 1;
+        key.username = "root".into();
+        key.auth = windterm_tui::config::AuthKind::Key;
+        key.private_key_path = Some("/nonexistent/wtui-test-key".into());
+        let mut pw = HostConfig::new("pw", "pw-host", "127.0.0.1");
+        pw.port = 1;
+        pw.username = "root".into();
+        cfg.hosts.push(key.clone());
+        cfg.hosts.push(pw.clone());
+        let mut orig = App::new(cfg.clone(), None);
+        orig.create_session_record(key.clone());
+        let pw_pane_host = orig.create_session_record(pw.clone());
+        let pw_pane = orig.pane_for_session(pw_pane_host).unwrap();
+        save_workspace_state(&orig, dir.path()).unwrap();
+        let WorkspaceLoad::Loaded(snapshot) = load_workspace_file(dir.path()).unwrap() else { panic!() };
+
+        let mut app = App::new(cfg, None);
+        restore_workspace_snapshot(&mut app, &snapshot, dir.path()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        auto_connect_restored_panes(&mut app, &tx);
+        assert_eq!(app.sessions.len(), 1, "仅安全公钥占位自动连接");
+        assert_eq!(app.sessions[0].host_id, "key");
+        let key_pane = app.pane_for_session(app.sessions[0].id).unwrap();
+        assert!(app.active_workspace().panes[&key_pane].session_id.is_some());
+        assert!(app.active_workspace().panes[&pw_pane].session_id.is_none(), "密码主机仍为待连接占位");
+        let id = app.sessions[0].id;
+        app.remove_session_record(id);
+    }
+
+    #[tokio::test]
+    async fn switch_active_session_cycles_restored_placeholder_tabs() {
+        use windterm_tui::persist::{
+            load_workspace_file, restore_workspace_snapshot, save_workspace_state, WorkspaceLoad,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        for i in 0..2 {
+            let mut h = HostConfig::new(format!("h{i}"), format!("host{i}"), "127.0.0.1");
+            h.port = 1;
+            h.username = "root".into();
+            cfg.hosts.push(h);
+        }
+        let mut orig = App::new(cfg.clone(), None);
+        let id1 = orig.create_session_record(orig.hosts[0].clone());
+        let p1 = orig.pane_for_session(id1).unwrap();
+        let id2 = orig.create_session_record(orig.hosts[1].clone());
+        let p2 = orig.pane_for_session(id2).unwrap();
+        save_workspace_state(&orig, dir.path()).unwrap();
+        let WorkspaceLoad::Loaded(snapshot) = load_workspace_file(dir.path()).unwrap() else { panic!() };
+        let mut app = App::new(cfg, None);
+        restore_workspace_snapshot(&mut app, &snapshot, dir.path()).unwrap();
+        assert_eq!(app.tab_entries().len(), 2);
+        assert_eq!(app.active_workspace().root_active_tab(), Some(1));
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        switch_active_session(&mut app, 1, &tx).await;
+        assert_eq!(app.active_workspace().root_active_tab(), Some(0));
+        assert_eq!(app.focused_pane, Some(p1));
+        assert!(app.sessions.is_empty(), "切换待连接占位不得创建会话");
+        switch_active_session(&mut app, -1, &tx).await;
+        assert_eq!(app.active_workspace().root_active_tab(), Some(1));
+        assert_eq!(app.focused_pane, Some(p2));
     }
 }

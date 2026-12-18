@@ -833,9 +833,9 @@ fn host_and_sftp_context_menus_have_expected_item_count() {
     assert_eq!(menu_items(MenuKind::HostContext).len(), 6);
     assert_eq!(menu_items(MenuKind::SftpContext).len(), 7);
     assert_eq!(menu_items(MenuKind::Session).len(), 5);
-    assert_eq!(menu_items(MenuKind::SessionContext).len(), 1);
-    assert_eq!(menu_items(MenuKind::Host).len(), 10);
-    assert_eq!(menu_items(MenuKind::View).len(), 4);
+    assert_eq!(menu_items(MenuKind::SessionContext).len(), 15);
+    assert_eq!(menu_items(MenuKind::Host).len(), 11);
+    assert_eq!(menu_items(MenuKind::View).len(), 5);
     assert_eq!(menu_items(MenuKind::Help).len(), 2);
 }
 

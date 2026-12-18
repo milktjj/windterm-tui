@@ -736,9 +736,9 @@ pub fn plan_merge(
                     kept.push(id);
                 }
             } else {
-                summary.host_refs_cleared.push(format!(
-                    "主机 “{display}” 的登录凭证引用 “{id}” 不存在，已清空"
-                ));
+                summary
+                    .host_refs_cleared
+                    .push(format!("主机 “{display}” 的登录凭证引用 “{id}” 不存在，已清空"));
             }
         }
         host.credential_refs = kept;
@@ -1121,6 +1121,29 @@ mod tests {
         assert_eq!(summary.host_refs_cleared.len(), 3, "{:?}", summary.host_refs_cleared);
         assert_eq!(plan.config.general.ssh_proxy_auth_ref, None);
         assert!(summary.host_refs_cleared.iter().any(|s| s.contains("ssh_proxy_auth_ref")));
+    }
+
+    #[test]
+    fn r7_merge_roundtrips_groups_and_host_colors() {
+        let base = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.groups.insert("生产".into(), crate::config::GroupConfig { color: Some("#12ABEF".into()) });
+        cfg.groups.insert("空组".into(), crate::config::GroupConfig { color: None });
+        let mut h = HostConfig::new("h1", "web", "10.0.0.1");
+        h.group = "生产".into();
+        h.color = Some("none".into());
+        cfg.hosts.push(h);
+        let payload = ExportPayload {
+            format_version: EXPORT_FORMAT_VERSION,
+            config: cfg.clone(),
+            credentials: vec![],
+            forwards: vec![],
+        };
+        let (plan, _) = plan_merge(&base, &BTreeMap::new(), &[], &payload).unwrap();
+        assert_eq!(plan.config.groups.get("生产").and_then(|g| g.color.as_deref()), Some("#12ABEF"));
+        assert!(plan.config.groups.contains_key("空组"));
+        assert_eq!(plan.config.hosts[0].color.as_deref(), Some("none"));
+        assert_eq!(plan.config.hosts[0].group, "生产");
     }
 
     #[test]

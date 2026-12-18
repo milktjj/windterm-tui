@@ -249,6 +249,11 @@ def main():
             f'private_key_path = "{clientkey}"\n'
         )
 
+    # 单实例锁要求同一 config_root 同时只能有一个 GUI 进程，因此先跑凭据库阶段，
+    # 再启动持有长期写锁的主 TUI 进程。
+    if not vault_phase(binary, tmp):
+        return 1
+
     # ---- 3. PTY 启动 ----
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
@@ -300,9 +305,6 @@ def main():
         return False
 
     try:
-        if not vault_phase(binary, tmp):
-            return 1
-
         pump(2.0)
         screen = strip_ansi(bytes(captured))
         if "smokehost" not in screen:

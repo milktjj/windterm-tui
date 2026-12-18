@@ -223,7 +223,8 @@ impl SshFailure {
         let SshFailure::Auth(msg) = self else { return None };
         if msg.contains("私钥口令被拒") || msg.contains("口令被拒") || msg.contains("passphrase") {
             Some(AuthRejectKind::KeyPassphrase)
-        } else if msg.contains("公钥被拒") || msg.contains("密钥被") || msg.contains("私钥认证失败") {
+        } else if msg.contains("公钥被拒") || msg.contains("密钥被") || msg.contains("私钥认证失败")
+        {
             Some(AuthRejectKind::PublicKey)
         } else if msg.contains("密码被拒") || msg.contains("密码被") {
             Some(AuthRejectKind::Password)
@@ -1370,9 +1371,10 @@ where
         if host.auth == AuthKind::Key && password.is_none() {
             return Err(match auth_error {
                 Some(err) => err,
-                None => {
-                    SshFailure::Auth(format!("{}公钥被拒：{}@{} 拒绝了该密钥", ctx.role, host.username, host.host))
-                }
+                None => SshFailure::Auth(format!(
+                    "{}公钥被拒：{}@{} 拒绝了该密钥",
+                    ctx.role, host.username, host.host
+                )),
             });
         }
         if password.is_none() {
@@ -1445,11 +1447,14 @@ async fn open_shell_session(
             return Err(SshFailure::Connect(format!("无法打开会话通道: {e}")));
         }
     };
-    if let Err(e) =
-        channel.request_pty(true, "xterm-256color", ctx.cols as u32, ctx.rows as u32, 0, 0, &[]).await
-    {
+    let (term, colorterm) = host.pty_env();
+    if let Err(e) = channel.request_pty(true, &term, ctx.cols as u32, ctx.rows as u32, 0, 0, &[]).await {
         ctx.cancel.cancel();
         return Err(SshFailure::Connect(format!("申请 PTY 失败: {e}")));
+    }
+    if let Some(value) = colorterm {
+        // 服务器可能禁用 env 请求；失败不阻塞登录。
+        let _ = channel.set_env(false, "COLORTERM", value).await;
     }
     if let Err(e) = channel.request_shell(true).await {
         ctx.cancel.cancel();

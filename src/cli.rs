@@ -378,13 +378,18 @@ fn format_host_port(host: &str, port: u16) -> String {
 fn cmd_hosts_list(globals: &GlobalOpts) -> CliResult<u8> {
     let (_paths, config) = load_config(globals)?;
     for h in &config.hosts {
+        let group = if h.group.trim().is_empty() { "-" } else { h.group.trim() };
+        let color = h.color.as_deref().unwrap_or("-");
         println!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\tgroup={}\tcolor={}\tpaired={}",
             h.id,
             h.name,
             format_host_port(&h.host, h.port),
             h.username,
-            h.auth.label()
+            h.auth.label(),
+            group,
+            color,
+            h.normalized_credential_refs().len()
         );
     }
     Ok(EXIT_OK)
@@ -758,7 +763,9 @@ fn prepare_connect(
     }
     let vault = open_vault(paths, globals, vault_needed)?;
 
-    let prepared_target = prepare_hop(host_cfg, vault.as_ref(), identity)?;
+    let mut prepared_target = prepare_hop(host_cfg, vault.as_ref(), identity)?;
+    prepared_target.host.pty_term = Some(config.general.term.clone());
+    prepared_target.host.pty_color_mode = Some(config.general.color_mode.clone());
     let prepared_jump = match jump_cfg.as_ref() {
         Some(j) => Some(prepare_hop(j, vault.as_ref(), None)?),
         None => None,
@@ -874,6 +881,8 @@ struct CliConn {
     conn: ssh::HeadlessConnection,
     _responder: ResponderGuard,
     registry: Arc<StdMutex<ForwardRegistry>>,
+    pty_term: String,
+    pty_colorterm: Option<&'static str>,
 }
 
 fn map_connect_error(err: SshFailure, missing_proxy: &AtomicBool, missing_cred: &AtomicBool) -> CliError {
@@ -894,6 +903,7 @@ fn map_connect_error(err: SshFailure, missing_proxy: &AtomicBool, missing_cred: 
 }
 
 async fn connect_with_setup(config: &AppConfig, setup: CliConnectSetup) -> CliResult<CliConn> {
+    let (pty_term, pty_colorterm) = setup.host.pty_env();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SshEvent>();
     let (responder, missing_proxy, missing_cred) = spawn_event_responder(ev_rx);
     let cancel = CancelHandle::new();
@@ -922,7 +932,7 @@ async fn connect_with_setup(config: &AppConfig, setup: CliConnectSetup) -> CliRe
     match ssh::establish_headless(req, opts, Some(registry.clone())).await {
         Ok(conn) => {
             cancel_guard.0 = None;
-            Ok(CliConn { conn, _responder: responder, registry })
+            Ok(CliConn { conn, _responder: responder, registry, pty_term, pty_colorterm })
         }
         Err(err) => Err(map_connect_error(err, &missing_proxy, &missing_cred)),
     }
@@ -990,9 +1000,12 @@ async fn exec_over_connection(conn: &CliConn, command: &str, request_pty: bool) 
     };
     if request_pty {
         channel
-            .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+            .request_pty(true, &conn.pty_term, 80, 24, 0, 0, &[])
             .await
             .map_err(|e| CliError::local(format!("申请 PTY 失败：{e}")))?;
+        if let Some(value) = conn.pty_colorterm {
+            let _ = channel.set_env(false, "COLORTERM", value).await;
+        }
     }
     // 默认无 PTY 使用 exec(false, ...)（want_reply=false），不等待远端 exec 请求应答。
     channel

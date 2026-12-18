@@ -68,7 +68,13 @@ pub struct CredentialSlot {
 
 impl CredentialSlot {
     pub fn target(host_id: impl Into<String>, host_label: impl Into<String>, kind: CredentialKind) -> Self {
-        Self { role: Role::Target, hop_index: 0, host_id: host_id.into(), host_label: host_label.into(), kind }
+        Self {
+            role: Role::Target,
+            hop_index: 0,
+            host_id: host_id.into(),
+            host_label: host_label.into(),
+            kind,
+        }
     }
 
     pub fn jump(host_id: impl Into<String>, host_label: impl Into<String>, kind: CredentialKind) -> Self {
@@ -112,7 +118,14 @@ impl std::fmt::Debug for SessionCreds {
                 &self
                     .slot_sources
                     .iter()
-                    .map(|m| format!("{}:{:?}:{}", m.slot.role, m.slot.kind, m.credential_id.as_deref().unwrap_or("manual")))
+                    .map(|m| {
+                        format!(
+                            "{}:{:?}:{}",
+                            m.slot.role,
+                            m.slot.kind,
+                            m.credential_id.as_deref().unwrap_or("manual")
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -147,7 +160,9 @@ impl SessionCreds {
 
     pub fn secret_for(&self, role: Role, kind: CredentialKind) -> Option<&str> {
         match (role, kind) {
-            (Role::Jump, CredentialKind::KeyPassphrase) => self.jump_key_passphrase.as_deref().map(String::as_str),
+            (Role::Jump, CredentialKind::KeyPassphrase) => {
+                self.jump_key_passphrase.as_deref().map(String::as_str)
+            }
             (Role::Jump, _) => self.jump_password.as_deref().map(String::as_str),
             (_, CredentialKind::KeyPassphrase) => self.key_passphrase.as_deref().map(String::as_str),
             (_, CredentialKind::ProxyPassword) => self.proxy_password.as_deref().map(String::as_str),

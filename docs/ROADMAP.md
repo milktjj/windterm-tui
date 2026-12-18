@@ -2,6 +2,21 @@
 
 仓库：`/root/windterm-tui`（原始方案基线 master `6bac466` / `72d4fef`；**最终实现状态以 master 最新提交为准**，完整测试 553 个全过，见顶部「实现状态总览」与 §13）
 
+## v0.6 实现状态（阶段 A–D + F，2026-12-18）
+
+| 阶段 | 范围 | 状态 | 关键落点 |
+| --- | --- | --- | --- |
+| 批次 1 | 模型/迁移/KeyChord/统一配置写入 | ✅ 完成 | `src/workspace.rs` i3 arena 树、`credential_refs` 一次性迁移、`groups`/`HostConfig.color`、`KeyChord` 完整修饰键、`src/fsutil.rs` 0600 原子写 + `.lock`、`src/config.rs` 原子保存 |
+| 批次 2 | 连接前凭证解析与认证失败恢复 | ✅ 完成 | `do_connect`/`start_connect_flow` 0/1/多配对与跳板独立解析、`CredentialSlot`/`CredentialSourceMeta`、配对弹窗、后台主密码复核明文查看与 60s 掩码、失败强制 Command、`p` 恢复/`R` 重解析/y-N 更新库 |
+| 批次 3 | 布局垂直切片 + i3 增强 | ✅ 完成 | 工作区 1–9/命名/移动、根 Tabbed、主机选择器、方向性焦点、SFTP 跟随 Pane、`Mod` 层与 `[keybindings]` 窗口覆盖、resize/zoom/平衡/focus parent、鼠标拖分割线/双击 1:1/右键菜单 |
+| 批次 4 | 分组/颜色/设置/主题/帮助/色彩 | ✅ 完成 | 组管理 CRUD/多选分配/颜色选择器、侧栏 grouped(默认)/flat、主机选择器与 Tab 色块、4 分类设置面板与原子写回、6 套主题、`?` 速查/`H` 长手册（可滚动/可搜索）、TERM/COLORTERM/color_mode 与 16/256/24-bit 断言 |
+| 批次 5 | 持久化 | ✅ 完成 | `src/persist.rs` 版本化 `workspace.json`/损坏 `.bak`、直接恢复 Disconnected 占位、缺失主机替换、Enter/R/双击连接、cwd/SFTP/转发恢复、纯文本 scrollback、500ms 防抖 + 退出/SIGINT/SIGTERM 保存、单实例写锁 |
+| 批次 6 | 收尾回归与文档 | ✅ 完成 | README 5 分钟速查/配置/远端颜色；`docs/TEST_REPORT.md` §21；本状态表；`docs/MACOS_TEST_CHECKLIST.md` §11 真终端 Mod 矩阵；`.tmp/` 清理；本地 commit（不 push） |
+
+**v0.6 自动验收**：`cargo test` **634 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release`、`python3 scripts/pty_smoke.py --binary target/release/wtui` 全通过。详细差异与未覆盖项见 `docs/TEST_REPORT.md` §21.3。
+
+---
+
 ## 实现状态总览（最终）
 
 | 编号 | 需求 | 状态 | 实现 commit | 测试 / 验收 | 已知限制（详见 §13.3 与 README 已知限制） |

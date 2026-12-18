@@ -37,6 +37,40 @@ pub const COLOR_MODES: [&str; 4] = ["auto", "truecolor", "256", "off"];
 /// 窗口修饰键配置值。
 pub const WINDOW_MOD_KEYS: [&str; 5] = ["auto", "super", "alt", "ctrl+alt", "ctrl+shift"];
 
+/// 远端 PTY 色彩能力（仅影响远端输出，不影响 TUI 主题/色块）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Auto,
+    TrueColor,
+    Xterm256,
+    Off,
+}
+
+impl ColorMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "truecolor" => ColorMode::TrueColor,
+            "256" => ColorMode::Xterm256,
+            "off" => ColorMode::Off,
+            _ => ColorMode::Auto,
+        }
+    }
+
+    /// 传给远端 PTY 的 COLORTERM 值（`None` 表示不设置）。
+    pub fn colorterm(self) -> Option<&'static str> {
+        match self {
+            ColorMode::Auto | ColorMode::TrueColor => Some("truecolor"),
+            ColorMode::Xterm256 | ColorMode::Off => None,
+        }
+    }
+}
+
+/// 计算新会话 PTY 参数：(TERM, COLORTERM)。
+pub fn pty_color_env(term: &str, color_mode: &str) -> (String, Option<&'static str>) {
+    let term = if term.trim().is_empty() { "xterm-256color".to_string() } else { term.trim().to_string() };
+    (term, ColorMode::parse(color_mode).colorterm())
+}
+
 fn default_port() -> u16 {
     22
 }
@@ -156,15 +190,11 @@ pub fn normalize_color(value: &str, allow_none: bool) -> Result<String, String> 
     if COLOR_PALETTE.contains(&lower.as_str()) {
         return Ok(lower);
     }
-    if let Some(hex) = raw.strip_prefix('#') {
-        if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Ok(format!("#{}", hex.to_ascii_uppercase()));
-        }
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(format!("#{}", hex.to_ascii_uppercase()));
     }
-    Err(format!(
-        "颜色值 “{raw}” 无效（可用调色板 {} 或 #RRGGBB）",
-        COLOR_PALETTE.join("/")
-    ))
+    Err(format!("颜色值 “{raw}” 无效（可用调色板 {} 或 #RRGGBB）", COLOR_PALETTE.join("/")))
 }
 
 /// 判断颜色值是否合法。
@@ -268,6 +298,12 @@ pub struct HostConfig {
     /// 最近一次成功建立连接的 Unix 时间戳（秒）；0 表示从未连接。
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub last_connected_at: u64,
+    /// 运行期 PTY TERM 覆盖（不持久化到 host；来自 general.term）。
+    #[serde(skip)]
+    pub pty_term: Option<String>,
+    /// 运行期远端 color_mode 覆盖（不持久化到 host；来自 general.color_mode）。
+    #[serde(skip)]
+    pub pty_color_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -373,6 +409,8 @@ impl<'de> Deserialize<'de> for HostConfig {
             tags: de.tags,
             favorite: de.favorite,
             last_connected_at: de.last_connected_at,
+            pty_term: None,
+            pty_color_mode: None,
         })
     }
 }
@@ -469,6 +507,8 @@ impl HostConfig {
             tags: Vec::new(),
             favorite: false,
             last_connected_at: 0,
+            pty_term: None,
+            pty_color_mode: None,
         }
     }
 
@@ -496,6 +536,13 @@ impl HostConfig {
     /// 已知主机密钥使用的键名。
     pub fn known_hosts_key(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// 本主机新会话 PTY 参数（TERM + 可选 COLORTERM）。
+    pub fn pty_env(&self) -> (String, Option<&'static str>) {
+        let term = self.pty_term.as_deref().unwrap_or("xterm-256color");
+        let mode = self.pty_color_mode.as_deref().unwrap_or("auto");
+        pty_color_env(term, mode)
     }
 
     /// 展示名称（空名称时回退为 `user@host:port` 或 `host`）。
@@ -632,10 +679,7 @@ pub struct GeneralConfig {
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub workspace_bar: bool,
     /// 侧栏主机分组显示模式（`grouped` 默认，`flat` 旧平铺）。
-    #[serde(
-        default = "default_sidebar_group_mode",
-        skip_serializing_if = "is_default_sidebar_group_mode"
-    )]
+    #[serde(default = "default_sidebar_group_mode", skip_serializing_if = "is_default_sidebar_group_mode")]
     pub sidebar_group_mode: String,
     /// SFTP 面板默认显隐（启动时；默认 false）。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -650,19 +694,13 @@ pub struct GeneralConfig {
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub persist_scrollback_lines: usize,
     /// 启动恢复工作区布局（默认 `layout`，`off` 禁用）。
-    #[serde(
-        default = "default_restore_workspace",
-        skip_serializing_if = "is_default_restore_workspace"
-    )]
+    #[serde(default = "default_restore_workspace", skip_serializing_if = "is_default_restore_workspace")]
     pub restore_workspace: String,
     /// 启动恢复后是否尝试安全自动连接（默认 false）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub restore_auto_connect: bool,
     /// 窗口 Mod 键配置 `auto|super|alt|ctrl+alt|ctrl+shift`。
-    #[serde(
-        default = "default_window_mod_key",
-        skip_serializing_if = "is_default_window_mod_key"
-    )]
+    #[serde(default = "default_window_mod_key", skip_serializing_if = "is_default_window_mod_key")]
     pub window_mod_key: String,
     /// 终端模式下是否也拦截窗口 Mod 键（默认 false，直接发给远端）。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -745,7 +783,7 @@ impl Default for GeneralConfig {
 }
 
 /// 整个应用配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub general: GeneralConfig,
@@ -766,20 +804,6 @@ pub struct AppConfig {
     /// 加载/规范化告警（不落盘、不参与相等比较）。
     #[serde(skip)]
     pub load_warnings: Vec<String>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            hosts: Vec::new(),
-            groups: BTreeMap::new(),
-            known_hosts: BTreeMap::new(),
-            keybindings: BTreeMap::new(),
-            snippets: Vec::new(),
-            load_warnings: Vec::new(),
-        }
-    }
 }
 
 impl PartialEq for AppConfig {
@@ -928,10 +952,8 @@ pub fn normalize_config(config: &mut AppConfig) -> Vec<String> {
             match normalize_color(raw, true) {
                 Ok(c) => host.color = Some(c),
                 Err(e) => {
-                    warnings.push(format!(
-                        "主机 “{}” 的颜色无效（{e}），已按跟随分组处理",
-                        host.display_name()
-                    ));
+                    warnings
+                        .push(format!("主机 “{}” 的颜色无效（{e}），已按跟随分组处理", host.display_name()));
                     host.color = None;
                 }
             }
@@ -964,10 +986,8 @@ impl AppConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("序列化配置失败")?;
         let bytes = text.as_bytes().to_vec();
-        crate::fsutil::with_parent_write_lock(path, || {
-            crate::fsutil::atomic_write_private(path, &bytes)
-        })
-        .with_context(|| format!("保存配置失败: {}", path.display()))
+        crate::fsutil::with_parent_write_lock(path, || crate::fsutil::atomic_write_private(path, &bytes))
+            .with_context(|| format!("保存配置失败: {}", path.display()))
     }
 
     /// 校验主配置（分组/颜色/通用设置）。
@@ -978,9 +998,14 @@ impl AppConfig {
                 normalize_color(raw, true)?;
             }
         }
+        let mut seen_group_names = std::collections::HashSet::new();
         for (name, group) in &self.groups {
-            if normalize_group_name(name).is_empty() {
+            let normalized = normalize_group_name(name);
+            if normalized.is_empty() {
                 return Err("组名不能为空".to_string());
+            }
+            if !seen_group_names.insert(group_name_key(&normalized)) {
+                return Err(format!("分组 “{normalized}” 重复（组名不区分大小写）"));
             }
             if let Some(raw) = group.color.as_deref() {
                 normalize_color(raw, false)?;
@@ -1498,5 +1523,23 @@ credential_refs = ["a", "a", "", " b ", "b"]
         assert_eq!(cfg.hosts[0].group, "Prod");
         assert_eq!(cfg.groups.len(), 1);
         assert!(warnings.iter().any(|w| w.contains("合并")), "{warnings:?}");
+    }
+    #[test]
+    fn pty_term_and_color_mode_are_computed_per_new_session() {
+        assert_eq!(pty_color_env("", "auto"), ("xterm-256color".to_string(), Some("truecolor")));
+        assert_eq!(
+            pty_color_env("tmux-256color", "truecolor"),
+            ("tmux-256color".to_string(), Some("truecolor"))
+        );
+        assert_eq!(pty_color_env("dumb", "256"), ("dumb".to_string(), None));
+        assert_eq!(pty_color_env("dumb", "off"), ("dumb".to_string(), None));
+        let mut h = HostConfig::new("h", "n", "host");
+        assert_eq!(h.pty_env(), ("xterm-256color".to_string(), Some("truecolor")));
+        h.pty_term = Some("screen-256color".into());
+        h.pty_color_mode = Some("256".into());
+        assert_eq!(h.pty_env(), ("screen-256color".to_string(), None));
+        // ColorMode 只控制远端 PTY，不参与 TUI 主题/主机颜色。
+        let g = GeneralConfig { term: "xterm-direct".into(), color_mode: "off".into(), ..Default::default() };
+        assert!(g.validate().is_ok());
     }
 }
