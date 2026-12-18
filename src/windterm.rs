@@ -44,6 +44,8 @@ pub struct ImportSummary {
     pub skipped_duplicates: usize,
     /// 因缺少有效主机等无效候选而跳过的数量。
     pub skipped_invalid: usize,
+    /// 因协议字段显式非 SSH（如 Shell）而跳过的会话数量。
+    pub skipped_protocol: usize,
     /// 检测到并跳过的密码/口令/加密字段总数（不会导入或解密）。
     pub skipped_sensitive: usize,
     /// 新增主机的名称（用于报告，不含敏感信息）。
@@ -60,6 +62,9 @@ impl ImportSummary {
         );
         if self.skipped_invalid > 0 {
             line.push_str(&format!("；跳过无效 {} 台", self.skipped_invalid));
+        }
+        if self.skipped_protocol > 0 {
+            line.push_str(&format!("；跳过非 SSH 协议 {} 台", self.skipped_protocol));
         }
         if self.skipped_sensitive > 0 {
             line.push_str(&format!(
@@ -82,11 +87,18 @@ struct ParseState {
     warnings: Vec<String>,
     seen: HashSet<String>,
     truncated: bool,
+    skipped_protocol: usize,
 }
 
 impl ParseState {
     fn new() -> Self {
-        Self { candidates: Vec::new(), warnings: Vec::new(), seen: HashSet::new(), truncated: false }
+        Self {
+            candidates: Vec::new(),
+            warnings: Vec::new(),
+            seen: HashSet::new(),
+            truncated: false,
+            skipped_protocol: 0,
+        }
     }
 
     fn warn(&mut self, msg: impl Into<String>) {
@@ -166,9 +178,48 @@ fn count_sensitive_fields(value: &Value, count: &mut usize, depth: usize) {
     }
 }
 
+/// 剥离 WindTerm 字段前缀（`session.` / `ssh.`，大小写不敏感），返回剩余字段名。
+fn strip_known_prefix(key: &str) -> Option<&str> {
+    for prefix in ["session.", "ssh."] {
+        if key.len() > prefix.len() && key.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return key.get(prefix.len()..);
+        }
+    }
+    None
+}
+
+/// 字段名是否匹配别名列表（扁平 key 或带 `session.`/`ssh.` 前缀的 key）。
+fn key_matches_alias(key: &str, names: &[&str]) -> bool {
+    let base = strip_known_prefix(key).unwrap_or(key);
+    names.iter().any(|n| key.eq_ignore_ascii_case(n) || base.eq_ignore_ascii_case(n))
+}
+
 fn get_field<'a>(obj: &'a serde_json::Map<String, Value>, names: &[&str]) -> Option<(&'a str, &'a Value)> {
     for name in names {
         if let Some((k, v)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            return Some((k.as_str(), v));
+        }
+        if let Some((k, v)) = obj
+            .iter()
+            .find(|(k, _)| strip_known_prefix(k).is_some_and(|base| base.eq_ignore_ascii_case(name)))
+        {
+            return Some((k.as_str(), v));
+        }
+    }
+    None
+}
+
+/// 只在带 WindTerm 前缀的字段中查找给定别名（用于 `session.target` 这类高优先级字段）。
+fn get_prefixed_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    names: &[&str],
+) -> Option<(&'a str, &'a Value)> {
+    for name in names {
+        if let Some((k, v)) = obj
+            .iter()
+            .find(|(k, _)| strip_known_prefix(k).is_some_and(|base| base.eq_ignore_ascii_case(name)))
+        {
             return Some((k.as_str(), v));
         }
     }
@@ -176,7 +227,10 @@ fn get_field<'a>(obj: &'a serde_json::Map<String, Value>, names: &[&str]) -> Opt
 }
 
 const HOST_FIELDS: &[&str] = &["host", "hostName", "hostname", "hostAddress", "address", "ip"];
+/// 带前缀的 WindTerm host 别名，优先级高于 [`HOST_FIELDS`] 中的任何别名。
+const PREFIXED_HOST_PRIORITY_FIELDS: &[&str] = &["target"];
 const PORT_FIELDS: &[&str] = &["port"];
+const PROTOCOL_FIELDS: &[&str] = &["protocol"];
 const USER_FIELDS: &[&str] = &["username", "userName", "user", "login", "loginName"];
 const NAME_FIELDS: &[&str] = &["name", "sessionName", "title", "label", "nickname"];
 const AUTH_FIELDS: &[&str] = &["authentication", "authType", "authMethod", "auth", "method"];
@@ -211,17 +265,33 @@ const KNOWN_OTHER_FIELDS: &[&str] = &[
     "proxyType",
     "keepalive",
 ];
+/// 仅在带 `session.`/`ssh.` 前缀时视为已知的 WindTerm 字段。
+const PREFIXED_KNOWN_OTHER_FIELDS: &[&str] = &["target", "verifyServerFingerprint"];
 
 fn all_known_aliases() -> Vec<&'static str> {
     let mut v = Vec::new();
     v.extend_from_slice(HOST_FIELDS);
+    v.extend_from_slice(PREFIXED_HOST_PRIORITY_FIELDS);
     v.extend_from_slice(PORT_FIELDS);
+    v.extend_from_slice(PROTOCOL_FIELDS);
     v.extend_from_slice(USER_FIELDS);
     v.extend_from_slice(NAME_FIELDS);
     v.extend_from_slice(AUTH_FIELDS);
     v.extend_from_slice(KEY_PATH_FIELDS);
     v.extend_from_slice(KNOWN_OTHER_FIELDS);
+    v.extend_from_slice(PREFIXED_KNOWN_OTHER_FIELDS);
     v
+}
+
+fn is_known_field(key: &str) -> bool {
+    if let Some(base) = strip_known_prefix(key) {
+        return all_known_aliases().iter().any(|a| base.eq_ignore_ascii_case(a));
+    }
+    let aliases = all_known_aliases();
+    // 扁平 key 保持既有行为：`target` 等仅前缀字段不算已知。
+    aliases.iter().any(|a| {
+        !PREFIXED_KNOWN_OTHER_FIELDS.iter().any(|p| p.eq_ignore_ascii_case(a)) && key.eq_ignore_ascii_case(a)
+    })
 }
 
 fn looks_like_session(obj: &serde_json::Map<String, Value>) -> bool {
@@ -230,7 +300,10 @@ fn looks_like_session(obj: &serde_json::Map<String, Value>) -> bool {
         "hostname",
         "hostAddress",
         "address",
+        "ip",
+        "target",
         "port",
+        "protocol",
         "username",
         "user",
         "login",
@@ -242,12 +315,14 @@ fn looks_like_session(obj: &serde_json::Map<String, Value>) -> bool {
         "identityFile",
         "keyFile",
         "keyPath",
+        "label",
+        "name",
     ];
-    if obj.keys().any(|k| hint.iter().any(|h| k.eq_ignore_ascii_case(h))) {
+    if obj.keys().any(|k| key_matches_alias(k, &hint)) {
         return true;
     }
     // 只有 name + 标量字段的对象也当作缺少字段的会话候选处理。
-    let has_name = obj.keys().any(|k| NAME_FIELDS.iter().any(|n| k.eq_ignore_ascii_case(n)));
+    let has_name = obj.keys().any(|k| key_matches_alias(k, NAME_FIELDS));
     has_name && obj.values().all(|v| !v.is_object() && !v.is_array())
 }
 
@@ -306,11 +381,30 @@ fn process_session(obj: &serde_json::Map<String, Value>, state: &mut ParseState)
         state.warn_once_truncated();
         return;
     }
+
+    // 协议过滤：显式非 SSH（如 Shell）静默跳过并计数；缺失/空值沿用既有行为视为候选。
+    match get_field(obj, PROTOCOL_FIELDS) {
+        Some((_, Value::String(s))) if !s.trim().is_empty() => {
+            if !s.trim().eq_ignore_ascii_case("ssh") {
+                state.skipped_protocol += 1;
+                return;
+            }
+        }
+        Some((_, Value::Null)) | Some((_, Value::String(_))) | None => {}
+        Some((k, _)) => {
+            state.warn(format!("会话字段 “{k}” 类型异常（协议应为字符串），已跳过"));
+            state.skipped_protocol += 1;
+            return;
+        }
+    }
+
     let mut sensitive_count = 0usize;
     count_sensitive_fields(&Value::Object(obj.clone()), &mut sensitive_count, 0);
 
-    // host 必填（非空字符串）。
-    let host = match get_field(obj, HOST_FIELDS) {
+    // host 必填（非空字符串）；`session.target` 优先于其它 host 别名。
+    let host_field =
+        get_prefixed_field(obj, PREFIXED_HOST_PRIORITY_FIELDS).or_else(|| get_field(obj, HOST_FIELDS));
+    let host = match host_field {
         Some((_, Value::String(s))) if !s.trim().is_empty() => sanitize_text(s.trim(), 255),
         Some((k, Value::String(_))) => {
             state.warn(format!("会话缺少有效主机地址（字段 “{k}” 为空），已跳过"));
@@ -414,7 +508,7 @@ fn process_session(obj: &serde_json::Map<String, Value>, state: &mut ParseState)
         if is_sensitive_key(key) {
             continue;
         }
-        if all_known_aliases().iter().any(|a| key.eq_ignore_ascii_case(a)) {
+        if is_known_field(key) {
             continue;
         }
         state.warn(format!("会话 “{display}” 含未知字段 “{}”，已忽略", sanitize_text(key, 80)));
@@ -493,24 +587,39 @@ fn walk(value: &Value, depth: usize, state: &mut ParseState) {
     }
 }
 
-/// 容错解析 WindTerm 会话 JSON 文本。
+/// WindTerm 会话解析结果（含候选、警告与因协议非 SSH 被跳过的会话数）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindtermParseReport {
+    pub candidates: Vec<HostCandidate>,
+    pub warnings: Vec<String>,
+    /// 显式协议非 SSH（如 `Shell`）而被跳过的会话数量。
+    pub skipped_protocol: usize,
+}
+
+/// 容错解析 WindTerm 会话 JSON 文本，返回完整解析报告。
 ///
-/// 返回 `(候选主机列表, 可读中文警告)`；输入超过 16 MiB 时拒绝解析并返回警告。
+/// 输入超过 16 MiB 时拒绝解析并返回警告。
 /// 绝不解密或导入密码/口令/加密字段，警告中也不包含任何敏感原文。
-pub fn parse_windterm_sessions(text: &str) -> (Vec<HostCandidate>, Vec<String>) {
+pub fn parse_windterm_sessions_report(text: &str) -> WindtermParseReport {
     if text.len() > MAX_WINDTERM_INPUT_BYTES {
-        return (
-            Vec::new(),
-            vec![format!("WindTerm 输入过大（{} 字节，超过 16 MiB 上限），已拒绝解析", text.len())],
-        );
+        return WindtermParseReport {
+            candidates: Vec::new(),
+            warnings: vec![format!("WindTerm 输入过大（{} 字节，超过 16 MiB 上限），已拒绝解析", text.len())],
+            skipped_protocol: 0,
+        };
     }
     let value: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
-            return (
-                Vec::new(),
-                vec![format!("WindTerm 会话 JSON 解析失败（第 {} 行第 {} 列）", e.line(), e.column())],
-            );
+            return WindtermParseReport {
+                candidates: Vec::new(),
+                warnings: vec![format!(
+                    "WindTerm 会话 JSON 解析失败（第 {} 行第 {} 列）",
+                    e.line(),
+                    e.column()
+                )],
+                skipped_protocol: 0,
+            };
         }
     };
     let mut state = ParseState::new();
@@ -519,21 +628,50 @@ pub fn parse_windterm_sessions(text: &str) -> (Vec<HostCandidate>, Vec<String>) 
         // 深度截断等静默情况补充提示。
         state.warnings.push("WindTerm 会话结构嵌套过深，部分内容已忽略".to_string());
     }
-    (state.candidates, state.warnings)
+    WindtermParseReport {
+        candidates: state.candidates,
+        warnings: state.warnings,
+        skipped_protocol: state.skipped_protocol,
+    }
+}
+
+/// 容错解析 WindTerm 会话 JSON 文本。
+///
+/// 返回 `(候选主机列表, 可读中文警告)`；输入超过 16 MiB 时拒绝解析并返回警告。
+/// 绝不解密或导入密码/口令/加密字段，警告中也不包含任何敏感原文。
+pub fn parse_windterm_sessions(text: &str) -> (Vec<HostCandidate>, Vec<String>) {
+    let report = parse_windterm_sessions_report(text);
+    (report.candidates, report.warnings)
+}
+
+/// 读取 WindTerm 会话文件（大小上限 16 MiB）并解析为完整报告。
+pub fn parse_windterm_file_report(path: &std::path::Path) -> WindtermParseReport {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_WINDTERM_INPUT_BYTES as u64 => WindtermParseReport {
+            candidates: Vec::new(),
+            warnings: vec!["WindTerm 输入过大（超过 16 MiB 上限），已拒绝解析".to_string()],
+            skipped_protocol: 0,
+        },
+        Ok(_) => match std::fs::read_to_string(path) {
+            Ok(text) => parse_windterm_sessions_report(&text),
+            Err(e) => WindtermParseReport {
+                candidates: Vec::new(),
+                warnings: vec![format!("读取 WindTerm 会话文件失败：{e}")],
+                skipped_protocol: 0,
+            },
+        },
+        Err(e) => WindtermParseReport {
+            candidates: Vec::new(),
+            warnings: vec![format!("读取 WindTerm 会话文件失败：{e}")],
+            skipped_protocol: 0,
+        },
+    }
 }
 
 /// 读取 WindTerm 会话文件（大小上限 16 MiB）并解析。
 pub fn parse_windterm_file(path: &std::path::Path) -> (Vec<HostCandidate>, Vec<String>) {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > MAX_WINDTERM_INPUT_BYTES as u64 => {
-            (Vec::new(), vec!["WindTerm 输入过大（超过 16 MiB 上限），已拒绝解析".to_string()])
-        }
-        Ok(_) => match std::fs::read_to_string(path) {
-            Ok(text) => parse_windterm_sessions(&text),
-            Err(e) => (Vec::new(), vec![format!("读取 WindTerm 会话文件失败：{e}")]),
-        },
-        Err(e) => (Vec::new(), vec![format!("读取 WindTerm 会话文件失败：{e}")]),
-    }
+    let report = parse_windterm_file_report(path);
+    (report.candidates, report.warnings)
 }
 
 fn next_windterm_host_id(existing: &HashSet<String>, seq: &mut u64) -> String {
@@ -783,6 +921,185 @@ mod tests {
         assert!(cands.is_empty() && warnings.is_empty());
         let (cands, warnings) = parse_windterm_file(std::path::Path::new("/nonexistent/windterm.sessions"));
         assert!(cands.is_empty() && !warnings.is_empty());
+    }
+
+    #[test]
+    fn r10_parse_prefixed_session_fields_array_and_label_fallback() {
+        let json = r#"[
+            {
+                "session.target": "10.1.0.1",
+                "session.port": 22,
+                "session.label": "线上数据库",
+                "session.protocol": "SSH",
+                "session.uuid": "uuid-1",
+                "session.description": "主库",
+                "session.group": "生产",
+                "ssh.verifyServerFingerprint": false
+            },
+            {
+                "session.target": "10.1.0.2",
+                "session.port": "2222",
+                "session.protocol": "ssh"
+            },
+            {
+                "session.target": "10.1.0.3",
+                "session.host": "10.9.9.9",
+                "session.hostname": "ignored.example",
+                "host": "10.8.8.8",
+                "session.label": "target-wins",
+                "session.protocol": "Ssh"
+            }
+        ]"#;
+        let report = parse_windterm_sessions_report(json);
+        assert_eq!(report.candidates.len(), 3, "warnings={:?}", report.warnings);
+        assert_eq!(report.candidates[0].host, "10.1.0.1");
+        assert_eq!(report.candidates[0].name, "线上数据库");
+        assert_eq!(report.candidates[0].port, 22);
+        assert_eq!(report.candidates[0].username, "");
+        assert_eq!(report.candidates[0].auth, AuthKind::Password);
+        assert_eq!(report.candidates[1].host, "10.1.0.2");
+        assert_eq!(report.candidates[1].name, "10.1.0.2", "缺失 session.label 时回退 host");
+        assert_eq!(report.candidates[1].port, 2222, "session.port 支持字符串数字");
+        assert_eq!(report.candidates[2].host, "10.1.0.3", "session.target 优先于其它 host 别名");
+        assert_eq!(report.candidates[2].name, "target-wins");
+        assert_eq!(report.skipped_protocol, 0);
+        let joined = report.warnings.join("\n");
+        assert!(!joined.contains("未知字段"), "前缀已知字段不应报未知字段：{joined}");
+    }
+
+    #[test]
+    fn r10_parse_prefixed_protocol_filters_non_ssh_case_insensitive() {
+        let json = r#"[
+            {"session.target":"10.2.0.1","session.protocol":"Shell","session.label":"shell-one"},
+            {"session.target":"10.2.0.2","session.protocol":"shell","session.label":"shell-two"},
+            {"session.target":"10.2.0.3","session.protocol":"ssh","session.label":"lower","session.port":22},
+            {"session.target":"10.2.0.4","session.label":"no-protocol","session.port":22},
+            {"session.target":"10.2.0.5","session.protocol":"SSH","session.label":"upper","session.port":22}
+        ]"#;
+        let report = parse_windterm_sessions_report(json);
+        let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["lower", "no-protocol", "upper"], "warnings={:?}", report.warnings);
+        assert_eq!(report.skipped_protocol, 2);
+        let joined = report.warnings.join("\n");
+        assert!(
+            !joined.contains("shell-one") && !joined.contains("shell-two"),
+            "Shell 会话不应产生警告：{joined}"
+        );
+        assert!(!joined.contains("协议"), "非 SSH 跳过不应产生重复协议警告：{joined}");
+        // 兼容旧 API：只返回候选与警告。
+        let (cands, warnings) = parse_windterm_sessions(json);
+        assert_eq!(cands.len(), 3);
+        assert!(!warnings.join("\n").contains("Shell"));
+    }
+
+    #[test]
+    fn r10_parse_prefixed_ssh_credentials_mapping() {
+        let json = r#"[
+            {
+                "session.target": "10.3.0.1",
+                "session.port": 22,
+                "session.label": "key1",
+                "session.protocol": "SSH",
+                "ssh.username": "alice",
+                "ssh.authType": "publickey",
+                "ssh.privateKey": "/Users/alice/.ssh/id_ed25519",
+                "ssh.verifyServerFingerprint": true
+            },
+            {
+                "session.target": "10.3.0.2",
+                "session.port": 22,
+                "session.label": "key2",
+                "session.protocol": "SSH",
+                "ssh.user": "bob",
+                "ssh.authType": "key_or_password",
+                "ssh.privateKeyPath": "~/.ssh/id_rsa"
+            },
+            {
+                "session.target": "10.3.0.3",
+                "session.port": 22,
+                "session.label": "pw",
+                "session.protocol": "SSH",
+                "ssh.user": "carol",
+                "ssh.authType": "password"
+            },
+            {
+                "session.target": "10.3.0.4",
+                "session.port": 22,
+                "session.label": "key4",
+                "session.protocol": "SSH",
+                "ssh.user": "dave",
+                "ssh.authType": "key",
+                "ssh.identityFile": "/keys/id_ecdsa"
+            }
+        ]"#;
+        let (cands, warnings) = parse_windterm_sessions(json);
+        assert_eq!(cands.len(), 4, "warnings={warnings:?}");
+        assert_eq!(cands[0].username, "alice");
+        assert_eq!(cands[0].auth, AuthKind::Key);
+        assert_eq!(cands[0].private_key_path.as_deref(), Some("/Users/alice/.ssh/id_ed25519"));
+        assert_eq!(cands[1].username, "bob");
+        assert_eq!(cands[1].auth, AuthKind::KeyOrPassword);
+        assert_eq!(cands[1].private_key_path.as_deref(), Some("~/.ssh/id_rsa"));
+        assert_eq!(cands[2].username, "carol");
+        assert_eq!(cands[2].auth, AuthKind::Password);
+        assert_eq!(cands[2].private_key_path, None);
+        assert_eq!(cands[3].username, "dave");
+        assert_eq!(cands[3].auth, AuthKind::Key);
+        assert_eq!(cands[3].private_key_path.as_deref(), Some("/keys/id_ecdsa"));
+        let joined = warnings.join("\n");
+        assert!(!joined.contains("未知字段"), "ssh.* 已知前缀字段不应报未知：{joined}");
+        assert!(!joined.contains("缺少用户名"), "已映射 ssh.user 不应告警缺少用户名：{joined}");
+        assert!(!joined.contains("缺少认证方式"), "已映射 ssh.authType 不应告警缺少认证：{joined}");
+    }
+
+    #[test]
+    fn r10_parse_prefixed_52_session_fixture_imports_45_with_7_shell_skipped() {
+        let mut sessions = Vec::new();
+        for i in 0..45 {
+            sessions.push(serde_json::json!({
+                "session.uuid": format!("uuid-ssh-{i}"),
+                "session.label": format!("ssh-{i}"),
+                "session.target": format!("10.119.10.{}", i + 1),
+                "session.port": 22,
+                "session.protocol": "SSH",
+                "session.description": "imported from windterm",
+                "session.group": "default",
+                "ssh.verifyServerFingerprint": false
+            }));
+        }
+        for i in 0..7 {
+            sessions.push(serde_json::json!({
+                "session.uuid": format!("uuid-shell-{i}"),
+                "session.label": format!("shell-{i}"),
+                "session.target": format!("localhost-shell-{i}"),
+                "session.port": 22,
+                "session.protocol": if i % 2 == 0 { "Shell" } else { "shell" },
+                "session.description": "local shell",
+                "session.group": "local",
+                "ssh.verifyServerFingerprint": false
+            }));
+        }
+        let json = serde_json::to_string(&sessions).unwrap();
+        let report = parse_windterm_sessions_report(&json);
+        assert_eq!(report.candidates.len(), 45, "warnings={:?}", report.warnings);
+        assert_eq!(report.skipped_protocol, 7);
+        assert!(report.warnings.iter().all(|w| !w.contains("未知字段")), "{:?}", report.warnings);
+        assert!(report.candidates.iter().all(|c| c.username.is_empty() && c.auth == AuthKind::Password));
+        assert_eq!(report.candidates[0].name, "ssh-0");
+        assert_eq!(report.candidates[0].host, "10.119.10.1");
+
+        let mut cfg = AppConfig::default();
+        let mut summary = import_into_config(&mut cfg, &report.candidates);
+        summary.skipped_protocol += report.skipped_protocol;
+        assert_eq!(summary.added, 45);
+        assert_eq!(summary.skipped_existing, 0);
+        assert_eq!(summary.skipped_duplicates, 0);
+        assert_eq!(summary.skipped_protocol, 7);
+        let line = summary.summary_line();
+        assert!(line.contains("新增 45 台主机"), "{line}");
+        assert!(line.contains("跳过已存在/重复 0 台"), "{line}");
+        assert!(line.contains("跳过非 SSH 协议 7 台"), "{line}");
+        assert_eq!(cfg.hosts.len(), 45);
     }
 
     #[test]

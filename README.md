@@ -10,7 +10,7 @@
 * **主机组织（R13）**：分组、标签、收藏置顶、`manual/name/recent` 排序与 `group:` / `tag:` / `is:fav` 过滤语法；
 * **自定义按键与快捷命令片段（R8）**：`config.toml` 的 `[keybindings]` 覆盖命令模式 intent，`[[snippets]]` 一键发送常用命令；
 * **凭据与配置维护（R7）**：主机密钥变更确认并信任重连、修改主密码、空闲自动锁定、WTEX1 加密导出/导入与多文件原子回滚；
-* **WindTerm 导入（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，绝不导入/解密密码或口令；`wtui import windterm <dir-or-file> [--dry-run]` 只写主机、按 host+port+user 去重并输出摘要（含「请绑定 wtui 凭证」提示）。
+* **WindTerm 导入（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，兼容 WindTerm 带前缀字段（`session.target`/`session.port`/`session.label`/`session.protocol`、`ssh.user`/`ssh.authType`/`ssh.privateKey` 等），仅导入 `protocol` 为 SSH（大小写不敏感）的会话（显式 Shell/非 SSH 跳过并计数），绝不导入/解密密码或口令；`wtui import windterm <dir-or-file> [--dry-run]` 只写主机、按 host+port+user 去重并输出摘要（含「请绑定 wtui 凭证」提示）。
 * **CLI 非交互模式（R9）**：`wtui hosts list / exec / cp / forward / import windterm`，全局选项 `--config / --vault / --no-vault / --verbose / --password-stdin / --proxy <url>` 可置于子命令前后；明确退出码契约与延迟解锁凭据库。
 * **macOS 手工验证清单（R15）**：见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（macOS 真机待验证，不阻塞 Linux 自动验收）。
 
@@ -498,7 +498,9 @@ auto_start = false      # 该主机会话 Connected 时自动启动
 #### `wtui import windterm <dir-or-file> [--dry-run]`
 
 * 接受 WindTerm 会话目录（解析 `<dir>/profiles/*/terminal/user.sessions`，也支持 `<dir>/user.sessions`）或直接文件路径；
-  容错解析与 16 MiB 输入上限复用 `src/windterm.rs`。
+  容错解析与 16 MiB 输入上限复用 `src/windterm.rs`（支持 JSON 数组及嵌套结构）。
+* **兼容 WindTerm 前缀字段**（`session.`/`ssh.` 前缀，大小写不敏感）：`session.target`（优先于其它 host 别名，也可用 `session.host`/`session.hostname`）→ host、`session.port` → port、`session.label`/`session.name` → name、`session.protocol` → protocol、`ssh.user`/`ssh.username` → username、`ssh.authType` → authType、`ssh.privateKey`/`ssh.privateKeyPath`/`ssh.identityFile` → 私钥路径；同时保留既有扁平 key 行为。
+* **仅导入 `protocol` 为 SSH 的会话**（大小写不敏感）；缺失 protocol 时按既有逻辑视为候选，显式 `Shell`/其它非 SSH 值静默跳过并计入摘要「跳过非 SSH 协议 N 台」（不产生大量警告）。
 * **只导入主机**（name/host/port/user/认证方式/私钥路径），**不导入或解密任何密码/口令/加密字段**；
   检测到敏感字段仅计数并输出「请绑定 wtui 凭证」提示，警告/摘要/配置中不含敏感原文。
 * 按 host+port+user 去重（不覆盖已有主机，新主机 id 形如 `windterm-<纳秒>-<序号>`）；`--dry-run` 只打印摘要不写盘；
@@ -1109,7 +1111,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 
 * 只支持 SSH-2（本项目未实现 SSH-1）。
 * **macOS 真机待验证**：Linux 自动化验收已完成，macOS 真机上的 Homebrew 安装、`Cmd+C/V`、右键/Ctrl+左键、中文输入、窗口 resize、SFTP/转发/代理/CLI 冒烟与 `brew test wtui` 需按 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md) 手工确认（不阻塞 Linux 自动验收）。
-* **R10 样本待校准**：WindTerm 导入基于公开已知 JSON 结构与合成夹具，真实 WindTerm 导出样本仍待提供后校准（`wtui import windterm` 只导入主机，不支持凭据解密）。
+* **R10 样本待复核**：WindTerm 导入基于公开已知 JSON 结构与合成夹具，已支持 macOS WindTerm 的 `session.*`/`ssh.*` 前缀字段与仅导入 SSH 协议会话；真实 macOS `user.sessions` 文件仍待用 `wtui import windterm --dry-run` 复核（只导入主机，不支持凭据解密）。
 * **CLI 限制**：`wtui exec` 不转发 stdin、不提供 `--ask-pass`，参数按单空格拼接（引号请作为单参数传入）；`exec/cp/forward` 首次 TOFU 接受指纹但不写回 `config.toml`（仅使用 `[known_hosts]` 已有记录拒绝对不匹配指纹，`import windterm` 才保存配置）；`forward` 仅前台运行，Dynamic SOCKS5 仅无认证；`cp` 无断点续传/并行。
 * 主机密钥首次连接自动写入指纹，之后不一致时拒绝连接并弹出确认框；信任需人工核对旧/新指纹后显式确认（每个会话最多信任重连一次，再次不匹配报错失败），也可手动编辑 `config.toml` 的 `[known_hosts]`。
 * SFTP 上传使用内置**本地文件浏览器**（`u`），路径栏可输入绝对路径或 `~` 路径；下载默认落到 `download_dir`（默认 `~/Downloads`；目录不存在时回退 `$HOME` 并提示）。本地/远端符号链接均不跟随。
@@ -1134,7 +1136,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 主机侧栏排序仅支持 `manual` / `name` / `recent` 且只能通过 `config.toml` 的 `general.host_sort` 设置（无菜单/快捷键切换）；收藏始终置顶，分组不折叠也不作为排序键；标签按逗号分隔、精确去重（区分大小写）；过滤前缀为精确匹配（`group:`/`tag:`）或仅 `is:fav`，非前缀整串子串匹配使用有效用户名（绑定凭证用户名优先，否则 `host.username`）与名称/地址/备注/分组/标签。
 * 空闲自动锁定按主循环 tick 检查（约 60ms 粒度），只在本地清空凭据库内存与 `SessionCreds`，不主动断开已建立的 SSH 会话；锁定模态框不可用 `Esc` 绕过；`--no-vault` 或未启用凭据库时不启用自动锁定；配置值超范围启动报错并回退 0。
 * 导出/导入包仅包含配置、凭据库条目与端口转发规则（不含 `forwards.toml` 之外的运行状态，也不含主机密钥之外的文件）；导入合并时 `[keybindings]`/`[[snippets]]` 整体替换，转发规则仅按 id 合并、无效 host_id 跳过；导入提交需要显式配置路径（无路径时报错），旧文件备份 `.bak` 会被后续操作覆盖；未启用凭据库时不能导出凭据；导入含凭据的包要求本地凭据库已启用且解锁。
-* WindTerm 导入基于公开已知结构的假设（`profiles/*/terminal/user.sessions` 等 JSON 变体、合成夹具验证），**真实 WindTerm 导出样本仍待提供后校准**；已提供 `wtui import windterm <dir-or-file> [--dry-run]` CLI 子命令（仅导入主机，不导入/解密凭据），TUI 未添加菜单入口；不支持 WindTerm 的加密/凭据数据（一律跳过并计数提示）；同一 host+port+user 去重，新主机 id 形如 `windterm-<纳秒>-<序号>`，不覆盖已有主机。
+* WindTerm 导入基于公开已知结构的假设（`profiles/*/terminal/user.sessions` 等 JSON 变体、合成夹具验证），已兼容 `session.*`/`ssh.*` 前缀字段（`session.target` 优先）且仅导入 SSH 协议会话（显式 Shell/非 SSH 跳过并计数），**真实 macOS WindTerm 文件仍需 `--dry-run` 复核**；已提供 `wtui import windterm <dir-or-file> [--dry-run]` CLI 子命令（仅导入主机，不导入/解密凭据），TUI 未添加菜单入口；不支持 WindTerm 的加密/凭据数据（一律跳过并计数提示）；同一 host+port+user 去重，新主机 id 形如 `windterm-<纳秒>-<序号>`，不覆盖已有主机。
 * 阶段 1 的跳板机仅支持**单跳**：不支持多跳链式跳板（编辑器/导入校验会拒绝并给出中文错误）；`~/.ssh/config` 导入遇到多跳、嵌套跳板或 `ProxyCommand` 会跳过并报告。
 * 代理仅支持 HTTP CONNECT（Basic 认证）与 SOCKS5（无认证 / 用户名密码）；不支持 HTTPS 代理、SOCKS4 或代理链；HTTP CONNECT 响应头上限 16 KiB，超时/格式错误报中文代理错误。
 * CLI `--proxy <url>` 仅作用于直接拨号那一跳（优先于该跳 `proxy_url` 与 `general.ssh_proxy`；含 userinfo 拒绝），并与主机/全局代理配置共享认证来源规则（见 §2.5.2）；不支持 HTTPS 代理、SOCKS4、代理链或 TLS 代理。
@@ -1161,8 +1163,8 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（553 个：单元 384 + 集成 169；doc 0）
-cargo test --lib              # 库单元测试（368 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
+cargo test                    # 全部测试（558 个：单元 388 + 集成 170；doc 0）
+cargo test --lib              # 库单元测试（372 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
 cargo test --bin wtui         # 主程序单元测试（16 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作与生命周期）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
 cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
@@ -1178,7 +1180,7 @@ cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭�
 cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认 + 搜索/响铃/URL + R13/R8/R7 界面（51 个）
 cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认 + 片段/主机密钥/导出导入点击（40 个）
 cargo test --test r7_integration      # R7 真实 sshd：主机密钥变更确认→信任→known_hosts→重连成功；自动锁定保持活 SSH 会话（2 个）
-cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm/exec/cp/forward 与退出码契约（6 个）
+cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm（含真实 WindTerm 前缀字段 52→45 夹具）/exec/cp/forward 与退出码契约（7 个）
 cargo test --test jump_integration    # 跳板机（3 个） / proxy_integration（6 个） / keepalive_integration（4 个）
 cargo test --test ssh_integration     # SSH 连接/认证/resize/主机密钥/事件模型（8 个） / password_prompt（6 个）
 cargo clippy --all-targets -- -D warnings   # 静态检查（0 warning）

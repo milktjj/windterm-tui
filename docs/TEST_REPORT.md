@@ -1305,3 +1305,49 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 3. **R15**：macOS 真机手工验证待做（清单见 `docs/MACOS_TEST_CHECKLIST.md`），**不阻塞 Linux 自动验收**。
 4. **历史差异**：阶段 0–4 的差异保留于 `docs/TEST_REPORT.md` §14.4/§15.5/§16.4/§17.4/§18.4/§19.4 与 `docs/ROADMAP.md` §13.3；包括单跳跳板、代理协议范围、自动重连固定 2s、SFTP 串行队列/无断点续传、R4 Dynamic 仅无认证、R6 单行搜索、R11 URL scheme 限制、R8 仅命令模式 intent 覆盖、R7 信任重连一次/自动锁定 tick/导出 `.bak` 覆盖等。
 5. **清理**：`.tmp/` 下阶段 5 规格文件与测试日志已在提交前删除；`.tmp/` 保留被 `.gitignore` 忽略（不存在更好）；仓库保持干净。
+
+---
+
+## 21. item 40 修复：WindTerm 导入识别 `session.*` / `ssh.*` 前缀字段与 SSH 协议过滤
+
+实现日期：2026-12-18。针对 `wtui import windterm --dry-run <user.sessions>` 对真实 macOS WindTerm `profiles/default.v10/terminal/user.sessions`（JSON 数组 52 条：45 条 `SSH` + 7 条 `Shell`）输出「新增 0 台主机」的问题，本次仅做定点修复，不改版本号、不做无关重构。总测试数由 553 增至 **558（+5）**（lib 368 → 372，`cli_integration` 6 → 7）。
+
+### 21.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| 前缀字段归一化 | `src/windterm.rs` 新增 `strip_known_prefix()` / `key_matches_alias()`：识别 `session.` / `ssh.` 前缀（大小写不敏感）并剥离后匹配既有别名表；保留原有扁平 key 行为。`session.target` / `session.host` / `session.hostname` → host，`session.port` → port，`session.label` / `session.name` → name，`session.protocol` → protocol，`ssh.user` / `ssh.username` → username，`ssh.authType` → authType，`ssh.privateKey` / `ssh.privateKeyPath` / `ssh.identityFile` → privateKey。`get_prefixed_field()` 保证 `session.target` 优先于任何其它 host 别名（含扁平 `host` 与 `session.host`/`session.hostname`）。 |
+| `looks_like_session` | hint 与名称回退匹配覆盖前缀字段（含 `session.target`、`session.protocol`、`ssh.user`、`ssh.authType`、`ssh.privateKey`、`session.label` 等）；`session.uuid` / `session.description` / `session.group` / `ssh.verifyServerFingerprint` 视为已知字段，不再误报未知字段。 |
+| 协议过滤 | 解析会话前先读 `protocol`（含 `session.protocol`）：仅导入 `SSH`（`eq_ignore_ascii_case`，前后空白容错）；缺失/空 protocol 保持既有行为作为候选；显式非 SSH（`Shell` 等）在其它字段检查前直接跳过，不产生逐条警告。`WindtermParseReport.skipped_protocol` 记录数量，`ImportSummary.skipped_protocol` 在 `summary_line()` 输出「跳过非 SSH 协议 N 台」；非字符串协议给出警告并计入跳过。 |
+| 降级与安全语义 | 缺失 username/authType 仍降级为 username 空、默认密码认证；缺失 `session.label` 时 name 回退 host；`session.port` 支持数字或数字字符串，非法回退默认 22 并警告；敏感字段（`password`/`passphrase` 等，含带前缀 key）仍只计数不导入、不输出原文；去重与新增 id 逻辑不变。 |
+| CLI 入口 | `src/cli.rs` `import windterm` 改用 `parse_windterm_file_report()`，把解析阶段的 `skipped_protocol` 累加进 `ImportSummary` 后输出摘要；数组文件可直接读取，`--dry-run` 不写盘。 |
+| 测试 | `src/windterm.rs` 新增 4 个单元测试（累计 12 个 WindTerm 单测）；`tests/cli_integration.rs` 新增 1 个真实二进制集成测试（累计 7 个）。 |
+| 文档 | README 更新 WindTerm 导入说明（前缀字段、仅导入 SSH、跳过统计、真实文件复核提示）与测试计数；本文件追加 §21。 |
+
+### 21.2 新增测试明细（+5，合计 558）
+
+* **`src/windterm.rs`（+4，WindTerm 单测 8 → 12）**：
+  * `r10_parse_prefixed_session_fields_array_and_label_fallback`：`session.target`/`session.port`/`session.label`/`session.protocol` 数组解析、缺失 label 回退 host、`session.port` 字符串数字、`session.target` 优先于 `session.host`/`session.hostname`/扁平 `host`、已知前缀字段不报未知。
+  * `r10_parse_prefixed_protocol_filters_non_ssh_case_insensitive`：`Shell`/`shell` 跳过且不产生警告、`ssh`/`SSH`/`Ssh` 识别、缺失 protocol 保留候选、跳过计数 2。
+  * `r10_parse_prefixed_ssh_credentials_mapping`：`ssh.username`、`ssh.user`、`ssh.authType`、`ssh.privateKey`、`ssh.privateKeyPath`、`ssh.identityFile`、`ssh.verifyServerFingerprint` 映射且无缺用户名/认证警告。
+  * `r10_parse_prefixed_52_session_fixture_imports_45_with_7_shell_skipped`：模拟 52 条（45 SSH + 7 Shell，含 uuid/description/group/verifyServerFingerprint）解析 45 台、跳过 7 条；导入摘要断言新增 45、跳过已存在/重复 0、跳过非 SSH 协议 7，配置主机 45 台。
+* **`tests/cli_integration.rs`（+1，累计 7）**：
+  * `cli_import_windterm_prefixed_array_dry_run_45_of_52`：真实 `wtui` 二进制读取 JSON 数组 `user.sessions` 文件，`--dry-run` 输出「新增 45 台主机；跳过已存在/重复 0 台；跳过非 SSH 协议 7 台」，Shell 会话不产生警告、未知前缀字段不告警、不写配置文件。
+* 原有 8 个 WindTerm 扁平格式单测与 CLI `import windterm` 测试保持通过；敏感字段不落盘/不泄露断言保留。
+
+### 21.3 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **558 passed / 0 failed**（372 lib + 16 bin + 7 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 51 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd 已启动；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过；"全部通过"） |
+| CLI 合成夹具 dry-run | 52 条 JSON 数组（45 SSH + 7 Shell） | ✅ 输出「WindTerm 导入：新增 45 台主机；跳过已存在/重复 0 台；跳过非 SSH 协议 7 台」，未写配置 |
+
+### 21.4 遗留 / 待确认真实文件
+
+* **需真实文件 dry-run 复核**：本机为 Linux，无法访问 macOS 上真实 `/Applications/WindTerm.app/Contents/MacOS/.wind/profiles/default.v10/terminal/user.sessions`；本次以 52 条合成夹具（按任务提供的真实字段 `session.target`/`session.port`/`session.label`/`session.protocol`/`session.uuid`/`session.description`/`session.group`、`ssh.verifyServerFingerprint`）验证，建议在 macOS 上用 `wtui import windterm --dry-run <user.sessions>` 复核输出是否为新增 45、跳过非 SSH 协议 7。
+* 真实文件若含任务未列出的其它 `ssh.*`/`session.*` 字段，会按未知字段逐个给出警告（仅字段名、不含值），不影响导入；如确认存在可再加入已知列表。
+* 未 push、未改版本号；仅修复 item 40，未做无关重构。
