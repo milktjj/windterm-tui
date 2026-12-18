@@ -40,7 +40,7 @@ pub struct ImportSummary {
     pub added: usize,
     /// 因 host+port+user 已存在于配置而跳过的主机数量。
     pub skipped_existing: usize,
-    /// 因候选中重复（同 host+port+user）而跳过的数量。
+    /// 因候选中重复（同 host+port+user）而跳过的数量；包含解析阶段的文件内去重与导入阶段的候选内重复。
     pub skipped_duplicates: usize,
     /// 因缺少有效主机等无效候选而跳过的数量。
     pub skipped_invalid: usize,
@@ -88,6 +88,7 @@ struct ParseState {
     seen: HashSet<String>,
     truncated: bool,
     skipped_protocol: usize,
+    skipped_duplicates: usize,
 }
 
 impl ParseState {
@@ -98,6 +99,7 @@ impl ParseState {
             seen: HashSet::new(),
             truncated: false,
             skipped_protocol: 0,
+            skipped_duplicates: 0,
         }
     }
 
@@ -524,6 +526,7 @@ fn process_session(obj: &serde_json::Map<String, Value>, state: &mut ParseState)
     // 按 host+port+user 去重。
     let dedup_key = format!("{}|{}|{}", host.to_ascii_lowercase(), port, username.trim());
     if !state.seen.insert(dedup_key) {
+        state.skipped_duplicates += 1;
         state.warn(format!("跳过重复会话 “{display}”（{}@{}:{} 已存在）", username, host, port));
         return;
     }
@@ -587,13 +590,15 @@ fn walk(value: &Value, depth: usize, state: &mut ParseState) {
     }
 }
 
-/// WindTerm 会话解析结果（含候选、警告与因协议非 SSH 被跳过的会话数）。
+/// WindTerm 会话解析结果（含候选、警告与解析阶段跳过的会话数）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindtermParseReport {
     pub candidates: Vec<HostCandidate>,
     pub warnings: Vec<String>,
     /// 显式协议非 SSH（如 `Shell`）而被跳过的会话数量。
     pub skipped_protocol: usize,
+    /// 解析阶段因文件内 host+port+user 重复而跳过的会话数量。
+    pub skipped_duplicates: usize,
 }
 
 /// 容错解析 WindTerm 会话 JSON 文本，返回完整解析报告。
@@ -606,6 +611,7 @@ pub fn parse_windterm_sessions_report(text: &str) -> WindtermParseReport {
             candidates: Vec::new(),
             warnings: vec![format!("WindTerm 输入过大（{} 字节，超过 16 MiB 上限），已拒绝解析", text.len())],
             skipped_protocol: 0,
+            skipped_duplicates: 0,
         };
     }
     let value: Value = match serde_json::from_str(text) {
@@ -619,6 +625,7 @@ pub fn parse_windterm_sessions_report(text: &str) -> WindtermParseReport {
                     e.column()
                 )],
                 skipped_protocol: 0,
+                skipped_duplicates: 0,
             };
         }
     };
@@ -632,6 +639,7 @@ pub fn parse_windterm_sessions_report(text: &str) -> WindtermParseReport {
         candidates: state.candidates,
         warnings: state.warnings,
         skipped_protocol: state.skipped_protocol,
+        skipped_duplicates: state.skipped_duplicates,
     }
 }
 
@@ -651,6 +659,7 @@ pub fn parse_windterm_file_report(path: &std::path::Path) -> WindtermParseReport
             candidates: Vec::new(),
             warnings: vec!["WindTerm 输入过大（超过 16 MiB 上限），已拒绝解析".to_string()],
             skipped_protocol: 0,
+            skipped_duplicates: 0,
         },
         Ok(_) => match std::fs::read_to_string(path) {
             Ok(text) => parse_windterm_sessions_report(&text),
@@ -658,12 +667,14 @@ pub fn parse_windterm_file_report(path: &std::path::Path) -> WindtermParseReport
                 candidates: Vec::new(),
                 warnings: vec![format!("读取 WindTerm 会话文件失败：{e}")],
                 skipped_protocol: 0,
+                skipped_duplicates: 0,
             },
         },
         Err(e) => WindtermParseReport {
             candidates: Vec::new(),
             warnings: vec![format!("读取 WindTerm 会话文件失败：{e}")],
             skipped_protocol: 0,
+            skipped_duplicates: 0,
         },
     }
 }
@@ -1083,6 +1094,7 @@ mod tests {
         let report = parse_windterm_sessions_report(&json);
         assert_eq!(report.candidates.len(), 45, "warnings={:?}", report.warnings);
         assert_eq!(report.skipped_protocol, 7);
+        assert_eq!(report.skipped_duplicates, 0);
         assert!(report.warnings.iter().all(|w| !w.contains("未知字段")), "{:?}", report.warnings);
         assert!(report.candidates.iter().all(|c| c.username.is_empty() && c.auth == AuthKind::Password));
         assert_eq!(report.candidates[0].name, "ssh-0");
@@ -1103,6 +1115,92 @@ mod tests {
     }
 
     #[test]
+    fn r10_parse_prefixed_52_session_fixture_with_5_duplicate_groups_counts_6() {
+        let mut sessions = Vec::new();
+        let dup_groups: &[(&str, usize)] = &[
+            ("10.119.2.37", 2),
+            ("10.119.2.140", 3),
+            ("10.119.2.163", 2),
+            ("10.119.6.186", 2),
+            ("10.119.15.165", 2),
+        ];
+        let mut seq = 0usize;
+        for (host, count) in dup_groups {
+            for i in 0..*count {
+                sessions.push(serde_json::json!({
+                    "session.uuid": format!("uuid-dup-{seq}"),
+                    "session.label": format!("{host}-label-{i}"),
+                    "session.target": host,
+                    "session.port": 22,
+                    "session.protocol": "SSH",
+                    "session.description": "imported from windterm",
+                    "session.group": "default",
+                    "ssh.verifyServerFingerprint": false
+                }));
+                seq += 1;
+            }
+        }
+        for i in 0..34 {
+            sessions.push(serde_json::json!({
+                "session.uuid": format!("uuid-single-{i}"),
+                "session.label": format!("single-{i}"),
+                "session.target": format!("10.119.10.{}", i + 1),
+                "session.port": 22,
+                "session.protocol": "SSH",
+                "session.description": "imported from windterm",
+                "session.group": "default",
+                "ssh.verifyServerFingerprint": false
+            }));
+        }
+        for i in 0..7 {
+            sessions.push(serde_json::json!({
+                "session.uuid": format!("uuid-shell-{i}"),
+                "session.label": format!("shell-{i}"),
+                "session.target": format!("localhost-shell-{i}"),
+                "session.port": 22,
+                "session.protocol": if i % 2 == 0 { "Shell" } else { "shell" },
+                "session.description": "local shell",
+                "session.group": "local",
+                "ssh.verifyServerFingerprint": false
+            }));
+        }
+        assert_eq!(sessions.len(), 52, "45 SSH（含 6 条重复）+ 7 Shell");
+        let json = serde_json::to_string(&sessions).unwrap();
+        let report = parse_windterm_sessions_report(&json);
+        assert_eq!(report.candidates.len(), 39, "warnings={:?}", report.warnings);
+        assert_eq!(report.skipped_duplicates, 6);
+        assert_eq!(report.skipped_protocol, 7);
+        assert_eq!(
+            report.warnings.iter().filter(|w| w.contains("跳过重复会话")).count(),
+            6,
+            "warnings={:?}",
+            report.warnings
+        );
+        let unique_hosts: HashSet<&str> = report.candidates.iter().map(|c| c.host.as_str()).collect();
+        assert_eq!(unique_hosts.len(), 39);
+        assert!(unique_hosts.contains("10.119.2.37"));
+        assert!(unique_hosts.contains("10.119.2.140"));
+        assert!(unique_hosts.contains("10.119.15.165"));
+        assert!(unique_hosts.contains("10.119.10.34"));
+
+        let mut cfg = AppConfig::default();
+        let mut summary = import_into_config(&mut cfg, &report.candidates);
+        summary.skipped_protocol += report.skipped_protocol;
+        summary.skipped_duplicates += report.skipped_duplicates;
+        assert_eq!(summary.added, 39);
+        assert_eq!(summary.skipped_existing, 0);
+        assert_eq!(summary.skipped_duplicates, 6);
+        assert_eq!(summary.skipped_protocol, 7);
+        assert_eq!(summary.skipped_invalid, 0);
+        assert_eq!(summary.skipped_sensitive, 0);
+        let line = summary.summary_line();
+        assert!(line.contains("新增 39 台主机"), "{line}");
+        assert!(line.contains("跳过已存在/重复 6 台"), "{line}");
+        assert!(line.contains("跳过非 SSH 协议 7 台"), "{line}");
+        assert_eq!(cfg.hosts.len(), 39);
+    }
+
+    #[test]
     fn r10_import_into_config_generates_ids_dedupes_and_preserves_existing() {
         let mut cfg = AppConfig::default();
         let mut existing = HostConfig::new("existing-id", "existing", "10.0.0.1");
@@ -1115,12 +1213,14 @@ mod tests {
             {"name":"new1-dup","host":"10.0.0.2","port":2200,"userName":"u1","authentication":"password"},
             {"name":"new2","host":"10.0.0.3","port":22,"userName":"u2","authentication":"password"}
         ]"#;
-        let (cands, _) = parse_windterm_sessions(json);
+        let report = parse_windterm_sessions_report(json);
+        let cands = report.candidates;
         assert_eq!(cands.len(), 3, "解析阶段已去重候选");
+        assert_eq!(report.skipped_duplicates, 1, "解析阶段去重计入 skipped_duplicates");
         let summary = import_into_config(&mut cfg, &cands);
         assert_eq!(summary.added, 2);
         assert_eq!(summary.skipped_existing, 1);
-        assert_eq!(summary.skipped_duplicates, 0);
+        assert_eq!(summary.skipped_duplicates, 0, "解析阶段已移除重复，导入阶段不重复计数");
         assert_eq!(cfg.hosts.len(), 3);
         // 原有主机 id/字段不被覆盖。
         assert_eq!(cfg.hosts[0].id, "existing-id");

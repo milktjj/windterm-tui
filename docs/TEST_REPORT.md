@@ -1351,3 +1351,45 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 * **需真实文件 dry-run 复核**：本机为 Linux，无法访问 macOS 上真实 `/Applications/WindTerm.app/Contents/MacOS/.wind/profiles/default.v10/terminal/user.sessions`；本次以 52 条合成夹具（按任务提供的真实字段 `session.target`/`session.port`/`session.label`/`session.protocol`/`session.uuid`/`session.description`/`session.group`、`ssh.verifyServerFingerprint`）验证，建议在 macOS 上用 `wtui import windterm --dry-run <user.sessions>` 复核输出是否为新增 45、跳过非 SSH 协议 7。
 * 真实文件若含任务未列出的其它 `ssh.*`/`session.*` 字段，会按未知字段逐个给出警告（仅字段名、不含值），不影响导入；如确认存在可再加入已知列表。
 * 未 push、未改版本号；仅修复 item 40，未做无关重构。
+
+
+---
+
+## 22. 修复：WindTerm 导入摘要未计入解析阶段重复会话
+
+实现日期：2026-12-18。针对真实 macOS WindTerm `user.sessions`（JSON 数组 52 条：45 SSH + 7 Shell）中 5 组共 6 条相同 host:port 不同 label 的重复 SSH 会话（10.119.2.37×2、10.119.2.140×3、10.119.2.163×2、10.119.6.186×2、10.119.15.165×2，唯一 host:port 39 台）在解析阶段去重后仅出现在警告中、未计入 `ImportSummary.skipped_duplicates`，导致摘要显示「跳过已存在/重复 0 台」的问题。本次仅做定点修复，不改版本号、不做无关重构。总测试数由 558 增至 **560（+2）**（lib 372 → 373，`cli_integration` 7 → 8）。
+
+### 22.1 改动摘要
+
+| 方面 | 实现内容 |
+| --- | --- |
+| 解析报告计数 | `src/windterm.rs` `ParseState` 新增 `skipped_duplicates`：`process_session()` 在 host+port+user 去重命中时递增并保留原有「跳过重复会话」警告；新增 `WindtermParseReport.skipped_duplicates`（错误/超限/读取失败路径为 0）。 |
+| 摘要合并 | `ImportSummary.skipped_duplicates` 语义明确为「候选内重复（含解析阶段文件内去重与导入阶段候选内重复）」，与 `skipped_existing` 共用摘要行「跳过已存在/重复 N 台」；解析去重已移除重复候选，导入阶段不会再次计数。已存在配置去重、非 SSH 协议跳过、无效候选、敏感字段计数语义不变。 |
+| CLI 入口 | `src/cli.rs` `import windterm` 累加各文件 `report.skipped_duplicates` 并对 `summary.skipped_duplicates` 做一次加法合并后输出摘要；`--dry-run` 不写盘。 |
+| 测试 | `src/windterm.rs` 新增 1 个单元测试（WindTerm 单测 12 → 13），并在 45/0 无重复夹具与既有解析去重测试中补充 `skipped_duplicates` 断言（解析去重 1、导入阶段 0，无重复计数）；`tests/cli_integration.rs` 新增 1 个真实二进制集成测试（累计 8 个）。 |
+| 文档 | README 同步 WindTerm 导入摘要去重说明与测试计数（560 个；`cli_integration` 8 个）；本文件追加 §22。 |
+
+### 22.2 新增/更新测试明细（+2，合计 560）
+
+* **`src/windterm.rs`（+1，WindTerm 单测 12 → 13）**：
+  * `r10_parse_prefixed_52_session_fixture_with_5_duplicate_groups_counts_6`：52 条（5 组共 11 条重复 SSH + 34 条唯一 SSH + 7 条 Shell）；断言解析候选 39、`skipped_duplicates == 6`、`skipped_protocol == 7`、6 条重复警告；合并摘要后新增 39、跳过已存在/重复 6、跳过非 SSH 协议 7，配置 39 台。
+  * 更新 `r10_parse_prefixed_52_session_fixture_imports_45_with_7_shell_skipped`：补充无重复时 `report.skipped_duplicates == 0` 与摘要「跳过已存在/重复 0 台」保持。
+  * 更新 `r10_import_into_config_generates_ids_dedupes_and_preserves_existing`：改用 `parse_windterm_sessions_report()` 断言解析去重 `skipped_duplicates == 1`，随后 `import_into_config` 的 `skipped_duplicates == 0`，验证解析阶段与导入阶段不重复计数。
+* **`tests/cli_integration.rs`（+1，累计 8）**：
+  * `cli_import_windterm_prefixed_array_with_duplicate_hosts_dry_run_39_of_52`：真实 `wtui` 二进制读取 52 条合成 `user.sessions`（45 SSH 含 6 条重复 + 7 Shell），`--dry-run` 输出「新增 39 台主机；跳过已存在/重复 6 台；跳过非 SSH 协议 7 台」，stderr 保留 6 条重复会话警告、Shell 无警告、前缀字段不报未知，且未创建配置文件。
+* 原有 `cli_import_windterm_prefixed_array_dry_run_45_of_52`（45/0 无重复）与 `cli_import_windterm_dry_run_dedupe_and_no_secrets` 等保持通过；敏感字段不落盘/不泄露断言保留。
+
+### 22.3 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **560 passed / 0 failed**（373 lib + 16 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 51 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd 已启动；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过；"全部通过"） |
+
+### 22.4 遗留
+
+* 真实 macOS WindTerm 文件仍需用更新后的 `wtui import windterm --dry-run <user.sessions>` 复核摘要是否显示「新增 39 台主机；跳过已存在/重复 6 台；跳过非 SSH 协议 7 台」。
+* 未 push、未改版本号；仅修复本次摘要计数问题，未做无关重构。

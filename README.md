@@ -503,7 +503,7 @@ auto_start = false      # 该主机会话 Connected 时自动启动
 * **仅导入 `protocol` 为 SSH 的会话**（大小写不敏感）；缺失 protocol 时按既有逻辑视为候选，显式 `Shell`/其它非 SSH 值静默跳过并计入摘要「跳过非 SSH 协议 N 台」（不产生大量警告）。
 * **只导入主机**（name/host/port/user/认证方式/私钥路径），**不导入或解密任何密码/口令/加密字段**；
   检测到敏感字段仅计数并输出「请绑定 wtui 凭证」提示，警告/摘要/配置中不含敏感原文。
-* 按 host+port+user 去重（不覆盖已有主机，新主机 id 形如 `windterm-<纳秒>-<序号>`）；`--dry-run` 只打印摘要不写盘；
+* 按 host+port+user 去重（不覆盖已有主机，新主机 id 形如 `windterm-<纳秒>-<序号>`）；解析阶段的文件内重复会话与导入阶段的重复候选均计入摘要「跳过已存在/重复 N 台」（与已存在配置重复共用该计数，不重复计数）；`--dry-run` 只打印摘要不写盘；
   非 dry-run 且有新增时原子保存配置（0600）；配置读取/校验错误 125。
 * 不需要解锁凭据库。
 
@@ -1163,7 +1163,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（558 个：单元 388 + 集成 170；doc 0）
+cargo test                    # 全部测试（560 个：单元 389 + 集成 171；doc 0）
 cargo test --lib              # 库单元测试（372 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
 cargo test --bin wtui         # 主程序单元测试（16 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作与生命周期）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
@@ -1180,7 +1180,7 @@ cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭�
 cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认 + 搜索/响铃/URL + R13/R8/R7 界面（51 个）
 cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认 + 片段/主机密钥/导出导入点击（40 个）
 cargo test --test r7_integration      # R7 真实 sshd：主机密钥变更确认→信任→known_hosts→重连成功；自动锁定保持活 SSH 会话（2 个）
-cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm（含真实 WindTerm 前缀字段 52→45 夹具）/exec/cp/forward 与退出码契约（7 个）
+cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm（含真实 WindTerm 前缀字段 52→45 与 52→39 重复去重夹具）/exec/cp/forward 与退出码契约（8 个）
 cargo test --test jump_integration    # 跳板机（3 个） / proxy_integration（6 个） / keepalive_integration（4 个）
 cargo test --test ssh_integration     # SSH 连接/认证/resize/主机密钥/事件模型（8 个） / password_prompt（6 个）
 cargo clippy --all-targets -- -D warnings   # 静态检查（0 warning）

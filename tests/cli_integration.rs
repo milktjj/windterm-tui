@@ -247,6 +247,77 @@ fn cli_import_windterm_prefixed_array_dry_run_45_of_52() {
 }
 
 #[test]
+fn cli_import_windterm_prefixed_array_with_duplicate_hosts_dry_run_39_of_52() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("user.sessions");
+    let mut sessions = Vec::new();
+    let dup_groups: &[(&str, usize)] = &[
+        ("10.119.2.37", 2),
+        ("10.119.2.140", 3),
+        ("10.119.2.163", 2),
+        ("10.119.6.186", 2),
+        ("10.119.15.165", 2),
+    ];
+    let mut seq = 0usize;
+    for (host, count) in dup_groups {
+        for i in 0..*count {
+            sessions.push(serde_json::json!({
+                "session.uuid": format!("u-dup-{seq}"),
+                "session.label": format!("{host}-label-{i}"),
+                "session.target": host,
+                "session.port": 22,
+                "session.protocol": "SSH",
+                "session.description": "desc",
+                "session.group": "default",
+                "ssh.verifyServerFingerprint": false
+            }));
+            seq += 1;
+        }
+    }
+    for i in 0..34 {
+        sessions.push(serde_json::json!({
+            "session.uuid": format!("u-single-{i}"),
+            "session.label": format!("single-{i}"),
+            "session.target": format!("10.119.10.{}", i + 1),
+            "session.port": 22,
+            "session.protocol": "SSH",
+            "session.description": "desc",
+            "session.group": "default",
+            "ssh.verifyServerFingerprint": false
+        }));
+    }
+    for i in 0..7 {
+        sessions.push(serde_json::json!({
+            "session.uuid": format!("u-shell-{i}"),
+            "session.label": format!("shell-{i}"),
+            "session.target": format!("local-{i}"),
+            "session.port": 22,
+            "session.protocol": if i % 2 == 0 { "Shell" } else { "shell" },
+            "session.description": "desc",
+            "session.group": "local",
+            "ssh.verifyServerFingerprint": false
+        }));
+    }
+    assert_eq!(sessions.len(), 52);
+    std::fs::write(&file, serde_json::to_string(&sessions).unwrap()).unwrap();
+    let cfg_path = dir.path().join("cfg").join("config.toml");
+    let cfg_s = cfg_path.to_string_lossy().to_string();
+    let file_s = file.to_string_lossy().to_string();
+
+    let dry =
+        run_cli(dir.path(), &["--config", &cfg_s, "import", "windterm", &file_s, "--dry-run"], &[], None);
+    assert_eq!(dry.code, Some(0), "stderr={}", dry.stderr);
+    assert!(dry.stdout.contains("新增 39 台主机"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("跳过已存在/重复 6 台"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("跳过非 SSH 协议 7 台"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("dry-run"), "{}", dry.stdout);
+    assert_eq!(dry.stderr.matches("跳过重复会话").count(), 6, "应保留 6 条重复会话警告：{}", dry.stderr);
+    assert!(!dry.stderr.contains("shell-"), "Shell 会话不应产生警告：{}", dry.stderr);
+    assert!(!dry.stderr.contains("未知字段"), "前缀字段不应报未知：{}", dry.stderr);
+    assert!(!cfg_path.exists(), "dry-run 不应创建配置文件");
+}
+
+#[test]
 fn cli_import_windterm_dry_run_dedupe_and_no_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("windterm");

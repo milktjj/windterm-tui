@@ -439,16 +439,19 @@ fn cmd_import(globals: &GlobalOpts, command: ImportCommand) -> CliResult<u8> {
     let files = discover_windterm_files(&path)?;
     let mut candidates = Vec::new();
     let mut skipped_protocol = 0usize;
+    let mut skipped_duplicates = 0usize;
     for file in &files {
         let report = crate::windterm::parse_windterm_file_report(file);
         for w in report.warnings {
             eprintln!("wtui: 警告：{w}");
         }
         skipped_protocol += report.skipped_protocol;
+        skipped_duplicates += report.skipped_duplicates;
         candidates.extend(report.candidates);
     }
     let mut summary = crate::windterm::import_into_config(&mut config, &candidates);
     summary.skipped_protocol += skipped_protocol;
+    summary.skipped_duplicates += skipped_duplicates;
     if !dry_run && summary.added > 0 {
         config.save(&paths.config).map_err(|e| CliError::local(format!("保存配置失败：{e:#}")))?;
     }
