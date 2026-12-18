@@ -38,16 +38,21 @@
 
 ## 1. 安装与构建
 
-### 通过 Homebrew 安装（macOS）
+### 预编译版本与平台支持
 
-macOS 可通过 Homebrew tap 安装：
+GitHub Release 提供的预编译产物仅支持 **Linux x86_64** 与 **macOS arm64（仅 Apple Silicon）**。
+自 v0.2.3 起不再提供 macOS Intel（x86_64）预编译版本；仍在 Intel Mac 上的用户可自行源码构建（见下文“构建”）。
+
+### 通过 Homebrew 安装（Linux / macOS Apple Silicon）
+
+Linux x86_64 与 macOS Apple Silicon（arm64）可通过 Homebrew tap 安装：
 
 ```bash
 brew tap milktjj/tap
 brew install wtui
 ```
 
-安装后运行 `wtui` 即可（源码构建方式同样可行，见下文）。
+安装后运行 `wtui` 即可（源码构建方式同样可行，见下文）。macOS Intel（x86_64）不再提供预编译 Formula 产物，`brew install wtui` 会明确报错提示，请改用源码构建。
 
 ### 依赖
 

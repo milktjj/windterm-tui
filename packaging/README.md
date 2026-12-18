@@ -25,8 +25,9 @@ GITHUB_REPO=https://github.com/milktjj/windterm-tui packaging/update-formula.sh 
 
 1. 确认 `Cargo.toml` 版本号（当前 `0.1.0`）并提交。
 2. 推送 tag（如 `v0.1.0`）；`.github/workflows/release.yml` 会在
-   Linux x86_64、macOS x86_64、macOS arm64 上构建并上传
-   `wtui-<version>-<target>.tar.gz` 与 `.sha256` 到对应 GitHub Release。
+   Linux x86_64（`x86_64-unknown-linux-gnu`）与 macOS arm64（`aarch64-apple-darwin`，仅 Apple Silicon）
+   上构建并上传 `wtui-<version>-<target>.tar.gz` 与 `.sha256` 到对应 GitHub Release。
+   自 v0.2.3 起停止构建 macOS Intel（`x86_64-apple-darwin`）预编译版本，Intel Mac 可自行源码构建。
 3. 在 `homebrew-tap` 仓库中用 `packaging/update-formula.sh <version> <repo-url>`
    更新 `Formula/wtui.rb` 的 url/sha256 并提交。
 4. 用户执行 `brew tap milktjj/tap && brew install wtui` 安装。

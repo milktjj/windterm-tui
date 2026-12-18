@@ -2,8 +2,9 @@
 
 > 状态：**macOS 真机待验证，不阻塞 Linux 自动验收**。
 > Linux 自动化验收（`cargo test` / clippy / fmt / release / `scripts/pty_smoke.py`）已完成（见
-> [`TEST_REPORT.md`](TEST_REPORT.md) §20）；本清单用于在 macOS 真机（Apple Silicon / Intel 均可）上逐项手工确认
+> [`TEST_REPORT.md`](TEST_REPORT.md) §20）；本清单用于在 macOS 真机（仅 Apple Silicon / arm64）上逐项手工确认
 > 终端交互、剪贴板、鼠标事件与 Homebrew 分发。每项记录「通过 / 失败 / 不适用」与备注（macOS 版本、终端类型、版本号）。
+> 自 v0.2.3 起停止提供 macOS Intel（x86_64）预编译构建与 Homebrew 预编译安装，Intel Mac 可从源码自行构建。
 
 ## 0. 环境准备
 
@@ -15,7 +16,7 @@
 
 | # | 步骤 | 预期结果 |
 | --- | --- | --- |
-| 1.1 | `brew tap milktjj/tap && brew install wtui`（或本地 `brew install --build-from-source ./Formula/wtui.rb`） | 安装成功，`which wtui` 指向 Homebrew bin（如 `/opt/homebrew/bin/wtui` 或 `/usr/local/bin/wtui`） |
+| 1.1 | `brew tap milktjj/tap && brew install wtui`（仅在 Apple Silicon 上；Intel Mac 自 v0.2.3 起不再提供预编译版本，应报错提示并改为源码构建） | 安装成功，`which wtui` 指向 Homebrew bin（如 `/opt/homebrew/bin/wtui`） |
 | 1.2 | `wtui --version` / `wtui --help` | 输出 `wtui 0.1.0`（或当前版本）；帮助显示 TUI 选项与 `hosts / exec / cp / forward / import` 子命令，退出码 0 |
 | 1.3 | 不带 `--config` 首次运行 `wtui` | 配置根目录为 `~/.config/windterm-tui`（**不是** `~/Library/Application Support`）；退出后目录中存在 `config.toml`（0600），如创建凭据库则存在 `vault.bin`（0600） |
 | 1.4 | 检查 `ls -la ~/.config/windterm-tui` | `config.toml` / `vault.bin` / `forwards.toml` 权限均为 0600（若存在） |

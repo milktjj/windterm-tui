@@ -1,8 +1,9 @@
 # Homebrew tap 模板（wtui）
 
-本目录是 Homebrew tap 仓库的模板。`Formula/wtui.rb` 是**源码构建** Formula：
-它使用 Homebrew 的 Rust 工具链从 GitHub Release 的源码 tarball 编译安装
-`wtui` 二进制（crate 名是 `windterm-tui`，二进制名是 `wtui`）。
+本目录是 Homebrew tap 仓库的模板。`Formula/wtui.rb` 是预编译二进制 Formula：
+它从 GitHub Release 下载对应平台的 `wtui` 二进制（crate 名是 `windterm-tui`，二进制名是 `wtui`）。
+当前仅提供 Linux x86_64 与 macOS arm64（仅 Apple Silicon）预编译版本；
+自 v0.2.3 起不再提供 macOS Intel（x86_64）预编译版本（Intel Mac 会得到明确的报错提示，可自行源码构建）。
 
 > 已配置的仓库为 `milktjj/windterm-tui` 与 `milktjj/homebrew-tap`（若 fork 到其他账号，请相应替换 `OWNER`）。
 
