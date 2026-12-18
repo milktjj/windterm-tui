@@ -75,15 +75,12 @@ impl Credential {
         }
     }
 
-    /// 展示用标签：`名称（用户名）`；用户名为空时只显示名称。
+    /// 统一展示标签：`名称（用户名）`；用户名为空显示 `（未设用户名）`。
     pub fn display_label(&self) -> String {
         let name = self.name.trim();
         let user = self.username.trim();
-        if user.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name}（{user}）")
-        }
+        let user = if user.is_empty() { "未设用户名" } else { user };
+        format!("{name}（{user}）")
     }
 
     /// 是否有任何可用秘密。
@@ -690,7 +687,7 @@ mod tests {
         assert_eq!(legacy.username, "");
         assert_eq!(legacy.password.as_deref(), Some("oldpw"));
         assert_eq!(legacy.key_passphrase.as_deref(), Some("oldkp"));
-        assert_eq!(legacy.display_label(), "root@oldhost");
+        assert_eq!(legacy.display_label(), "root@oldhost（未设用户名）");
     }
 
     /// 用旧版明文 JSON 结构手工加密写出一个旧格式凭据库。

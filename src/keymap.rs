@@ -1945,16 +1945,31 @@ pub struct KeyBarItem {
 
 /// 提示栏当前可见绑定（按绑定表顺序，`hidden` 和 `shown == false` 不显示）。
 pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
-    resolve_bindings(context_for(app), &app.key_overrides)
-        .into_iter()
-        .filter(|b| !b.hidden && (b.shown)(app))
-        .map(|b| KeyBarItem {
-            display: b.display,
-            label: b.label,
-            enabled: (b.enabled)(app),
-            priority: b.priority,
-        })
-        .collect()
+    let mut items = Vec::new();
+    if let Some((_, _, kind)) = app.active_auth_failure() {
+        items.push(KeyBarItem {
+            display: if kind.can_reenter_secret() { "p/R" } else { "p/R" }.to_string(),
+            label: if kind.can_reenter_secret() {
+                "重输密码/换凭证 · 重试".to_string()
+            } else {
+                "更换凭证/检查私钥 · 重试".to_string()
+            },
+            enabled: true,
+            priority: 1,
+        });
+    }
+    items.extend(
+        resolve_bindings(context_for(app), &app.key_overrides)
+            .into_iter()
+            .filter(|b| !b.hidden && (b.shown)(app))
+            .map(|b| KeyBarItem {
+                display: b.display,
+                label: b.label,
+                enabled: (b.enabled)(app),
+                priority: b.priority,
+            }),
+    );
+    items
 }
 
 /// 提示栏的一段文本及其是否可用（不可用略暗）。

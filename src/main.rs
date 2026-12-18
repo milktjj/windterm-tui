@@ -201,6 +201,10 @@ async fn event_loop(
                         handle_reconnect_due(app, session_id, attempt, ssh_tx);
                         Vec::new()
                     }
+                    AppEvent::AuthRetryNow { session_id } => {
+                        retry_session_with_current_creds(app, session_id, ssh_tx);
+                        Vec::new()
+                    }
                     AppEvent::UrlOpenResult { url, result } => {
                         app.on_url_open_result(&url, result);
                         Vec::new()
@@ -220,6 +224,8 @@ async fn event_loop(
         app.poll_wheel(now);
         app.poll_bell(now);
         app.check_auto_lock();
+        app.poll_plaintext_verify();
+        app.check_plaintext_timeout(now);
         app.show_next_credential_request();
         app.show_next_hostkey_confirm();
 
@@ -237,6 +243,7 @@ async fn event_loop(
         terminal.draw(|f| ui::draw(f, app))?;
 
         if app.quit {
+            app.clear_plaintext_render_state();
             break;
         }
     }
@@ -422,6 +429,12 @@ async fn exec_action(
         Action::Connect { host_id, password } => {
             do_connect(app, &host_id, password, ssh_tx);
         }
+        Action::ConfirmLoginCredential { origin, credential_id } => {
+            start_connect_flow(app, origin, credential_id, None, ssh_tx);
+        }
+        Action::RetrySessionNow { session_id } => {
+            retry_session_with_current_creds(app, session_id, ssh_tx);
+        }
         Action::Disconnect => {
             disconnect_active(app).await;
         }
@@ -463,7 +476,7 @@ async fn exec_action(
         }
         Action::EditHost => {
             if let Some(h) = app.hosts.get(app.selected_host).cloned() {
-                let credential_name = app.host_credential(&h).map(|c| c.name.clone());
+                let credential_name = app.credential_summary_for_host(&h);
                 app.modal = Some(Modal::HostEditor(HostEditorModal::for_existing(&h, credential_name)));
             }
         }
@@ -524,7 +537,9 @@ async fn exec_action(
         Action::SubmitMasterPassword { .. } => {
             app.set_status("主密码只能在启动时输入", StatusKind::Error);
         }
-        Action::PickCredential { item, target } => match item.source {
+        Action::PickCredential { item, target } => {
+            app.note_credential_source(&target, &item.source);
+            match item.source {
             CredentialSource::Manual => {
                 let kind = App::credential_kind_for_target(&target);
                 let (title, hint) = match kind {
@@ -562,7 +577,8 @@ async fn exec_action(
                 let answer = secret.map(|s| CredentialAnswer { username, secret: Zeroizing::new(s) });
                 app.apply_credential(target, answer).await;
             }
-        },
+            }
+        }
         Action::CancelCredential { target } => {
             if let CredentialTarget::ProtocolAuth { request } = target {
                 request.answer(None);
@@ -578,7 +594,7 @@ async fn exec_action(
             app.apply_credential(CredentialTarget::ProtocolAuth { request }, Some(answer)).await;
         }
         Action::SubmitTextInput { input, target } => {
-            submit_text_input(app, input, target, app_tx, cfg_path).await;
+            submit_text_input(app, input, target, ssh_tx, app_tx, cfg_path).await;
         }
         Action::ConfirmAction(action) => {
             confirm_action(app, action, app_tx).await;
@@ -747,17 +763,56 @@ async fn submit_text_input(
     app: &mut App,
     input: String,
     target: TextTarget,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
     cfg_path: &std::path::Path,
 ) {
     match target {
         TextTarget::ManualPassword { target } => {
-            let answer = if input.is_empty() {
-                None
-            } else {
-                Some(CredentialAnswer { username: None, secret: Zeroizing::new(input) })
-            };
+            if input.is_empty() {
+                if let Some(Modal::TextInput(t)) = app.modal.as_mut() {
+                    t.error = Some("请输入密码/口令".to_string());
+                }
+                return;
+            }
+            app.note_credential_source(&target, &CredentialSource::Manual);
+            let answer = Some(CredentialAnswer { username: None, secret: Zeroizing::new(input) });
             app.apply_credential(*target, answer).await;
+        }
+        TextTarget::PreConnectSecret { origin, credential_id, role: _, kind, .. } => {
+            if input.is_empty() {
+                if let Some(Modal::TextInput(t)) = app.modal.as_mut() {
+                    t.error = Some(format!("请输入{}", kind.label()));
+                }
+                return;
+            }
+            start_connect_flow(app, origin, credential_id, Some((kind, Zeroizing::new(input))), ssh_tx);
+        }
+        TextTarget::AuthFailureSecret { session_id, slot, kind, credential_kind: _ } => {
+            if input.trim().is_empty() {
+                if let Some(Modal::TextInput(t)) = app.modal.as_mut() {
+                    t.error = Some(format!("请输入{}", kind.label()));
+                }
+                return;
+            }
+            let prompt = app.set_auth_failure_secret(session_id, &slot, kind, Zeroizing::new(input));
+            match prompt {
+                Some((_, name)) => {
+                    app.modal = Some(Modal::Confirm(windterm_tui::app::ConfirmModal {
+                        message: format!(
+                            "是否同时更新凭据库中凭证 “{name}” 的{}？(y/N 默认 N；y 才写库)
+不更新时仅本次重连使用新值。",
+                            if kind == windterm_tui::ssh::AuthRejectKind::KeyPassphrase { "私钥口令" } else { "密码" }
+                        ),
+                        action: ConfirmAction::UpdateVaultPassword { session_id, slot },
+                    }));
+                    app.force_redraw = true;
+                }
+                None => {
+                    app.modal = None;
+                    retry_session_with_current_creds(app, session_id, ssh_tx);
+                }
+            }
         }
         TextTarget::SetHostKeyPassphrase { host_id } => {
             let _ = app.save_key_passphrase(&host_id, input, cfg_path);
@@ -831,21 +886,91 @@ async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unb
         ConfirmAction::ConfirmImportConfig => {
             let _ = app.confirm_pending_import();
         }
+        ConfirmAction::UpdateVaultPassword { session_id, slot } => {
+            match app.update_vault_secret_after_auth_failure(session_id, &slot) {
+                Ok(()) => app.set_status("凭据库已更新，正在使用新密码重试", StatusKind::Success),
+                Err(e) => app.set_status(format!("更新凭据库失败：{e}（将仅使用本次内存密码重试）"), StatusKind::Error),
+            }
+            let _ = app_tx.send(AppEvent::AuthRetryNow { session_id });
+        }
     }
 }
 
-/// 发起连接：立即创建 Pending 记录并后台连接。
+/// 发起连接：按 §11.3 在创建 SessionRecord 之前解析目标配对凭证。
 fn do_connect(
     app: &mut App,
     host_id: &str,
     password: Option<String>,
     ssh_tx: &mpsc::UnboundedSender<SshEvent>,
 ) {
+    if password.is_some() {
+        // 兼容显式密码入口（测试/旧调用）：直接创建会话，不静默读取其它秘密。
+        let Some(host_cfg) = app.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            app.set_status("找不到该主机", StatusKind::Error);
+            return;
+        };
+        let jump_cfg = match windterm_tui::config::resolve_proxy_jump(&app.hosts, &host_cfg) {
+            Ok(j) => j,
+            Err(msg) => {
+                app.set_status(msg, StatusKind::Error);
+                return;
+            }
+        };
+        let host = app.prepare_host_for_connect(&host_cfg);
+        let prepared_jump = jump_cfg.map(|j| app.prepare_host_for_connect(&j));
+        let mut creds = SessionCreds::default();
+        creds.password = password.map(Zeroizing::new);
+        creds.key_passphrase = app.key_passphrase_for_host(&host_cfg).map(Zeroizing::new);
+        let session_id = app.create_session_record(host.clone());
+        if let Some(rec) = app.record_by_id_mut(session_id) {
+            rec.creds = creds.clone();
+            rec.jump_host = prepared_jump;
+        }
+        spawn_connect_task(
+            app,
+            session_id,
+            1,
+            host,
+            app.record_by_id(session_id).and_then(|r| r.jump_host.clone()),
+            creds,
+            ssh_tx,
+        );
+        return;
+    }
+    let origin = windterm_tui::app::ConnectionOrigin::New { host_id: host_id.to_string() };
+    start_connect_flow(app, origin, None, None, ssh_tx);
+}
+
+/// 启动连接前解析流程：可弹多配对选择/缺失秘密输入；取消时不创建 SessionRecord。
+fn start_connect_flow(
+    app: &mut App,
+    origin: windterm_tui::app::ConnectionOrigin,
+    credential_id: Option<String>,
+    manual_secret: Option<(CredentialKind, Zeroizing<String>)>,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
+) {
+    let origin = match origin {
+        windterm_tui::app::ConnectionOrigin::Recovery { session_id, slot } => {
+            start_recovery_flow(app, session_id, slot, credential_id, manual_secret, ssh_tx);
+            return;
+        }
+        other => other,
+    };
+    let host_id = match &origin {
+        windterm_tui::app::ConnectionOrigin::New { host_id } => host_id.clone(),
+        windterm_tui::app::ConnectionOrigin::RetrySession { session_id } => {
+            let Some(rec) = app.record_by_id(*session_id) else {
+                app.set_status("会话已关闭，无法重试", StatusKind::Error);
+                return;
+            };
+            rec.host_id.clone()
+        }
+        windterm_tui::app::ConnectionOrigin::Recovery { slot, .. } => slot.host_id.clone(),
+    };
     let Some(host_cfg) = app.hosts.iter().find(|h| h.id == host_id).cloned() else {
         app.set_status("找不到该主机", StatusKind::Error);
         return;
     };
-    // 校验并解析跳板机（不存在 / 自引用 / 循环 / 多跳都给出中文错误）。
     let jump_cfg = match windterm_tui::config::resolve_proxy_jump(&app.hosts, &host_cfg) {
         Ok(j) => j,
         Err(msg) => {
@@ -853,40 +978,392 @@ fn do_connect(
             return;
         }
     };
-    // 有跳板机时忽略目标 proxy_url，并在状态栏警告。
     let ignored_target_proxy = jump_cfg.is_some() && !host_cfg.proxy_url.trim().is_empty();
     if ignored_target_proxy {
         log::warn!("使用跳板机时忽略目标主机的 proxy_url 设置");
     }
-    // 绑定凭证的用户名（非空时）优先于 host.username；私钥口令优先取绑定凭证里的。
-    let host = app.prepare_host_for_connect(&host_cfg);
-    let key_passphrase = app.key_passphrase_for_host(&host_cfg);
-    let prepared_jump = jump_cfg.map(|j| {
-        let prepared = app.prepare_host_for_connect(&j);
-        (prepared, app.key_passphrase_for_host(&j))
-    });
-    let session_id = app.create_session_record(host.clone());
-    if let Some(rec) = app.record_by_id_mut(session_id) {
-        rec.creds.key_passphrase = key_passphrase.map(Zeroizing::new);
-        if let Some(pw) = password {
-            rec.creds.password = Some(Zeroizing::new(pw));
+
+    let pairs = app.valid_paired_credentials_for_host(&host_cfg);
+    let mut selected_pair: Option<(String, windterm_tui::vault::Credential)> = None;
+    if let Some(id) = credential_id.as_deref() {
+        if let Some((_, cred)) = pairs.iter().find(|(pid, _)| pid == id) {
+            selected_pair = Some((id.to_string(), cred.clone()));
+        } else if let Some(cred) = app.vault.as_ref().and_then(|v| v.get(id)).cloned() {
+            // 未配对主机的“更换凭证/手动选择”只用于本次，不改主机配对。
+            selected_pair = Some((id.to_string(), cred));
         }
-        if let Some((jump_host, jump_kp)) = prepared_jump {
-            rec.jump_host = Some(jump_host);
-            rec.creds.jump_key_passphrase = jump_kp.map(Zeroizing::new);
+    } else if pairs.len() == 1 {
+        selected_pair = Some(pairs[0].clone());
+    } else if pairs.len() > 1 {
+        let title = format!("选择登录凭证（{}）", host_cfg.display_name());
+        app.open_login_credential_chooser(origin, Role::Target, &title, false, None);
+        return;
+    }
+
+    if let Some((_, cred)) = selected_pair.as_ref() {
+        let missing = App::missing_secret_for_host(&host_cfg, cred);
+        if let Some(kind) = missing {
+            let already_manual = manual_secret.as_ref().is_some_and(|(k, _)| *k == kind);
+            if !already_manual {
+                let title = match kind {
+                    CredentialKind::KeyPassphrase => format!("输入私钥口令（{}）", host_cfg.display_name()),
+                    _ => format!("输入密码（{}）", host_cfg.display_name()),
+                };
+                app.modal = Some(Modal::TextInput(TextInputModal {
+                    title,
+                    hint: format!("配对凭证 “{}” 缺少{}；仅本次连接使用，不保存", cred.name, kind.label()),
+                    input: String::new(),
+                    target: TextTarget::PreConnectSecret {
+                        origin,
+                        credential_id: selected_pair.as_ref().map(|(id, _)| id.clone()),
+                        host_id: host_cfg.id.clone(),
+                        host_label: host_cfg.display_name(),
+                        role: Role::Target,
+                        kind,
+                    },
+                    error: None,
+                }));
+                app.force_redraw = true;
+                return;
+            }
         }
     }
-    let via = match app.record_by_id(session_id).and_then(|r| r.jump_host.as_ref()) {
-        Some(j) if ignored_target_proxy => {
+
+    // 准备目标用户名与凭据（秘密只进入 Zeroizing 内存）。
+    let mut host = host_cfg.clone();
+    let mut creds = SessionCreds::default();
+    let mut selected_name: Option<String> = None;
+    if let Some((cred_id, cred)) = selected_pair.as_ref() {
+        let user = cred.username.trim();
+        if !user.is_empty() {
+            host.username = user.to_string();
+        }
+        selected_name = Some(cred.name.clone());
+        let target_kind = match host_cfg.auth {
+            windterm_tui::config::AuthKind::Password => CredentialKind::Password,
+            _ if cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()) => {
+                CredentialKind::KeyPassphrase
+            }
+            _ => CredentialKind::Password,
+        };
+        let manual = manual_secret.as_ref().filter(|(k, _)| *k == target_kind || cred.password.is_none());
+        let slot = windterm_tui::session::CredentialSlot::target(
+            host_cfg.id.clone(),
+            host_cfg.display_name(),
+            target_kind,
+        );
+        creds.set_source(windterm_tui::session::CredentialSourceMeta {
+            slot,
+            credential_id: Some(cred_id.clone()),
+            credential_name: Some(cred.name.clone()),
+            manual: manual.is_some(),
+        });
+        if let Some((kind, secret)) = manual {
+            creds.set_slot_secret(Role::Target, *kind, secret.clone());
+        } else {
+            if let Some(pw) = cred.password.as_deref().filter(|p| !p.is_empty()) {
+                creds.password = Some(Zeroizing::new(pw.to_string()));
+            }
+            if let Some(kp) = cred.key_passphrase.as_deref().filter(|p| !p.is_empty()) {
+                creds.key_passphrase = Some(Zeroizing::new(kp.to_string()));
+            }
+        }
+    } else if let Some((kind, secret)) = manual_secret.as_ref() {
+        // 0 配对 + 手动输入（恢复流程）：只用于本次连接。
+        creds.set_slot_secret(Role::Target, *kind, secret.clone());
+        creds.set_source(windterm_tui::session::CredentialSourceMeta {
+            slot: windterm_tui::session::CredentialSlot::target(
+                host_cfg.id.clone(),
+                host_cfg.display_name(),
+                *kind,
+            ),
+            credential_id: None,
+            credential_name: None,
+            manual: true,
+        });
+    }
+    if creds.key_passphrase.is_none() {
+        creds.key_passphrase = app.key_passphrase_for_host(&host_cfg).map(Zeroizing::new);
+    }
+
+    // 跳板机独立配对：恰好 1 个有效配对且有秘密时预装；多配对留给协议层按跳板机配对弹窗。
+    let prepared_jump = jump_cfg.map(|j| {
+        let jpairs = app.valid_paired_credentials_for_host(&j);
+        // 多配对时不得随机用首个配对凭证的用户名；选择后在协议层按所选凭证覆盖。
+        let mut prepared = if jpairs.len() == 1 { app.prepare_host_for_connect(&j) } else { j.clone() };
+        if jpairs.len() == 1 {
+            let (jid, jcred) = &jpairs[0];
+            let user = jcred.username.trim();
+            if !user.is_empty() {
+                prepared.username = user.to_string();
+            }
+            let kind = match j.auth {
+                windterm_tui::config::AuthKind::Password => CredentialKind::Password,
+                _ if jcred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()) => {
+                    CredentialKind::KeyPassphrase
+                }
+                _ => CredentialKind::Password,
+            };
+            creds.set_source(windterm_tui::session::CredentialSourceMeta {
+                slot: windterm_tui::session::CredentialSlot::jump(
+                    j.id.clone(),
+                    j.display_name(),
+                    kind,
+                ),
+                credential_id: Some(jid.clone()),
+                credential_name: Some(jcred.name.clone()),
+                manual: false,
+            });
+            if let Some(pw) = jcred.password.as_deref().filter(|p| !p.is_empty()) {
+                creds.jump_password = Some(Zeroizing::new(pw.to_string()));
+            }
+            if let Some(kp) = jcred.key_passphrase.as_deref().filter(|p| !p.is_empty()) {
+                creds.jump_key_passphrase = Some(Zeroizing::new(kp.to_string()));
+            }
+        }
+        if creds.jump_key_passphrase.is_none() {
+            creds.jump_key_passphrase = app.key_passphrase_for_host(&j).map(Zeroizing::new);
+        }
+        (prepared, j)
+    });
+
+    let via = match prepared_jump.as_ref() {
+        Some((j, _)) if ignored_target_proxy => {
             format!("{}（经跳板机 {}；已忽略目标代理设置）", host.target(), j.display_name())
         }
-        Some(j) => format!("{}（经跳板机 {}）", host.target(), j.display_name()),
+        Some((j, _)) => format!("{}（经跳板机 {}）", host.target(), j.display_name()),
         None => host.target(),
     };
-    app.set_status(format!("正在连接 {via} ..."), StatusKind::Info);
-    let (creds, jump_host) =
-        app.record_by_id(session_id).map(|r| (r.creds.clone(), r.jump_host.clone())).unwrap_or_default();
-    spawn_connect_task(app, session_id, 1, host, jump_host, creds, ssh_tx);
+    let is_retry_session = matches!(origin, windterm_tui::app::ConnectionOrigin::RetrySession { .. });
+    let status = match (is_retry_session, selected_name.as_deref()) {
+        (true, Some(name)) => format!(
+            "正在重试 {via}；将使用配对凭证 “{name}” 重试；按 p 可重新输入/更新密码"
+        ),
+        (false, Some(name)) => format!("正在连接 {via}（凭证：{name}）..."),
+        (_, None) => format!("正在连接 {via} ..."),
+    };
+
+    match origin {
+        windterm_tui::app::ConnectionOrigin::New { .. } => {
+            let session_id = app.create_session_record(host.clone());
+            if let Some(rec) = app.record_by_id_mut(session_id) {
+                rec.creds = creds.clone();
+                rec.jump_host = prepared_jump.as_ref().map(|(j, _)| j.clone());
+            }
+            app.set_status(status, StatusKind::Info);
+            spawn_connect_task(
+                app,
+                session_id,
+                1,
+                host,
+                prepared_jump.as_ref().map(|(j, _)| j.clone()),
+                creds,
+                ssh_tx,
+            );
+        }
+        windterm_tui::app::ConnectionOrigin::Recovery { .. } => {
+            // 已在函数入口处理。
+        }
+        windterm_tui::app::ConnectionOrigin::RetrySession { session_id } => {
+            let Some(idx) = app.record_index_by_id(session_id) else {
+                app.set_status("会话已关闭，无法重试", StatusKind::Error);
+                return;
+            };
+            app.drop_credential_requests_for(session_id);
+            app.set_status(status, StatusKind::Info);
+            let (cols, rows) = app.sessions[idx].term.size();
+            let (attempt, jump_snapshot) = {
+                let rec = &mut app.sessions[idx];
+                rec.host = host.clone();
+                rec.jump_host = prepared_jump.as_ref().map(|(j, _)| j.clone());
+                rec.creds = creds.clone();
+                rec.start_new_attempt(cols.max(20), rows.max(5));
+                (rec.attempt, rec.jump_host.clone())
+            };
+            // 失败页/命令模式恢复：确保旧 SFTP/转发残留清理（同步部分；异步资源在事件循环外层优雅停止）。
+            app.clear_sftp_for_session(session_id);
+            app.force_redraw = true;
+            spawn_connect_task(app, session_id, attempt, host, jump_snapshot, creds, ssh_tx);
+        }
+    }
+}
+
+/// 认证失败后的“更换凭证/重输缺失秘密”：只改失败那一跳，其它跳凭据保持。
+fn start_recovery_flow(
+    app: &mut App,
+    session_id: SessionId,
+    slot: windterm_tui::session::CredentialSlot,
+    credential_id: Option<String>,
+    manual_secret: Option<(CredentialKind, Zeroizing<String>)>,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
+) {
+    let Some(_idx) = app.record_index_by_id(session_id) else {
+        app.set_status("会话已关闭，无法重试", StatusKind::Error);
+        return;
+    };
+    let Some(host_cfg) = app.host_for_slot(session_id, &slot) else {
+        app.set_status("找不到目标主机", StatusKind::Error);
+        return;
+    };
+    let selected_cred = credential_id
+        .as_deref()
+        .and_then(|id| app.vault.as_ref().and_then(|v| v.get(id)).cloned().map(|c| (id.to_string(), c)));
+    if credential_id.is_none() && manual_secret.is_none() {
+        // 用户选择了“手动输入…”：只弹该跳缺失秘密输入，不列其它未配对凭证。
+        let kind = match slot.kind {
+            CredentialKind::KeyPassphrase => CredentialKind::KeyPassphrase,
+            _ => CredentialKind::Password,
+        };
+        app.modal = Some(Modal::TextInput(TextInputModal {
+            title: format!("输入{}（{}）", kind.label(), slot.host_label),
+            hint: "输入后将仅用于本次重试，不修改主机配对或凭据库".to_string(),
+            input: String::new(),
+            target: TextTarget::PreConnectSecret {
+                origin: windterm_tui::app::ConnectionOrigin::Recovery { session_id, slot: slot.clone() },
+                credential_id: None,
+                host_id: slot.host_id.clone(),
+                host_label: slot.host_label.clone(),
+                role: slot.role,
+                kind,
+            },
+            error: None,
+        }));
+        app.force_redraw = true;
+        return;
+    }
+    if let Some((id, cred)) = selected_cred.as_ref() {
+        if let Some(missing) = App::missing_secret_for_host(&host_cfg, cred) {
+            let already_manual = manual_secret.as_ref().is_some_and(|(k, _)| *k == missing);
+            if !already_manual {
+                app.modal = Some(Modal::TextInput(TextInputModal {
+                    title: format!("输入{}（{}）", missing.label(), slot.host_label),
+                    hint: format!(
+                        "凭证 “{}” 缺少{}；仅本次重试使用，不展示未配对凭证",
+                        cred.name,
+                        missing.label()
+                    ),
+                    input: String::new(),
+                    target: TextTarget::PreConnectSecret {
+                        origin: windterm_tui::app::ConnectionOrigin::Recovery {
+                            session_id,
+                            slot: slot.clone(),
+                        },
+                        credential_id: Some(id.clone()),
+                        host_id: slot.host_id.clone(),
+                        host_label: slot.host_label.clone(),
+                        role: slot.role,
+                        kind: missing,
+                    },
+                    error: None,
+                }));
+                app.force_redraw = true;
+                return;
+            }
+        }
+    }
+
+    let mut selected_name = None;
+    {
+        let Some(rec) = app.record_by_id_mut(session_id) else { return };
+        // 仅清失败跳的旧秘密；另一跳保持不变。
+        rec.creds.clear_hop(slot.role);
+        if let Some((id, cred)) = selected_cred.as_ref() {
+            selected_name = Some(cred.name.clone());
+            let user = cred.username.trim();
+            if slot.role == Role::Jump {
+                if let Some(jh) = rec.jump_host.as_mut() {
+                    if !user.is_empty() {
+                        jh.username = user.to_string();
+                    }
+                }
+            } else if !user.is_empty() {
+                rec.host.username = user.to_string();
+            }
+            let mut meta_kind = slot.kind;
+            if let Some(pw) = cred.password.as_deref().filter(|p| !p.is_empty()) {
+                rec.creds.set_slot_secret(slot.role, CredentialKind::Password, Zeroizing::new(pw.to_string()));
+                meta_kind = CredentialKind::Password;
+            }
+            if let Some(kp) = cred.key_passphrase.as_deref().filter(|p| !p.is_empty()) {
+                rec.creds.set_slot_secret(
+                    slot.role,
+                    CredentialKind::KeyPassphrase,
+                    Zeroizing::new(kp.to_string()),
+                );
+                if cred.password.as_deref().is_none_or(|p| p.is_empty()) {
+                    meta_kind = CredentialKind::KeyPassphrase;
+                }
+            }
+            if let Some((kind, secret)) = manual_secret.as_ref() {
+                rec.creds.set_slot_secret(slot.role, *kind, secret.clone());
+                meta_kind = *kind;
+            }
+            rec.creds.set_source(windterm_tui::session::CredentialSourceMeta {
+                slot: windterm_tui::session::CredentialSlot { kind: meta_kind, ..slot.clone() },
+                credential_id: Some(id.clone()),
+                credential_name: Some(cred.name.clone()),
+                manual: manual_secret.is_some(),
+            });
+        } else if let Some((kind, secret)) = manual_secret.as_ref() {
+            rec.creds.set_slot_secret(slot.role, *kind, secret.clone());
+            rec.creds.set_source(windterm_tui::session::CredentialSourceMeta {
+                slot: windterm_tui::session::CredentialSlot { kind: *kind, ..slot.clone() },
+                credential_id: None,
+                credential_name: None,
+                manual: true,
+            });
+        }
+    }
+    let status = match selected_name.as_deref() {
+        Some(name) => format!("正在使用凭证 “{name}” 重试（{}）...", slot.host_label),
+        None => format!("正在使用手动输入的秘密重试（{}）...", slot.host_label),
+    };
+    retry_session_with_current_creds_and_status(app, session_id, status, ssh_tx);
+}
+
+/// 同会话开启新 attempt（保持 host/jump/creds；清空终端/错误/自动重连计数/SFTP 残留）。
+fn retry_session_with_current_creds_and_status(
+    app: &mut App,
+    session_id: SessionId,
+    status: String,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
+) {
+    let Some(idx) = app.record_index_by_id(session_id) else { return };
+    if matches!(app.sessions[idx].state, SessionState::Pending | SessionState::Authenticating) {
+        return;
+    }
+    app.drop_credential_requests_for(session_id);
+    app.clear_sftp_for_session(session_id);
+    app.forward_pending_restart.retain(|rule_id| {
+        app.forwards.rules.iter().find(|r| r.id == *rule_id).is_some_and(|r| r.host_id != app.sessions[idx].host_id)
+    });
+    let (cols, rows) = app.sessions[idx].term.size();
+    let (host, jump_host, creds, attempt) = {
+        let rec = &mut app.sessions[idx];
+        rec.start_new_attempt(cols.max(20), rows.max(5));
+        (rec.host.clone(), rec.jump_host.clone(), rec.creds.clone(), rec.attempt)
+    };
+    app.set_status(status, StatusKind::Info);
+    app.force_redraw = true;
+    spawn_connect_task(app, session_id, attempt, host, jump_host, creds, ssh_tx);
+}
+
+/// 认证失败恢复确认完成后，使用当前内存凭据重试。
+fn retry_session_with_current_creds(
+    app: &mut App,
+    session_id: SessionId,
+    ssh_tx: &mpsc::UnboundedSender<SshEvent>,
+) {
+    let target = app
+        .record_by_id(session_id)
+        .map(|r| r.host.target())
+        .unwrap_or_else(|| "会话".to_string());
+    retry_session_with_current_creds_and_status(
+        app,
+        session_id,
+        format!("正在重试 {target}（认证恢复，第 {} 次）...", app.record_by_id(session_id).map(|r| r.attempt + 1).unwrap_or(1)),
+        ssh_tx,
+    );
 }
 
 /// 为已有会话记录启动一次连接尝试（首次或重连）。
@@ -1045,6 +1522,26 @@ async fn reconnect_active(app: &mut App, ssh_tx: &mpsc::UnboundedSender<SshEvent
     if rec.state == SessionState::Pending || rec.state == SessionState::Authenticating {
         return; // 正在连接/等待认证中，避免重叠尝试
     }
+    if rec.auth_failure_kind.is_some() {
+        // 认证失败后的 R：清除被拒旧秘密，按 §11.3 重新解析（单配对自动/多配对重选/未配对全列）。
+        if let Some(rec) = app.record_by_id_mut(id) {
+            if let Some(slot) = rec.auth_failure_slot.clone() {
+                rec.creds.clear_hop(slot.role);
+            } else {
+                rec.creds.clear_hop(Role::Target);
+            }
+        }
+        app.drop_credential_requests_for(id);
+        app.modal = None;
+        start_connect_flow(
+            app,
+            windterm_tui::app::ConnectionOrigin::RetrySession { session_id: id },
+            None,
+            None,
+            ssh_tx,
+        );
+        return;
+    }
     {
         let rec = &mut app.sessions[idx];
         rec.user_closed = false;
@@ -1154,6 +1651,7 @@ fn whoami() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windterm_tui::app::Mode;
     use windterm_tui::config::HostConfig;
     use windterm_tui::session::SessionState;
     use windterm_tui::ssh::SshFailure;
@@ -1232,6 +1730,8 @@ mod tests {
         let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
         host.port = 1;
         host.username = "wrong".into();
+        host.auth = windterm_tui::config::AuthKind::Key;
+        host.private_key_path = Some("/tmp/fake-encrypted-key".into());
         host.credential_refs = vec![cred_id];
         let mut cfg = AppConfig::default();
         cfg.hosts.push(host);
@@ -1423,7 +1923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn do_connect_does_not_auto_load_vault_password_for_reconnect() {
+    async fn do_connect_auto_uses_single_paired_vault_password() {
         use windterm_tui::vault::{Credential, Vault};
         let dir = tempfile::tempdir().unwrap();
         let vpath = dir.path().join("vault.bin");
@@ -1434,15 +1934,24 @@ mod tests {
         let mut host = HostConfig::new("h1", "alpha", "127.0.0.1");
         host.port = 1;
         host.username = "wrong".into();
-        host.credential_refs = vec![cred_id];
+        host.credential_refs = vec![cred_id.clone()];
         let mut cfg = AppConfig::default();
         cfg.hosts.push(host);
         let mut app = App::new(cfg, Some(vault));
         let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
         do_connect(&mut app, "h1", None, &tx);
         let rec = app.sessions.first().expect("应创建 Pending 记录");
-        assert_eq!(rec.host.username, "pwuser", "凭证用户名仍应生效");
-        assert!(rec.creds.password.is_none(), "初始/自动重连不得静默加载未选择过的 vault 密码");
+        assert_eq!(rec.host.username, "pwuser", "凭证用户名应生效");
+        assert_eq!(
+            rec.creds.password.as_ref().map(|s| s.as_str()),
+            Some("vault-pw"),
+            "恰好 1 个有效配对凭证时应自动使用其密码"
+        );
+        assert_eq!(
+            rec.creds.credential_id_for(Role::Target, CredentialKind::Password),
+            Some(cred_id.as_str()),
+            "槽位元数据只记录来源 id，不记录秘密"
+        );
         let id = rec.id;
         app.remove_session_record(id);
     }
@@ -1572,5 +2081,471 @@ mod tests {
             }
             other => panic!("期望下载任务：{other:?}"),
         }
+    }
+
+    // ---- v0.3/v0.4 配对登录与认证失败恢复（主流程） -----------------------
+
+    fn vault_app(
+        hosts: Vec<windterm_tui::config::HostConfig>,
+        creds: Vec<(&str, windterm_tui::vault::Credential)>,
+    ) -> (App, tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let master = format!("master-{}", rand::random::<u64>());
+        let vpath = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vpath, &master).unwrap();
+        for (id, cred) in creds {
+            vault.set(id, cred);
+        }
+        vault.save().unwrap();
+        let vault = Vault::open(&vpath, &master).unwrap();
+        let cfg = AppConfig { hosts, ..Default::default() };
+        let app = App::new(cfg, Some(vault));
+        let cfg_path = dir.path().join("config.toml");
+        (app, dir, cfg_path, master)
+    }
+
+    #[tokio::test]
+    async fn preconnect_single_pair_auto_and_missing_secret_prompt_without_session() {
+        use windterm_tui::vault::Credential;
+        let secret = format!("auto-{}", rand::random::<u64>());
+        let mut host = HostConfig::new("h1", "web", "127.0.0.1");
+        host.port = 1;
+        host.username = "fallback".into();
+        host.credential_refs = vec!["cred-1".into()];
+        let mut missing = HostConfig::new("h2", "missing", "127.0.0.1");
+        missing.port = 1;
+        missing.username = "fallback".into();
+        missing.credential_refs = vec!["cred-nopw".into()];
+        let (mut app, _dir, _cfg, _master) = vault_app(
+            vec![host, missing],
+            vec![
+                ("cred-1", Credential::with_password("生产", "deploy", &secret)),
+                ("cred-nopw", Credential::named("无密码", "ops")),
+            ],
+        );
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        do_connect(&mut app, "h1", None, &tx);
+        let rec = app.sessions.first().expect("单配对应立即创建 Pending 会话");
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.host.username, "deploy", "单配对自动使用凭证用户名");
+        assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(secret.as_str()));
+        assert_eq!(
+            rec.creds.credential_id_for(Role::Target, CredentialKind::Password),
+            Some("cred-1")
+        );
+        let status = app.status.as_ref().unwrap().text.clone();
+        assert!(status.contains("凭证：生产") && !status.contains(&secret), "{status}");
+        let id = rec.id;
+        app.remove_session_record(id);
+
+        // 单配对但缺密码：仅弹该缺失项手动输入，不创建会话；空输入拒绝，Esc 取消。
+        do_connect(&mut app, "h2", None, &tx);
+        assert!(app.sessions.is_empty(), "缺秘密预输入前不得创建 Pending 会话");
+        match app.modal.as_ref() {
+            Some(Modal::TextInput(t)) => {
+                assert!(matches!(t.target, TextTarget::PreConnectSecret { .. }));
+                assert!(!t.title.contains("选择凭证"));
+            }
+            other => panic!("{other:?}"),
+        }
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(app.modal, Some(Modal::TextInput(_))), "空输入应保持弹窗并拒绝");
+        assert!(app.sessions.is_empty());
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.modal.is_none());
+        assert!(app.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preconnect_multi_pair_chooser_lists_only_pairs_and_cancel_creates_nothing() {
+        use windterm_tui::vault::Credential;
+        let s1 = format!("a-{}", rand::random::<u64>());
+        let s2 = format!("b-{}", rand::random::<u64>());
+        let mut host = HostConfig::new("h1", "web", "127.0.0.1");
+        host.port = 1;
+        host.credential_refs = vec!["cred-a".into(), "cred-b".into()];
+        let (mut app, _dir, cfg_path, _master) = vault_app(
+            vec![host],
+            vec![
+                ("cred-a", Credential::with_password("配对A", "ua", &s1)),
+                ("cred-b", Credential::with_password("配对B", "ub", &s2)),
+                ("cred-unpaired", Credential::with_password("未配对", "uc", "unused")),
+            ],
+        );
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel::<AppEvent>();
+        do_connect(&mut app, "h1", None, &tx);
+        assert!(app.sessions.is_empty(), "多配对在确认前不得创建 Pending/空会话");
+        match app.modal.as_ref() {
+            Some(Modal::LoginCredentialChooser(c)) => {
+                assert!(c.title.contains("web"));
+                assert_eq!(c.items.len(), 2, "仅列配对凭证，不列手动/未配对");
+                assert!(c.items.iter().any(|i| i.label.contains("配对A（ua）")));
+                assert!(c.items.iter().any(|i| i.label.contains("配对B（ub）")));
+                assert!(!c.items.iter().any(|i| i.label.contains("未配对")));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Esc 取消：不建记录、不建 Pending。
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.modal.is_none());
+        assert!(app.sessions.is_empty());
+
+        // 重新打开并选择第二个配对凭证 → 按所选凭证用户名/密码登录。
+        do_connect(&mut app, "h1", None, &tx);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let actions = app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let (origin, cred_id) = match actions.as_slice() {
+            [Action::ConfirmLoginCredential { origin, credential_id }] => {
+                (origin.clone(), credential_id.clone())
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(cred_id.as_deref(), Some("cred-b"));
+        exec_action(
+            &mut app,
+            Action::ConfirmLoginCredential { origin, credential_id: cred_id },
+            &tx,
+            &app_tx,
+            &cfg_path,
+        )
+        .await;
+        let rec = app.sessions.first().expect("选择后创建会话");
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.host.username, "ub");
+        assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(s2.as_str()));
+        app.remove_session_record(rec.id);
+    }
+
+    #[tokio::test]
+    async fn jump_pairing_is_independent_and_jump_multi_picker_filters_only_jump_pairs() {
+        use windterm_tui::vault::Credential;
+        let target_pw = format!("t-{}", rand::random::<u64>());
+        let jump_pw1 = format!("j1-{}", rand::random::<u64>());
+        let jump_pw2 = format!("j2-{}", rand::random::<u64>());
+        let mut target = HostConfig::new("target", "target", "127.0.0.1");
+        target.port = 1;
+        target.username = "fallback-t".into();
+        target.proxy_jump = Some("jump".into());
+        target.credential_refs = vec!["cred-target".into()];
+        let mut jump = HostConfig::new("jump", "bastion", "127.0.0.1");
+        jump.port = 1;
+        jump.username = "fallback-j".into();
+        jump.credential_refs = vec!["cred-j1".into(), "cred-j2".into()];
+        let (mut app, _dir, _cfg, _master) = vault_app(
+            vec![target, jump],
+            vec![
+                ("cred-target", Credential::with_password("目标凭证", "tuser", &target_pw)),
+                ("cred-j1", Credential::with_password("跳板一", "juser1", &jump_pw1)),
+                ("cred-j2", Credential::with_password("跳板二", "juser2", &jump_pw2)),
+                ("cred-unpaired", Credential::with_password("未配对", "other", "unused")),
+            ],
+        );
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        do_connect(&mut app, "target", None, &tx);
+        let rec = app.sessions.first().expect("目标单配对自动连接，跳板多配对稍后选择");
+        assert_eq!(rec.host.username, "tuser");
+        assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(target_pw.as_str()));
+        assert!(rec.creds.jump_password.is_none(), "跳板多配对不应静默选择");
+        let jump_host = rec.jump_host.clone().unwrap();
+        assert_eq!(jump_host.username, "fallback-j");
+        let session_id = rec.id;
+        let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+        app.enqueue_credential_request(CredentialRequest {
+            request_id: 99,
+            session_id,
+            attempt: 1,
+            role: Role::Jump,
+            host_label: "跳板机 bastion".into(),
+            kind: CredentialKind::Password,
+            username_hint: Some("fallback-j".into()),
+            reply,
+        });
+        match app.modal.as_ref() {
+            Some(Modal::Credentials(c)) => {
+                assert!(c.title.contains("bastion"), "{}", c.title);
+                let labels: Vec<&str> = c.items.iter().map(|i| i.label.as_str()).collect();
+                assert!(labels.iter().any(|l| l.contains("跳板一（juser1）")), "{labels:?}");
+                assert!(labels.iter().any(|l| l.contains("跳板二（juser2）")), "{labels:?}");
+                assert!(!labels.iter().any(|l| l.contains("目标凭证") || l.contains("未配对")), "{labels:?}");
+                assert_eq!(*labels.last().unwrap(), "手动输入密码…");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 取消跳板选择：走统一取消清理，不留下 Pending。
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.on_ssh_disconnected(session_id, 1, SshFailure::Cancelled);
+        assert_ne!(app.record_by_id(session_id).unwrap().state, SessionState::Pending);
+    }
+
+    #[tokio::test]
+    async fn auth_failure_reenter_n_does_not_update_vault_y_updates_only_secret_and_reconnects() {
+        use windterm_tui::vault::Credential;
+        let old = format!("old-{}", rand::random::<u64>());
+        let new1 = format!("new1-{}", rand::random::<u64>());
+        let new2 = format!("new2-{}", rand::random::<u64>());
+        let mut host = HostConfig::new("h1", "web", "127.0.0.1");
+        host.port = 1;
+        host.username = "fallback".into();
+        host.credential_refs = vec!["cred-1".into()];
+        let (mut app, _dir, cfg_path, master) = vault_app(
+            vec![host.clone()],
+            vec![("cred-1", Credential::with_password("生产", "deploy", &old))],
+        );
+        let (tx, _ssh_rx) = mpsc::unbounded_channel::<SshEvent>();
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let id = app.create_session_record(host);
+        let slot = windterm_tui::session::CredentialSlot::target(
+            "h1",
+            "web",
+            CredentialKind::Password,
+        );
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.creds.password = Some(Zeroizing::new(old.clone()));
+            rec.creds.set_source(windterm_tui::session::CredentialSourceMeta {
+                slot: slot.clone(),
+                credential_id: Some("cred-1".into()),
+                credential_name: Some("生产".into()),
+                manual: false,
+            });
+            rec.last_credential_slot = Some(slot.clone());
+        }
+        app.active = Some(0);
+        app.mode = Mode::Terminal;
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 deploy 的密码被 127.0.0.1 拒绝".into()),
+        );
+        assert_eq!(app.mode, Mode::Command);
+        assert!(app.record_by_id(id).unwrap().auth_failure_kind.is_some());
+
+        // 失败页 p → 重新输入 → 输入随机一次性新密码。
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('p'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(app.modal, Some(Modal::AuthRecovery(_))));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(app.modal, Some(Modal::TextInput(_))));
+        for c in new1.chars() {
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        let actions = app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for action in actions {
+            exec_action(&mut app, action, &tx, &app_tx, &cfg_path).await;
+        }
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        assert_eq!(
+            Vault::open(&dir_vault_path(&_dir), &master).unwrap().password("cred-1"),
+            Some(old.as_str()),
+            "y 之前不得写库"
+        );
+        // 默认 N：Enter 不写库，仅以内存新密码重试同一会话。
+        let actions = app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for action in actions {
+            exec_action(&mut app, action, &tx, &app_tx, &cfg_path).await;
+        }
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.attempt, 2, "同一会话新 attempt");
+        assert!(rec.term.is_empty(), "恢复重试应清空旧终端");
+        assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(new1.as_str()));
+        assert_eq!(rec.auto_reconnect_attempts, 0);
+        assert_eq!(
+            Vault::open(&dir_vault_path(&_dir), &master).unwrap().password("cred-1"),
+            Some(old.as_str()),
+            "N 不更新凭据库"
+        );
+
+        // 再次失败并输入 new2 → 明确选择 y → 更新凭据库对应密码后重连。
+        app.on_ssh_disconnected(
+            id,
+            2,
+            SshFailure::Auth("目标主机密码被拒：用户 deploy 的密码被 127.0.0.1 拒绝".into()),
+        );
+        app.active = Some(app.record_index_by_id(id).unwrap());
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('p'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for c in new2.chars() {
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        let actions = app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for action in actions {
+            exec_action(&mut app, action, &tx, &app_tx, &cfg_path).await;
+        }
+        let actions = app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('y'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for action in actions {
+            exec_action(&mut app, action, &tx, &app_tx, &cfg_path).await;
+        }
+        let after = Vault::open(&dir_vault_path(&_dir), &master).unwrap();
+        assert_eq!(after.password("cred-1"), Some(new2.as_str()), "y 才更新库");
+        assert_eq!(after.username("cred-1"), Some("deploy"));
+        assert_eq!(after.get("cred-1").unwrap().name, "生产");
+        let ev = tokio::time::timeout(Duration::from_secs(1), app_rx.recv())
+            .await
+            .expect("应发送 AuthRetryNow")
+            .unwrap();
+        assert!(matches!(ev, AppEvent::AuthRetryNow { session_id } if session_id == id));
+        retry_session_with_current_creds(&mut app, id, &tx);
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.attempt, 3);
+        assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(new2.as_str()));
+        app.remove_session_record(id);
+    }
+
+    fn dir_vault_path(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("vault.bin")
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_auth_failure_reresolves_single_multi_and_zero_pairs() {
+        use windterm_tui::vault::Credential;
+        // 单配对 R：清旧秘密后从库重新取更新值，并明确提示使用配对凭证。
+        let old = format!("old-{}", rand::random::<u64>());
+        let updated = format!("updated-{}", rand::random::<u64>());
+        let mut host = HostConfig::new("h1", "web", "127.0.0.1");
+        host.port = 1;
+        host.username = "fallback".into();
+        host.credential_refs = vec!["cred-1".into()];
+        let (mut app, dir, _cfg, _master) = vault_app(
+            vec![host.clone()],
+            vec![("cred-1", Credential::with_password("生产", "deploy", &old))],
+        );
+        let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+        let id = app.create_session_record(host);
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.creds.password = Some(Zeroizing::new(old.clone()));
+            rec.last_credential_slot = Some(windterm_tui::session::CredentialSlot::target(
+                "h1",
+                "web",
+                CredentialKind::Password,
+            ));
+        }
+        app.active = Some(0);
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 deploy 的密码被 127.0.0.1 拒绝".into()),
+        );
+        // 模拟用户/库中密码已更新。
+        {
+            let v = app.vault.as_mut().unwrap();
+            let mut c = v.get("cred-1").unwrap().clone();
+            c.password = Some(updated.clone());
+            v.set("cred-1", c);
+            v.save().unwrap();
+        }
+        reconnect_active(&mut app, &tx).await;
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Pending);
+        assert_eq!(rec.attempt, 2);
+        assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(updated.as_str()));
+        assert!(app.status.as_ref().unwrap().text.contains("将使用配对凭证"));
+        app.remove_session_record(id);
+
+        // 多配对 R：重新弹仅含配对凭证的选择框；取消保持 Failed。
+        let mut mh = HostConfig::new("h2", "multi", "127.0.0.1");
+        mh.port = 1;
+        mh.credential_refs = vec!["c1".into(), "c2".into()];
+        let (mut app2, _dir2, _cfg2, _m2) = vault_app(
+            vec![mh.clone()],
+            vec![
+                ("c1", Credential::with_password("一", "u1", "p1")),
+                ("c2", Credential::with_password("二", "u2", "p2")),
+                ("c3", Credential::with_password("未配对", "u3", "p3")),
+            ],
+        );
+        let (tx2, _rx2) = mpsc::unbounded_channel::<SshEvent>();
+        let id2 = app2.create_session_record(mh);
+        app2.active = Some(0);
+        app2.on_ssh_disconnected(
+            id2,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 u1 的密码被 127.0.0.1 拒绝".into()),
+        );
+        reconnect_active(&mut app2, &tx2).await;
+        assert_eq!(app2.record_by_id(id2).unwrap().state, SessionState::Failed);
+        match app2.modal.as_ref() {
+            Some(Modal::LoginCredentialChooser(c)) => {
+                assert_eq!(c.items.len(), 2, "只列配对凭证");
+                assert!(c.items.iter().all(|i| i.label != "未配对（u3）"));
+            }
+            other => panic!("{other:?}"),
+        }
+        app2.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app2.record_by_id(id2).unwrap().state, SessionState::Failed);
+        assert_eq!(app2.record_by_id(id2).unwrap().attempt, 1);
+        let _ = dir;
+
+        // 0 配对 R：走完整列表交互（此处确认进入 Pending 且不带旧密码）。
+        let mut zh = HostConfig::new("h3", "zero", "127.0.0.1");
+        zh.port = 1;
+        zh.username = "root".into();
+        let (mut app3, _dir3, _cfg3, _m3) = vault_app(vec![zh.clone()], vec![]);
+        let (tx3, _rx3) = mpsc::unbounded_channel::<SshEvent>();
+        let id3 = app3.create_session_record(zh);
+        app3.active = Some(0);
+        app3.on_ssh_disconnected(
+            id3,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 root 的密码被 127.0.0.1 拒绝".into()),
+        );
+        reconnect_active(&mut app3, &tx3).await;
+        let rec3 = app3.record_by_id(id3).unwrap();
+        assert_eq!(rec3.state, SessionState::Pending);
+        assert_eq!(rec3.attempt, 2);
+        assert!(rec3.creds.password.is_none());
     }
 }

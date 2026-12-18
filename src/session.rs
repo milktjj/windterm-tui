@@ -7,7 +7,7 @@
 use zeroize::Zeroizing;
 
 use crate::config::HostConfig;
-use crate::ssh::{CancelHandle, JumpHandle, SshFailure, SshSession};
+use crate::ssh::{AuthRejectKind, CancelHandle, CredentialKind, JumpHandle, Role, SshFailure, SshSession};
 use crate::term::TerminalState;
 
 /// 会话唯一 id（单调递增，永不复用）。
@@ -55,6 +55,36 @@ impl SessionState {
     }
 }
 
+/// 凭据槽位（仅非秘密元数据；目标/跳板机/代理与认证类型独立定位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialSlot {
+    pub role: Role,
+    /// 0 = 目标/直连，1 = 跳板机（单跳）。
+    pub hop_index: u8,
+    pub host_id: String,
+    pub host_label: String,
+    pub kind: CredentialKind,
+}
+
+impl CredentialSlot {
+    pub fn target(host_id: impl Into<String>, host_label: impl Into<String>, kind: CredentialKind) -> Self {
+        Self { role: Role::Target, hop_index: 0, host_id: host_id.into(), host_label: host_label.into(), kind }
+    }
+
+    pub fn jump(host_id: impl Into<String>, host_label: impl Into<String>, kind: CredentialKind) -> Self {
+        Self { role: Role::Jump, hop_index: 1, host_id: host_id.into(), host_label: host_label.into(), kind }
+    }
+}
+
+/// 某槽位本次凭据的来源（仅 id/名称，不保存秘密）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialSourceMeta {
+    pub slot: CredentialSlot,
+    pub credential_id: Option<String>,
+    pub credential_name: Option<String>,
+    pub manual: bool,
+}
+
 /// 本次会话已获得/选择的凭据（仅内存保存，字段为 `Zeroizing`）。
 #[derive(Default, Clone)]
 pub struct SessionCreds {
@@ -64,6 +94,8 @@ pub struct SessionCreds {
     pub jump_key_passphrase: Option<Zeroizing<String>>,
     pub proxy_user: Option<String>,
     pub proxy_password: Option<Zeroizing<String>>,
+    /// 按槽位记录的非秘密来源元数据（credential_id / 名称 / 手动标记）。
+    pub slot_sources: Vec<CredentialSourceMeta>,
 }
 
 impl std::fmt::Debug for SessionCreds {
@@ -75,7 +107,77 @@ impl std::fmt::Debug for SessionCreds {
             .field("jump_key_passphrase", &self.jump_key_passphrase.as_ref().map(|_| "***"))
             .field("proxy_user", &self.proxy_user)
             .field("proxy_password", &self.proxy_password.as_ref().map(|_| "***"))
+            .field(
+                "slot_sources",
+                &self
+                    .slot_sources
+                    .iter()
+                    .map(|m| format!("{}:{:?}:{}", m.slot.role, m.slot.kind, m.credential_id.as_deref().unwrap_or("manual")))
+                    .collect::<Vec<_>>(),
+            )
             .finish()
+    }
+}
+
+impl SessionCreds {
+    /// 记录某槽位来源（不保存秘密）。
+    pub fn set_source(&mut self, meta: CredentialSourceMeta) {
+        self.slot_sources.retain(|m| m.slot != meta.slot);
+        self.slot_sources.push(meta);
+    }
+
+    pub fn source_for(&self, role: Role, kind: CredentialKind) -> Option<&CredentialSourceMeta> {
+        self.slot_sources.iter().find(|m| m.slot.role == role && m.slot.kind == kind)
+    }
+
+    pub fn credential_id_for(&self, role: Role, kind: CredentialKind) -> Option<&str> {
+        self.source_for(role, kind).and_then(|m| m.credential_id.as_deref())
+    }
+
+    /// 写入某槽位的秘密（仅内存 Zeroizing）。
+    pub fn set_slot_secret(&mut self, role: Role, kind: CredentialKind, secret: Zeroizing<String>) {
+        match (role, kind) {
+            (Role::Jump, CredentialKind::KeyPassphrase) => self.jump_key_passphrase = Some(secret),
+            (Role::Jump, _) => self.jump_password = Some(secret),
+            (_, CredentialKind::KeyPassphrase) => self.key_passphrase = Some(secret),
+            (_, CredentialKind::ProxyPassword) => self.proxy_password = Some(secret),
+            (_, CredentialKind::Password) => self.password = Some(secret),
+        }
+    }
+
+    pub fn secret_for(&self, role: Role, kind: CredentialKind) -> Option<&str> {
+        match (role, kind) {
+            (Role::Jump, CredentialKind::KeyPassphrase) => self.jump_key_passphrase.as_deref().map(String::as_str),
+            (Role::Jump, _) => self.jump_password.as_deref().map(String::as_str),
+            (_, CredentialKind::KeyPassphrase) => self.key_passphrase.as_deref().map(String::as_str),
+            (_, CredentialKind::ProxyPassword) => self.proxy_password.as_deref().map(String::as_str),
+            (_, CredentialKind::Password) => self.password.as_deref().map(String::as_str),
+        }
+    }
+
+    /// 清除指定槽位的秘密（保留非秘密来源元数据，供失败恢复定位/更新库）。
+    pub fn clear_slot(&mut self, role: Role, kind: CredentialKind) {
+        match (role, kind) {
+            (Role::Jump, CredentialKind::KeyPassphrase) => self.jump_key_passphrase = None,
+            (Role::Jump, _) => self.jump_password = None,
+            (_, CredentialKind::KeyPassphrase) => self.key_passphrase = None,
+            (_, CredentialKind::ProxyPassword) => self.proxy_password = None,
+            (_, CredentialKind::Password) => self.password = None,
+        }
+    }
+
+    /// 清除某一跳的全部已缓存秘密，避免旧错误密码残留。
+    pub fn clear_hop(&mut self, role: Role) {
+        match role {
+            Role::Jump => {
+                self.jump_password = None;
+                self.jump_key_passphrase = None;
+            }
+            Role::Target | Role::Proxy => {
+                self.password = None;
+                self.key_passphrase = None;
+            }
+        }
     }
 }
 
@@ -136,6 +238,12 @@ pub struct SessionRecord {
     pub host_key_trust_reconnected: bool,
     /// R7：自动锁定清空会话凭据后置位（重连需要重新提示凭据）。
     pub creds_cleared_by_lock: bool,
+    /// 最近一次认证请求所属槽位（非秘密；认证失败时用于定位目标/跳板机）。
+    pub last_credential_slot: Option<CredentialSlot>,
+    /// 最近一次失败是否为认证拒绝及被拒类型（仅非秘密元数据）。
+    pub auth_failure_kind: Option<AuthRejectKind>,
+    /// 最近一次认证失败所属槽位。
+    pub auth_failure_slot: Option<CredentialSlot>,
 }
 
 impl std::fmt::Debug for SessionRecord {
@@ -180,6 +288,9 @@ impl SessionRecord {
             reload_sftp_after_reconnect: false,
             host_key_trust_reconnected: false,
             creds_cleared_by_lock: false,
+            last_credential_slot: None,
+            auth_failure_kind: None,
+            auth_failure_slot: None,
         }
     }
 
@@ -223,6 +334,8 @@ impl SessionRecord {
         self.user_closed = false;
         self.cancel = None;
         self.connect_cancel = None;
+        self.auth_failure_kind = None;
+        self.auth_failure_slot = None;
     }
 
     /// 进入重连状态。
@@ -243,6 +356,8 @@ impl SessionRecord {
         self.user_closed = false;
         self.cancel = None;
         self.connect_cancel = None;
+        self.auth_failure_kind = None;
+        self.auth_failure_slot = None;
         self.reset_term(cols, rows);
     }
 
@@ -288,6 +403,8 @@ impl SessionRecord {
         self.connect_cancel = None;
         self.auto_reconnect_attempts = 0;
         self.reload_sftp_after_reconnect = false;
+        self.auth_failure_kind = None;
+        self.auth_failure_slot = None;
         self.reset_term(cols, rows);
     }
 }
@@ -327,6 +444,7 @@ mod tests {
             jump_key_passphrase: Some(Zeroizing::new("jkp-secret".into())),
             proxy_user: Some("proxyuser".into()),
             proxy_password: Some(Zeroizing::new("proxy-secret".into())),
+            ..Default::default()
         };
         let dbg = format!("{creds:?}");
         assert!(!dbg.contains("pw-secret"));
@@ -354,5 +472,40 @@ mod tests {
         assert!(r.last_error.is_some());
         r.mark_disconnected(Some(SshFailure::Cancelled));
         assert_eq!(r.state, SessionState::Disconnected);
+    }
+
+    #[test]
+    fn creds_slots_track_sources_and_clear_only_rejected_hop() {
+        let target_slot = CredentialSlot::target("h1", "web", CredentialKind::Password);
+        let jump_slot = CredentialSlot::jump("j1", "bastion", CredentialKind::Password);
+        let mut creds = SessionCreds::default();
+        creds.set_slot_secret(Role::Target, CredentialKind::Password, Zeroizing::new("target-secret".into()));
+        creds.set_slot_secret(Role::Jump, CredentialKind::Password, Zeroizing::new("jump-secret".into()));
+        creds.set_source(CredentialSourceMeta {
+            slot: target_slot.clone(),
+            credential_id: Some("cred-t".into()),
+            credential_name: Some("T".into()),
+            manual: false,
+        });
+        creds.set_source(CredentialSourceMeta {
+            slot: jump_slot.clone(),
+            credential_id: Some("cred-j".into()),
+            credential_name: Some("J".into()),
+            manual: false,
+        });
+        assert_eq!(creds.credential_id_for(Role::Target, CredentialKind::Password), Some("cred-t"));
+        assert_eq!(creds.secret_for(Role::Target, CredentialKind::Password), Some("target-secret"));
+        assert_eq!(creds.secret_for(Role::Jump, CredentialKind::Password), Some("jump-secret"));
+        creds.clear_hop(Role::Jump);
+        assert!(creds.secret_for(Role::Jump, CredentialKind::Password).is_none());
+        assert_eq!(
+            creds.secret_for(Role::Target, CredentialKind::Password),
+            Some("target-secret"),
+            "只清被拒跳，另一跳秘密保持不变"
+        );
+        // 来源元数据不含秘密，且清除秘密后仍保留用于失败恢复更新库。
+        assert_eq!(creds.credential_id_for(Role::Jump, CredentialKind::Password), Some("cred-j"));
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("target-secret") && !dbg.contains("jump-secret"));
     }
 }

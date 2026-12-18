@@ -186,6 +186,65 @@ pub enum SshEvent {
     Disconnected { session_id: SessionId, attempt: u32, reason: SshFailure },
 }
 
+/// 认证拒绝分类（用于失败恢复；不包含任何秘密）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejectKind {
+    Password,
+    KeyPassphrase,
+    PublicKey,
+}
+
+impl AuthRejectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthRejectKind::Password => "密码",
+            AuthRejectKind::KeyPassphrase => "私钥口令",
+            AuthRejectKind::PublicKey => "公钥",
+        }
+    }
+
+    /// 公钥被拒时不提供“纯重输口令”，只能更换凭证或检查私钥路径。
+    pub fn can_reenter_secret(self) -> bool {
+        !matches!(self, AuthRejectKind::PublicKey)
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            AuthRejectKind::Password => "密码被拒",
+            AuthRejectKind::KeyPassphrase => "私钥口令被拒",
+            AuthRejectKind::PublicKey => "公钥被拒",
+        }
+    }
+}
+
+impl SshFailure {
+    /// 把认证拒绝消息归类为密码/口令/公钥被拒（非认证失败返回 None）。
+    pub fn auth_reject_kind(&self) -> Option<AuthRejectKind> {
+        let SshFailure::Auth(msg) = self else { return None };
+        if msg.contains("私钥口令被拒") || msg.contains("口令被拒") || msg.contains("passphrase") {
+            Some(AuthRejectKind::KeyPassphrase)
+        } else if msg.contains("公钥被拒") || msg.contains("密钥被") || msg.contains("私钥认证失败") {
+            Some(AuthRejectKind::PublicKey)
+        } else if msg.contains("密码被拒") || msg.contains("密码被") {
+            Some(AuthRejectKind::Password)
+        } else {
+            None
+        }
+    }
+
+    /// 从认证拒绝消息识别是目标主机还是跳板机（消息由连接核心按角色生成）。
+    pub fn auth_reject_role(&self) -> Option<Role> {
+        let SshFailure::Auth(msg) = self else { return None };
+        if msg.starts_with("跳板机") {
+            Some(Role::Jump)
+        } else if msg.starts_with("目标主机") {
+            Some(Role::Target)
+        } else {
+            None
+        }
+    }
+}
+
 /// 凭据请求类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialKind {
@@ -1249,6 +1308,7 @@ where
     // 2) 认证：先尝试公钥，再尝试密码；凭据通过事件队列请求，不设硬超时。
     let mut password = ctx.password.clone();
     let mut key_passphrase = ctx.key_passphrase.clone();
+    let mut auth_username = host.username.clone();
     let mut authenticated = false;
     let mut auth_error: Option<SshFailure> = None;
 
@@ -1262,6 +1322,9 @@ where
                         .await?;
                 match answer {
                     Some(answer) if !answer.secret.is_empty() => {
+                        if let Some(user) = answer.username.filter(|u| !u.trim().is_empty()) {
+                            auth_username = user;
+                        }
                         key_passphrase = Some(answer.secret);
                         key_result = load_secret_key(&path, key_passphrase.as_ref().map(|s| s.as_str()));
                     }
@@ -1273,20 +1336,24 @@ where
                     let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
                     match handle
                         .authenticate_publickey(
-                            host.username.clone(),
+                            auth_username.clone(),
                             PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                         )
                         .await
                     {
                         Ok(auth) => authenticated = auth.success(),
                         Err(e) => {
-                            auth_error = Some(SshFailure::Auth(format!("公钥认证失败: {e}")));
+                            auth_error = Some(SshFailure::Auth(format!("{}公钥被拒: {e}", ctx.role)));
                         }
                     }
                 }
                 Err(e) => {
                     if host.auth == AuthKind::Key {
-                        let msg = format!("无法读取私钥 {}: {e}", path.display());
+                        let msg = if key_passphrase.is_some() {
+                            format!("{}私钥口令被拒：无法用该口令读取私钥 {}: {e}", ctx.role, path.display())
+                        } else {
+                            format!("{}公钥被拒：无法读取私钥 {}: {e}", ctx.role, path.display())
+                        };
                         if auth_error.is_none() {
                             auth_error = Some(SshFailure::Auth(msg));
                         }
@@ -1299,13 +1366,12 @@ where
         }
     }
 
-    let mut auth_username = host.username.clone();
     if !authenticated {
         if host.auth == AuthKind::Key && password.is_none() {
             return Err(match auth_error {
                 Some(err) => err,
                 None => {
-                    SshFailure::Auth(format!("私钥认证失败：{}@{} 拒绝了该密钥", host.username, host.host))
+                    SshFailure::Auth(format!("{}公钥被拒：{}@{} 拒绝了该密钥", ctx.role, host.username, host.host))
                 }
             });
         }
@@ -1327,9 +1393,12 @@ where
         let auth = handle
             .authenticate_password(auth_username.clone(), pw)
             .await
-            .map_err(|e| SshFailure::Auth(format!("密码认证失败: {e}")))?;
+            .map_err(|e| SshFailure::Auth(format!("{}密码被拒: {e}", ctx.role)))?;
         if !auth.success() {
-            return Err(SshFailure::Auth(format!("用户 {} 的密码/密钥被 {} 拒绝", auth_username, host.host)));
+            return Err(SshFailure::Auth(format!(
+                "{}密码被拒：用户 {} 的密码被 {} 拒绝",
+                ctx.role, auth_username, host.host
+            )));
         }
     }
 
@@ -2113,5 +2182,26 @@ mod tests {
                 other => panic!("应发送映射后的 Disconnected：{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn auth_rejection_classification_covers_target_jump_password_passphrase_key() {
+        let pw = SshFailure::Auth("目标主机密码被拒：用户 root 被 host 拒绝".into());
+        assert_eq!(pw.auth_reject_kind(), Some(AuthRejectKind::Password));
+        assert_eq!(pw.auth_reject_role(), Some(Role::Target));
+        assert!(pw.auth_reject_kind().unwrap().can_reenter_secret());
+
+        let kp = SshFailure::Auth("跳板机私钥口令被拒：无法用该口令读取私钥".into());
+        assert_eq!(kp.auth_reject_kind(), Some(AuthRejectKind::KeyPassphrase));
+        assert_eq!(kp.auth_reject_role(), Some(Role::Jump));
+        assert!(kp.auth_reject_kind().unwrap().can_reenter_secret());
+
+        let key = SshFailure::Auth("目标主机公钥被拒：root@host 拒绝了该密钥".into());
+        assert_eq!(key.auth_reject_kind(), Some(AuthRejectKind::PublicKey));
+        assert!(!key.auth_reject_kind().unwrap().can_reenter_secret());
+        assert!(key.to_string().contains("认证失败"));
+
+        assert_eq!(SshFailure::ConnectionClosed.auth_reject_kind(), None);
+        assert_eq!(SshFailure::Proxy("407".into()).auth_reject_kind(), None);
     }
 }

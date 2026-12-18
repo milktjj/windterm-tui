@@ -1718,4 +1718,31 @@ mod tests {
         std::env::remove_var("WTUI_PROXY_USER");
         std::env::remove_var("WTUI_PROXY_PASSWORD");
     }
+
+    #[test]
+    fn prepare_hop_multi_pair_never_picks_random_and_accepts_unique_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vpath, "master").unwrap();
+        vault.set("c1", crate::vault::Credential::with_password("一", "u1", "p1"));
+        vault.set("c2", crate::vault::Credential::with_password("二", "u2", "p2"));
+        vault.set("c3", crate::vault::Credential::named("无密", "u3"));
+        vault.save().unwrap();
+        let vault = Vault::open(&vpath, "master").unwrap();
+
+        let mut h = HostConfig::new("h", "alpha", "127.0.0.1");
+        h.username = "fallback".into();
+        h.auth = AuthKind::Password;
+        h.credential_refs = vec!["c1".into(), "c2".into()];
+        let err = prepare_hop(&h, Some(&vault), None).unwrap_err();
+        assert_eq!(err.code, EXIT_LOCAL_ERROR);
+        assert!(err.message.contains("多个有效配对凭证"), "{}", err.message);
+        assert!(!err.message.contains("p1") && !err.message.contains("p2"));
+
+        // 仅一个配对凭证含所需密码时可唯一确定并使用它。
+        h.credential_refs = vec!["c3".into(), "c1".into()];
+        let prepared = prepare_hop(&h, Some(&vault), None).unwrap();
+        assert_eq!(prepared.host.username, "u1");
+        assert_eq!(prepared.password.as_ref().map(|p| p.as_str()), Some("p1"));
+    }
 }

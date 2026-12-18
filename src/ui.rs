@@ -478,6 +478,20 @@ fn placeholder_lines(rec: &SessionRecord) -> Option<Vec<Line<'static>>> {
             if let Some(err) = &rec.last_error {
                 lines.push(Line::from(Span::styled(err.to_string(), Style::default().fg(Color::Red))));
             }
+            if let Some(kind) = rec.auth_failure_kind {
+                let recovery = match kind {
+                    crate::ssh::AuthRejectKind::Password => "按 p 重新输入密码 / 更换凭证",
+                    crate::ssh::AuthRejectKind::KeyPassphrase => "按 p 重新输入私钥口令 / 更换凭证",
+                    crate::ssh::AuthRejectKind::PublicKey => "按 p 更换凭证（公钥被拒，请检查私钥路径）",
+                };
+                lines.push(Line::from(Span::styled(recovery, Style::default().fg(Color::Yellow))));
+                if kind == crate::ssh::AuthRejectKind::PublicKey {
+                    lines.push(Line::from(Span::styled(
+                        "公钥被拒不提供纯重输口令项，可换用含密码/口令的配对凭证",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
             lines.push(Line::from(Span::styled("按 R 重试", Style::default().fg(Color::Yellow))));
             Some(lines)
         }
@@ -1024,6 +1038,63 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             (format!(" {} [{}] ", c.title, win.position_label(c.selected)), lines)
         }
+        Modal::AuthRecovery(m) => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!("认证失败：{}", m.slot.host_label),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!("被拒类型：{}", m.kind.label())),
+                Line::from(""),
+            ];
+            if !m.kind.can_reenter_secret() {
+                lines.push(Line::from(Span::styled(
+                    "公钥被拒：不提供纯重输口令项；请检查私钥路径，或通过“更换凭证”换用含密码/口令的配对凭证。",
+                    Style::default().fg(Color::Yellow),
+                )));
+                lines.push(Line::from(""));
+            }
+            for (i, opt) in m.options().iter().enumerate() {
+                let marker = if i == m.selected { "▶ " } else { "  " };
+                lines.push(Line::from(format!("{marker}{opt}")));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 确认  Esc/n 取消（不重连）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 认证失败恢复 ".to_string(), lines)
+        }
+        Modal::LoginCredentialChooser(c) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let item = &c.items[i];
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                let mut marks = String::new();
+                if item.has_password {
+                    marks.push_str(" [密码]");
+                }
+                if item.has_key_passphrase {
+                    marks.push_str(" [口令]");
+                }
+                if item.current {
+                    marks.push_str(" [当前]");
+                }
+                lines.push(Line::from(format!("{marker}{}{marks}", item.label)));
+            }
+            if c.items.is_empty() {
+                lines.push(Line::from("（没有可用凭证）"));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择  Enter 或单击行确认  Esc 取消（不会创建空会话）",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (format!(" {} [{}] ", c.title, win.position_label(c.selected)), lines)
+        }
         Modal::HostEditor(h) => {
             let mut lines = Vec::new();
             for (i, name) in crate::app::HOST_FIELDS.iter().enumerate() {
@@ -1065,9 +1136,23 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 let row = &m.entries[i];
                 let marker = if i == m.selected { "▶ " } else { "  " };
                 let username =
-                    if row.username.trim().is_empty() { "（无）" } else { row.username.as_str() };
-                let pwd = if row.has_password { "已存***" } else { "未存" };
-                let kp = if row.has_key_passphrase { " 口令:已存***" } else { "" };
+                    if row.username.trim().is_empty() { "未设用户名" } else { row.username.as_str() };
+                let reveal = i == m.selected && m.plaintext_verified && m.plaintext_shown;
+                let cred = if reveal { app.vault.as_ref().and_then(|v| v.get(&row.id)) } else { None };
+                let pwd = if let Some(p) = cred.and_then(|c| c.password.as_deref()) {
+                    format!("明文:{p}")
+                } else if row.has_password {
+                    "已存***".to_string()
+                } else {
+                    "未存".to_string()
+                };
+                let kp = if let Some(k) = cred.and_then(|c| c.key_passphrase.as_deref()) {
+                    format!(" 口令明文:{k}")
+                } else if row.has_key_passphrase {
+                    " 口令:已存***".to_string()
+                } else {
+                    String::new()
+                };
                 let style = if i == m.selected {
                     Style::default().fg(Color::Cyan)
                 } else {
@@ -1103,16 +1188,80 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 buttons.push(("删除", ModalButton::Confirm));
                 buttons.push(("取消", ModalButton::Cancel));
             } else {
+                let plaintext_hint = if m.plaintext_verified && m.plaintext_shown {
+                    "p 隐藏密码明文"
+                } else {
+                    "p 验证主密码并查看明文"
+                };
                 lines.push(Line::from(Span::styled(
-                    "↑/↓ 选择  Enter/e 编辑  n 新建  d 删除  Esc 关闭（可点击行/按钮）",
+                    format!("↑/↓ 选择  Enter/e 编辑  n 新建  d 删除  {plaintext_hint}  Esc 关闭（可点击行/按钮）"),
                     Style::default().fg(Color::DarkGray),
                 )));
                 buttons.push(("新建", ModalButton::New));
+                buttons.push((
+                    if m.plaintext_verified && m.plaintext_shown { "隐藏密码" } else { "显示密码" },
+                    ModalButton::Toggle,
+                ));
                 buttons.push(("编辑", ModalButton::Edit));
                 buttons.push(("删除", ModalButton::Delete));
                 buttons.push(("关闭", ModalButton::Close));
             }
             (format!(" 凭证管理 [{}] ", win.position_label(m.selected)), lines)
+        }
+        Modal::PlaintextVerify(v) => {
+            let mut lines = vec![
+                Line::from("输入数据主密码以查看密码明文（即使已解锁也需重新验证）"),
+                Line::from(""),
+            ];
+            if v.verifying {
+                lines.push(Line::from(Span::styled(
+                    "验证中…",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                let masked = if v.input.is_empty() {
+                    "（空）".to_string()
+                } else {
+                    "*".repeat(v.input.chars().count())
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("主密码："),
+                    Span::styled(masked, Style::default().fg(Color::Cyan)),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &v.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                if v.verifying { "正在后台校验 Argon2id，请稍候…" } else { "Enter 验证  Esc 取消（输入以 * 掩码显示）" },
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("验证", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (" 验证主密码 ".to_string(), lines)
+        }
+        Modal::CredentialEditChooser(c) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+            for i in win.visible_range() {
+                let item = &c.items[i];
+                let marker = if i == c.selected { "▶ " } else { "  " };
+                lines.push(Line::from(format!("{marker}{}", item.label)));
+            }
+            if c.items.is_empty() {
+                lines.push(Line::from("（该主机没有有效配对凭证）"));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ 选择要编辑的配对凭证  Enter 确认  Esc 取消",
+                Style::default().fg(Color::DarkGray),
+            )));
+            buttons.push(("取消", ModalButton::Cancel));
+            (format!(" 选择要编辑的凭证（{}）[{}] ", c.host_label, win.position_label(c.selected)), lines)
         }
         Modal::CredentialEditor(e) => {
             let mut lines = Vec::new();
@@ -1153,6 +1302,45 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             buttons.push(("取消", ModalButton::Cancel));
             let title = if e.id.is_some() { " 编辑凭证 " } else { " 新建凭证 " };
             (title.to_string(), lines)
+        }
+        Modal::CredentialPair(p) => {
+            let mut lines = Vec::new();
+            let win = ScrollWindow::new(p.items.len(), MODAL_LIST_CAP, p.selected);
+            for i in win.visible_range() {
+                let item = &p.items[i];
+                let marker = if i == p.selected { "▶ " } else { "  " };
+                let check = if item.checked { "[x]" } else { "[ ]" };
+                let mut marks = String::new();
+                if item.has_password {
+                    marks.push_str(" 密");
+                }
+                if item.has_key_passphrase {
+                    marks.push_str(" 令");
+                }
+                if !item.valid {
+                    marks.push_str(" 已失效");
+                }
+                lines.push(Line::from(format!("{marker}{check} {}{marks}", item.label)));
+            }
+            if p.items.is_empty() {
+                lines.push(Line::from("（凭据库为空，按 n 新建凭证）"));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("已选 {} 个凭证；Space/Enter 切换勾选  n 新建  c 清空  Ctrl+S 确定  Esc 取消", p.checked_ids().len()),
+                Style::default().fg(Color::DarkGray),
+            )));
+            if let Some(err) = &p.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            buttons.push(("新建凭证", ModalButton::New));
+            buttons.push(("清空配对", ModalButton::Clear));
+            buttons.push(("确定", ModalButton::Confirm));
+            buttons.push(("取消", ModalButton::Cancel));
+            (format!(" 登录凭证配对 [{}] ", win.position_label(p.selected)), lines)
         }
         Modal::CredentialChooser(c) => {
             let mut lines = Vec::new();
@@ -1730,10 +1918,12 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
         Modal::Confirm(c) => {
             buttons.push(("确定", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
-            (
-                " 确认 ".to_string(),
-                vec![Line::from(c.message.clone()), Line::from(""), Line::from("Enter/y 确认   Esc/n 取消")],
-            )
+            let hint = if matches!(c.action, crate::app::ConfirmAction::UpdateVaultPassword { .. }) {
+                "y 更新凭据库并重连   n/Esc/Enter 不更新（默认 N）并重连"
+            } else {
+                "Enter/y 确认   Esc/n 取消"
+            };
+            (" 确认 ".to_string(), vec![Line::from(c.message.clone()), Line::from(""), Line::from(hint)])
         }
         Modal::TextInput(t) => {
             buttons.push(("确定", ModalButton::Confirm));
@@ -1741,6 +1931,8 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             let secret = matches!(
                 t.target,
                 crate::app::TextTarget::ManualPassword { .. }
+                    | crate::app::TextTarget::PreConnectSecret { .. }
+                    | crate::app::TextTarget::AuthFailureSecret { .. }
                     | crate::app::TextTarget::SetHostKeyPassphrase { .. }
             );
             let shown = if t.input.is_empty() {
@@ -1750,14 +1942,18 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             } else {
                 t.input.clone()
             };
-            (
-                format!(" {} ", t.title),
-                vec![
-                    Line::from(t.hint.clone()),
-                    Line::from(""),
-                    Line::from(Span::styled(shown, Style::default().fg(Color::Yellow))),
-                ],
-            )
+            let mut lines = vec![
+                Line::from(t.hint.clone()),
+                Line::from(""),
+                Line::from(Span::styled(shown, Style::default().fg(Color::Yellow))),
+            ];
+            if let Some(err) = &t.error {
+                lines.push(Line::from(Span::styled(
+                    format!("错误：{err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            (format!(" {} ", t.title), lines)
         }
         Modal::Help => {
             buttons.push(("关闭", ModalButton::Close));
@@ -1830,6 +2026,25 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             frame.render_widget(Paragraph::new(content_lines).wrap(Wrap { trim: false }), content_area);
         }
         match modal {
+            Modal::AuthRecovery(m) => {
+                // 选项位于标题/失败信息/空行（公钥被拒时另有提示两行）之后。
+                let start = if m.kind.can_reenter_secret() { 3 } else { 5 };
+                for i in 0..m.options().len() {
+                    let y = inner.y + start as u16 + i as u16;
+                    if y < inner.y + content_height {
+                        rows.push((Rect::new(inner.x, y, inner.width, 1), i));
+                    }
+                }
+            }
+            Modal::LoginCredentialChooser(c) => {
+                let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
             Modal::Credentials(c) => {
                 let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
                 for (row_i, i) in win.visible_range().enumerate() {
@@ -1862,6 +2077,24 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                         break;
                     }
                     rows.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::CredentialEditChooser(c) => {
+                let win = ScrollWindow::new(c.items.len(), MODAL_LIST_CAP, c.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
+                }
+            }
+            Modal::CredentialPair(p) => {
+                let win = ScrollWindow::new(p.items.len(), MODAL_LIST_CAP, p.selected);
+                for (row_i, i) in win.visible_range().enumerate() {
+                    if row_i as u16 >= content_height {
+                        break;
+                    }
+                    rows.push((Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1), i));
                 }
             }
             Modal::CredentialChooser(c) => {

@@ -819,7 +819,7 @@ fn sidebar_and_editor_use_credential_username_and_name() {
     app.modal = Some(Modal::HostEditor(windterm_tui::app::HostEditorModal::for_existing(&unbound, None)));
     let buf = render(&mut app, 120, 32);
     let text = lines(&buf).join("\n");
-    assert!(text.contains("（无）"), "未绑定应显示（无）：\n{text}");
+    assert!(text.contains("（未配对）"), "未配对应显示（未配对）：\n{text}");
 }
 
 // ---- 键盘发现性：key bar / 上下文帮助 / 列表过滤 / 退出确认 ----------------

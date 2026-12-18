@@ -1077,37 +1077,40 @@ fn host_editor_credential_row_click_opens_chooser_and_mouse_selects() {
     let cred_row = row_rect(&app, 7);
     let actions = click_rect(&mut app, cred_row);
     assert!(actions.is_empty());
-    assert!(matches!(app.modal, Some(Modal::CredentialChooser(_))), "点击凭证行应打开选择列表");
+    assert!(matches!(app.modal, Some(Modal::CredentialPair(_))), "点击凭证行应打开多选配对弹窗");
     let text = lines(&render(&mut app, 100, 24)).join("\n");
-    assert!(text.contains("生产（deploy）"), "选择列表缺少凭证：\n{text}");
-    assert!(text.contains("新建凭证…"), "选择列表缺少新建：\n{text}");
-    assert!(text.contains("不使用凭证 / 手动输入"), "选择列表缺少不使用：\n{text}");
-    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 4, "2 条凭证 + 新建 + 不使用");
+    assert!(text.contains("生产（deploy）"), "配对弹窗缺少凭证：\n{text}");
+    assert!(text.contains("新建凭证"), "配对弹窗缺少新建按钮：\n{text}");
+    assert!(text.contains("清空配对"), "配对弹窗缺少清空按钮：\n{text}");
+    assert_eq!(app.layout.modal.as_ref().unwrap().rows.len(), 2, "2 条凭证行可勾选");
 
-    // 鼠标点击第一条已有凭证行：回到主机编辑器并自动填用户名 / 凭证名。
+    // 鼠标点击第一条凭证勾选，再点击“确定”回到主机编辑器并同步用户名/摘要。
     let row0 = row_rect(&app, 0);
     let actions = click_rect(&mut app, row0);
     assert!(actions.is_empty());
+    let _ = render(&mut app, 100, 24);
+    let confirm = button_rect(&app, ModalButton::Confirm);
+    click_rect(&mut app, confirm);
     match app.modal.as_ref() {
         Some(Modal::HostEditor(h)) => {
             assert_eq!(h.draft.credential_refs.as_slice(), ["cred-1"]);
             assert_eq!(h.draft.username, "deploy");
-            assert_eq!(h.credential_name.as_deref(), Some("生产"));
-            assert_eq!(h.field_value_at(7), "生产");
+            assert_eq!(h.credential_name.as_deref(), Some("生产（deploy）"));
+            assert_eq!(h.field_value_at(7), "生产（deploy）");
         }
-        other => panic!("点击凭证行应回到主机编辑器：{other:?}"),
+        other => panic!("确认配对后应回到主机编辑器：{other:?}"),
     }
 
-    // 再次打开选择列表：点击「新建凭证…」行 → 内联新建凭证编辑框。
+    // 再次打开配对弹窗：点击“新建凭证”按钮 → 内联新建凭证编辑框。
     let _ = render(&mut app, 100, 24);
     let cred_row = row_rect(&app, 7);
     click_rect(&mut app, cred_row);
     let _ = render(&mut app, 100, 24);
-    let new_row = row_rect(&app, 2); // cred-1, cred-2, 新建凭证…
-    click_rect(&mut app, new_row);
+    let new_btn = button_rect(&app, ModalButton::New);
+    click_rect(&mut app, new_btn);
     match app.modal.as_ref() {
         Some(Modal::CredentialEditor(e)) => {
-            assert!(matches!(e.return_to, windterm_tui::app::CredentialReturn::HostEditor(_)));
+            assert!(matches!(e.return_to, windterm_tui::app::CredentialReturn::HostPairing(_)));
             assert_eq!(e.username, "deploy", "内联新建预填主机当前用户名");
         }
         other => panic!("{other:?}"),

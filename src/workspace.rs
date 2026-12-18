@@ -312,7 +312,6 @@ impl Workspace {
                 }
             },
         }
-        self.panes.get_mut(&pid).expect("刚刚插入").session_id = None;
         self.focus = Some(FocusTarget::Pane(pid));
         Ok(pid)
     }
@@ -667,11 +666,9 @@ impl Workspace {
         self.remove_pane(pane)
     }
 
-    /// 把从别的工作区取出的窗格作为当前工作区新 Tab 插入。
+    /// 把从别的工作区取出的窗格作为当前工作区新 Tab 插入（保留 session_id）。
     pub fn adopt_pane(&mut self, pane: PaneRecord) -> Result<PaneId, String> {
-        let mut record = pane;
-        record.session_id = None;
-        self.insert_tab(record)
+        self.insert_tab(pane)
     }
 
     /// 校验树不变式（测试与恢复加载使用）。

@@ -704,6 +704,7 @@ fn credential_manager_long_list_scrolls_and_mouse_maps_original_rows() {
         selected: 0,
         error: None,
         delete_target: None,
+        ..Default::default()
     }));
     let rendered = text(&mut app, 110, 30);
     assert!(rendered.contains("凭证管理 [1/25]"), "{rendered}");

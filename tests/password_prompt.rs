@@ -140,9 +140,9 @@ async fn shell_password_prompt_pops_up_once_and_sends_correct_password() {
     match &app.modal {
         Some(Modal::Credentials(c)) => {
             assert!(!c.items.is_empty(), "凭据列表为空");
-            assert_eq!(c.items[0].label, "root@test（root）", "绑定凭证应置顶并显示 名称（用户名）");
-            assert_eq!(c.selected, 0, "绑定凭证应默认选中");
-            assert_eq!(c.items[1].label, "其他（other）");
+            assert_eq!(c.items[0].label, "root@test（root）", "配对凭证应置顶并显示 名称（用户名）");
+            assert_eq!(c.selected, 0, "配对凭证应默认选中（仍需用户确认）");
+            assert!(!c.items.iter().any(|i| i.label == "其他（other）"), "shell 提示只过滤配对凭证");
             assert_eq!(c.items.last().unwrap().label, "手动输入密码…");
         }
         other => panic!("期望凭据选择弹窗，实际：{other:?}"),
@@ -374,7 +374,7 @@ async fn legacy_host_id_credential_still_authenticates_with_host_username() {
     let (item, pick_target) = match app.modal.take() {
         Some(Modal::Credentials(c)) => {
             assert_eq!(c.selected, 0);
-            assert_eq!(c.items[0].label, "legacy@oldhost", "旧条目没有 username 时只显示名称");
+            assert_eq!(c.items[0].label, "legacy@oldhost（未设用户名）", "旧条目无用户名应统一显示未设用户名");
             (c.items[0].clone(), c.target)
         }
         other => panic!("{other:?}"),

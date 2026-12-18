@@ -34,7 +34,8 @@ use crate::session::{SessionId, SessionRecord, SessionState};
 use crate::sftp::{SftpEntry, SftpResult, SftpSession};
 use crate::snippet::Snippet;
 use crate::ssh::{
-    CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, ProxyConnect, Role, SshFailure,
+    AuthRejectKind, CredentialAnswer, CredentialKind, CredentialRequest, HostKeyAcceptVerdict, ProxyConnect,
+    Role, SshFailure,
 };
 use crate::transfer::{
     BatchOverwrite, FilePlan, ProgressCallback, TempLocation, TempTracker, TransferDirection, TransferJob,
@@ -52,6 +53,8 @@ pub enum ModalButton {
     Cancel,
     /// 关闭（帮助 / 消息弹窗）。
     Close,
+    /// 清空/取消全部（多选配对弹窗）。
+    Clear,
     /// 凭证管理：新建。
     New,
     /// 凭证管理：编辑。
@@ -385,6 +388,53 @@ pub enum CredentialSource {
     Manual,
 }
 
+/// 连接流程目标：新会话或认证失败后的同会话重试。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionOrigin {
+    New { host_id: String },
+    RetrySession { session_id: SessionId },
+    /// 认证失败后的“更换凭证/手动输入”，只作用于指定槽位。
+    Recovery { session_id: SessionId, slot: crate::session::CredentialSlot },
+}
+
+impl ConnectionOrigin {
+    pub fn host_id<'a>(&'a self, sessions: &'a [SessionRecord]) -> Option<&'a str> {
+        match self {
+            ConnectionOrigin::New { host_id } => Some(host_id),
+            ConnectionOrigin::RetrySession { session_id } => {
+                sessions.iter().find(|r| r.id == *session_id).map(|r| r.host_id.as_str())
+            }
+            ConnectionOrigin::Recovery { session_id: _, slot } => {
+                let _ = sessions;
+                Some(slot.host_id.as_str())
+            }
+        }
+    }
+}
+
+/// 登录凭据选择弹窗条目（非秘密元数据 + 可用性标记）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCredentialItem {
+    /// `None` 表示手动输入。
+    pub credential_id: Option<String>,
+    pub label: String,
+    pub has_password: bool,
+    pub has_key_passphrase: bool,
+    pub current: bool,
+}
+
+/// 连接前/更换凭证弹窗（只列配对凭证；未配对时列全部 + 手动）。
+#[derive(Debug, Clone)]
+pub struct LoginCredentialChooserModal {
+    pub origin: ConnectionOrigin,
+    pub host_id: String,
+    pub host_label: String,
+    pub title: String,
+    pub items: Vec<LoginCredentialItem>,
+    pub selected: usize,
+    pub include_manual: bool,
+}
+
 /// 凭据列表项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialItem {
@@ -570,6 +620,35 @@ pub struct CredentialManagerModal {
     pub error: Option<String>,
     /// 非空表示正在等待删除确认的凭证 id。
     pub delete_target: Option<String>,
+    /// 本次打开管理弹窗后是否已重新验证主密码。
+    pub plaintext_verified: bool,
+    /// 是否正在显示选中凭证的明文（仅临时渲染状态）。
+    pub plaintext_shown: bool,
+    /// 60 秒无键鼠事件的自动隐藏截止时间。
+    pub plaintext_until: Option<Instant>,
+}
+
+impl Default for CredentialManagerModal {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            selected: 0,
+            error: None,
+            delete_target: None,
+            plaintext_verified: false,
+            plaintext_shown: false,
+            plaintext_until: None,
+        }
+    }
+}
+
+/// 查看密码明文前的主密码验证弹窗（输入始终掩码，验证在后台线程）。
+#[derive(Debug)]
+pub struct PlaintextVerifyModal {
+    pub target_id: String,
+    pub input: Zeroizing<String>,
+    pub verifying: bool,
+    pub error: Option<String>,
 }
 
 /// 凭证编辑框保存/取消后返回的位置。
@@ -579,6 +658,8 @@ pub enum CredentialReturn {
     Manager,
     /// 返回主机编辑器（内联新建凭证时），并自动绑定。
     HostEditor(Box<HostEditorModal>),
+    /// 返回主机编辑器的多选配对弹窗（内联新建凭证并配对）。
+    HostPairing(Box<CredentialPairModal>),
     /// 侧栏 p / 菜单「设置登录密码」：保存后绑定到该主机并同步配置。
     HostPassword { host_id: String },
     /// 直接关闭（例如编辑后无需返回列表）。
@@ -692,6 +773,43 @@ pub struct CredentialChooserItem {
     pub choice: CredentialChoice,
 }
 
+/// 登录凭证多选配对条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingItem {
+    pub id: String,
+    pub label: String,
+    pub checked: bool,
+    pub valid: bool,
+    pub has_password: bool,
+    pub has_key_passphrase: bool,
+}
+
+/// 主机编辑器“登录凭证（可多选）”配对弹窗。
+#[derive(Debug, Clone)]
+pub struct CredentialPairModal {
+    pub host_editor: Box<HostEditorModal>,
+    pub items: Vec<PairingItem>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl CredentialPairModal {
+    pub fn checked_ids(&self) -> Vec<String> {
+        self.items.iter().filter(|i| i.checked).map(|i| i.id.clone()).collect()
+    }
+
+    pub fn summary(&self) -> String {
+        let labels: Vec<&str> =
+            self.items.iter().filter(|i| i.checked).map(|i| i.label.as_str()).collect();
+        match labels.len() {
+            0 => "（未配对）".to_string(),
+            1 => labels[0].to_string(),
+            2 => format!("{}、{}", labels[0], labels[1]),
+            n => format!("{}、{} 等 {n} 个", labels[0], labels[1]),
+        }
+    }
+}
+
 /// 主机编辑器打开凭证选择列表时的模态框（保留主机编辑器现场）。
 #[derive(Debug, Clone)]
 pub struct CredentialChooserModal {
@@ -700,6 +818,15 @@ pub struct CredentialChooserModal {
     pub selected: usize,
     /// 是否用于选择代理认证凭证（写入 draft.proxy_auth_ref 而非登录配对）。
     pub proxy_mode: bool,
+}
+
+/// 侧栏 `p`：多配对主机选择要编辑的登录凭证。
+#[derive(Debug, Clone)]
+pub struct CredentialEditChooserModal {
+    pub host_id: String,
+    pub host_label: String,
+    pub items: Vec<CredentialItem>,
+    pub selected: usize,
 }
 
 /// 主机编辑器里的跳板机选择项。
@@ -918,6 +1045,22 @@ pub enum TextTarget {
     SetHostKeyPassphrase { host_id: String },
     /// 手动输入密码（用于协议层认证）。
     ManualPassword { target: Box<CredentialTarget> },
+    /// 连接前/失败恢复的缺失秘密输入（掩码；不保存到磁盘）。
+    PreConnectSecret {
+        origin: ConnectionOrigin,
+        credential_id: Option<String>,
+        host_id: String,
+        host_label: String,
+        role: Role,
+        kind: CredentialKind,
+    },
+    /// 认证失败后重新输入密码/口令（掩码；输入为空拒绝）。
+    AuthFailureSecret {
+        session_id: SessionId,
+        slot: crate::session::CredentialSlot,
+        kind: AuthRejectKind,
+        credential_kind: CredentialKind,
+    },
     /// SFTP 新建目录。
     SftpMkdir { session: SessionId },
     /// SFTP 重命名。
@@ -955,6 +1098,11 @@ pub enum ConfirmAction {
     ConfirmExportConfig,
     /// 用户确认执行导入合并与原子提交。
     ConfirmImportConfig,
+    /// 认证失败重输密码后，是否同时更新凭据库（y/N，默认 N）。
+    UpdateVaultPassword {
+        session_id: SessionId,
+        slot: crate::session::CredentialSlot,
+    },
 }
 
 /// 确认框状态。
@@ -1138,6 +1286,25 @@ pub struct ForwardHostChooserModal {
     pub selected: usize,
 }
 
+/// 认证失败恢复菜单（p）。
+#[derive(Debug, Clone)]
+pub struct AuthRecoveryModal {
+    pub session_id: SessionId,
+    pub slot: crate::session::CredentialSlot,
+    pub kind: AuthRejectKind,
+    pub selected: usize,
+}
+
+impl AuthRecoveryModal {
+    pub fn options(&self) -> Vec<&'static str> {
+        if self.kind.can_reenter_secret() {
+            vec!["重新输入密码/口令…", "更换凭证…", "取消"]
+        } else {
+            vec!["更换凭证…", "取消"]
+        }
+    }
+}
+
 /// 模态框。
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -1145,10 +1312,15 @@ pub enum Modal {
     MasterPassword(MasterPasswordModal),
     ChangeMasterPassword(ChangeMasterPasswordModal),
     Credentials(CredentialsModal),
+    LoginCredentialChooser(LoginCredentialChooserModal),
+    AuthRecovery(AuthRecoveryModal),
     HostEditor(HostEditorModal),
     CredentialManager(CredentialManagerModal),
+    PlaintextVerify(PlaintextVerifyModal),
     CredentialEditor(CredentialEditorModal),
     CredentialChooser(CredentialChooserModal),
+    CredentialEditChooser(CredentialEditChooserModal),
+    CredentialPair(CredentialPairModal),
     JumpChooser(JumpChooserModal),
     ProxyAuth(ProxyAuthModal),
     Confirm(ConfirmModal),
@@ -1326,6 +1498,8 @@ pub enum AppEvent {
     Sftp(SftpEvent),
     /// 自动重连延迟到点（主循环处理：重新发起连接尝试）。
     ReconnectDue { session_id: SessionId, attempt: u32 },
+    /// 认证恢复确认完成（更新或不更新凭据库后重试同一会话）。
+    AuthRetryNow { session_id: SessionId },
     /// URL 打开任务完成（成功或失败原因），主循环交给 App 更新状态 / 剪贴板回退。
     UrlOpenResult { url: String, result: Result<(), String> },
 }
@@ -1852,6 +2026,12 @@ pub struct App {
     pub bell_last_shown: Option<Instant>,
     /// Ctrl+左键点击终端 URL 的按下候选（R11）；拖动后取消打开。
     pub url_press: Option<PendingUrlClick>,
+    /// 凭据管理明文验证的后台结果通道。
+    pub plaintext_verify_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// 正在验证明文的目标凭证 id。
+    pub plaintext_pending_id: Option<String>,
+    /// 认证失败重输后，等待用户 y/N 确认是否写回凭据库的临时秘密。
+    pub pending_vault_update_secret: Option<Zeroizing<String>>,
 }
 
 impl App {
@@ -1985,6 +2165,9 @@ impl App {
             bell_enabled,
             bell_last_shown: None,
             url_press: None,
+            plaintext_verify_rx: None,
+            plaintext_pending_id: None,
+            pending_vault_update_secret: None,
         };
 
         app.rebuild_visible_hosts();
@@ -2047,6 +2230,8 @@ impl App {
             return;
         };
         self.locked_vault_path = Some(vault.path().to_path_buf());
+        self.plaintext_verify_rx = None;
+        self.plaintext_pending_id = None;
         drop(vault); // Drop 中 zeroize key 与凭据明文
         for rec in &mut self.sessions {
             rec.creds = crate::session::SessionCreds::default();
@@ -2078,7 +2263,12 @@ impl App {
             | Some(Modal::ChangeMasterPassword(_))
             | Some(Modal::CredentialEditor(_))
             | Some(Modal::CredentialManager(_))
-            | Some(Modal::CredentialChooser(_)) => None,
+            | Some(Modal::PlaintextVerify(_))
+            | Some(Modal::CredentialChooser(_))
+            | Some(Modal::CredentialEditChooser(_))
+            | Some(Modal::CredentialPair(_))
+            | Some(Modal::LoginCredentialChooser(_))
+            | Some(Modal::AuthRecovery(_)) => None,
             Some(other) => Some(Box::new(other)),
         };
         self.modal = Some(Modal::Locked(LockedModal { input: String::new(), error: None, resume }));
@@ -3385,6 +3575,9 @@ impl App {
         match action {
             ConfirmAction::ConfirmExportConfig => self.pending_export = None,
             ConfirmAction::ConfirmImportConfig => self.pending_import = None,
+            ConfirmAction::UpdateVaultPassword { .. } => {
+                self.pending_vault_update_secret = None;
+            }
             _ => {}
         }
     }
@@ -3770,9 +3963,171 @@ impl App {
             entries,
             selected,
             error,
-            delete_target: None,
+            ..Default::default()
         }));
         self.force_redraw = true;
+    }
+
+    /// 当前管理弹窗选中凭证 id。
+    pub fn credential_manager_selected_id(&self) -> Option<String> {
+        match self.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => m.entries.get(m.selected).map(|r| r.id.clone()),
+            Some(Modal::PlaintextVerify(v)) => Some(v.target_id.clone()),
+            _ => None,
+        }
+    }
+
+    /// 凭证管理按 `p` / 点击“显示密码”：未验证时先弹主密码验证；已验证则切换显隐。
+    pub fn request_credential_plaintext_toggle(&mut self) {
+        if self.is_vault_locked() {
+            if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                m.error = Some("凭据库已锁定，请先解锁后再验证主密码".to_string());
+            }
+            return;
+        }
+        if self.vault.is_none() {
+            if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                m.error = Some("未启用凭据库，无法查看密码明文".to_string());
+            }
+            return;
+        }
+        let Some(target_id) = self.credential_manager_selected_id() else {
+            if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                m.error = Some("没有选中的凭证".to_string());
+            }
+            return;
+        };
+        let Some(Modal::CredentialManager(mut m)) = self.modal.take() else { return };
+        if m.plaintext_verified {
+            m.plaintext_shown = !m.plaintext_shown;
+            m.plaintext_until = if m.plaintext_shown { Some(Instant::now() + Duration::from_secs(60)) } else { None };
+            m.error = None;
+            self.modal = Some(Modal::CredentialManager(m));
+            self.force_redraw = true;
+            return;
+        }
+        self.modal = Some(Modal::CredentialManager(m));
+        self.modal = Some(Modal::PlaintextVerify(PlaintextVerifyModal {
+            target_id,
+            input: Zeroizing::new(String::new()),
+            verifying: false,
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 后台线程验证主密码（Argon2id 不阻塞 UI）。
+    pub fn start_plaintext_verification(&mut self, password: Zeroizing<String>) -> Result<(), String> {
+        if password.is_empty() {
+            return Err("请输入主密码".to_string());
+        }
+        let Some(path) = self.vault.as_ref().map(|v| v.path().to_path_buf()) else {
+            return Err("未启用凭据库，无法查看密码明文".to_string());
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = Vault::open(&path, &password).map(|_| ()).map_err(|_| "主密码错误".to_string());
+            let _ = tx.send(result);
+        });
+        self.plaintext_verify_rx = Some(rx);
+        if let Some(Modal::PlaintextVerify(v)) = self.modal.as_ref() {
+            self.plaintext_pending_id = Some(v.target_id.clone());
+        }
+        if let Some(Modal::PlaintextVerify(v)) = self.modal.as_mut() {
+            v.input = Zeroizing::new(String::new());
+            v.verifying = true;
+            v.error = None;
+        }
+        self.force_redraw = true;
+        Ok(())
+    }
+
+    /// 事件循环每帧轮询后台校验结果（非阻塞）。
+    pub fn poll_plaintext_verify(&mut self) -> bool {
+        let Some(rx) = self.plaintext_verify_rx.as_ref() else { return false };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("主密码验证失败".to_string()),
+        };
+        self.plaintext_verify_rx = None;
+        let target_id = self.plaintext_pending_id.take().or_else(|| {
+            match self.modal.as_ref() {
+                Some(Modal::PlaintextVerify(v)) => Some(v.target_id.clone()),
+                _ => None,
+            }
+        });
+        match result {
+            Ok(()) => {
+                let mut m = match self.modal.take() {
+                    Some(Modal::CredentialManager(m)) => m,
+                    _ => CredentialManagerModal::default(),
+                };
+                m.entries = self.credential_rows();
+                m.selected = target_id
+                    .as_deref()
+                    .and_then(|id| m.entries.iter().position(|r| r.id == id))
+                    .unwrap_or(0);
+                m.plaintext_verified = true;
+                m.plaintext_shown = true;
+                m.plaintext_until = Some(Instant::now() + Duration::from_secs(60));
+                m.error = None;
+                m.delete_target = None;
+                self.modal = Some(Modal::CredentialManager(m));
+                self.force_redraw = true;
+                true
+            }
+            Err(err) => {
+                if let Some(Modal::PlaintextVerify(v)) = self.modal.as_mut() {
+                    v.verifying = false;
+                    v.input = Zeroizing::new(String::new());
+                    v.error = Some(err);
+                }
+                self.force_redraw = true;
+                false
+            }
+        }
+    }
+
+    /// 管理弹窗内任意键鼠事件刷新 60 秒明文窗口。
+    pub fn touch_credential_manager_activity(&mut self) {
+        if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+            if m.plaintext_verified {
+                m.plaintext_until = Some(Instant::now() + Duration::from_secs(60));
+            }
+        }
+    }
+
+    /// 60 秒无键鼠事件后强制恢复掩码（保持管理弹窗打开）。
+    pub fn check_plaintext_timeout(&mut self, now: Instant) -> bool {
+        let expired = match self.modal.as_mut() {
+            Some(Modal::CredentialManager(m)) => {
+                m.plaintext_shown && m.plaintext_until.is_some_and(|t| now >= t)
+            }
+            _ => false,
+        };
+        if expired {
+            if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+                m.plaintext_shown = false;
+                m.plaintext_verified = false;
+                m.plaintext_until = None;
+                m.error = Some("查看密码明文已超时，已恢复掩码；再次查看需重新验证主密码".to_string());
+            }
+            self.force_redraw = true;
+        }
+        expired
+    }
+
+    /// 关闭/锁定/退出时清理明文验证状态。
+    pub fn clear_plaintext_render_state(&mut self) {
+        self.plaintext_verify_rx = None;
+        self.plaintext_pending_id = None;
+        self.force_redraw = true;
+        if let Some(Modal::CredentialManager(m)) = self.modal.as_mut() {
+            m.plaintext_verified = false;
+            m.plaintext_shown = false;
+            m.plaintext_until = None;
+        }
     }
 
     /// 打开凭证编辑框（`id = None` 为新建；`Some` 为编辑/重命名）。
@@ -3919,10 +4274,47 @@ impl App {
                 self.modal = Some(Modal::HostEditor(*h));
                 self.set_status("凭证已保存并配对到主机", StatusKind::Success);
             }
+            CredentialReturn::HostPairing(mut pair) => {
+                let saved_cred = self.vault.as_ref().and_then(|v| v.get(&saved_id)).cloned();
+                let full_label = saved_cred
+                    .as_ref()
+                    .map(|c| c.display_label())
+                    .unwrap_or_else(|| saved_name.clone());
+                let has_password = saved_cred
+                    .as_ref()
+                    .is_some_and(|c| c.password.as_deref().is_some_and(|p| !p.is_empty()));
+                let has_key_passphrase = saved_cred
+                    .as_ref()
+                    .is_some_and(|c| c.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()));
+                if let Some(item) = pair.items.iter_mut().find(|i| i.id == saved_id) {
+                    item.checked = true;
+                    item.label = full_label;
+                    item.valid = true;
+                    item.has_password = has_password;
+                    item.has_key_passphrase = has_key_passphrase;
+                } else {
+                    pair.items.push(PairingItem {
+                        id: saved_id.clone(),
+                        label: full_label,
+                        checked: true,
+                        valid: true,
+                        has_password,
+                        has_key_passphrase,
+                    });
+                }
+                pair.host_editor.credential_name = Some(pair.summary());
+                pair.error = None;
+                self.modal = Some(Modal::CredentialPair(*pair));
+                self.set_status("凭证已保存并加入配对", StatusKind::Success);
+            }
             CredentialReturn::HostPassword { host_id } => {
                 if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
-                    h.credential_refs = vec![saved_id.clone()];
-                    if !username.is_empty() {
+                    if h.credential_refs.is_empty() {
+                        h.credential_refs = vec![saved_id.clone()];
+                    } else if !h.credential_refs.iter().any(|r| r == &saved_id) {
+                        h.credential_refs.push(saved_id.clone());
+                    }
+                    if !username.is_empty() && h.credential_refs.len() == 1 {
                         h.username = username.clone();
                     }
                 }
@@ -4011,6 +4403,7 @@ impl App {
         match return_to {
             CredentialReturn::Manager => self.open_credential_manager(),
             CredentialReturn::HostEditor(h) => self.modal = Some(Modal::HostEditor(*h)),
+            CredentialReturn::HostPairing(p) => self.modal = Some(Modal::CredentialPair(*p)),
             CredentialReturn::HostPassword { .. } | CredentialReturn::Close => self.modal = None,
         }
     }
@@ -4032,39 +4425,83 @@ impl App {
             self.set_status("未启用凭据库，无法保存密码", StatusKind::Error);
             return;
         }
-        if let Some(cred_id) = host
+        let valid_pairs: Vec<(String, Credential)> = host
             .normalized_credential_refs()
             .into_iter()
-            .find(|id| self.vault.as_ref().is_some_and(|v| v.get(id).is_some()))
-        {
-            if let Some(cred) = self.vault.as_ref().and_then(|v| v.get(&cred_id)).cloned() {
-                let username = if cred.username.trim().is_empty() {
-                    host.username.clone()
-                } else {
-                    cred.username.clone()
-                };
-                self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
-                    id: Some(cred_id),
-                    name: cred.name,
-                    username,
-                    password: String::new(),
-                    key_passphrase: String::new(),
-                    clear_password: false,
-                    clear_key_passphrase: false,
-                    field: 2,
-                    editing: true,
-                    error: None,
-                    return_to: CredentialReturn::HostPassword { host_id: host_id.to_string() },
-                }));
-                self.force_redraw = true;
-                return;
-            }
+            .filter_map(|id| self.vault.as_ref().and_then(|v| v.get(&id)).cloned().map(|c| (id, c)))
+            .collect();
+        if valid_pairs.len() > 1 {
+            let items = valid_pairs
+                .iter()
+                .map(|(id, cred)| CredentialItem {
+                    id: id.clone(),
+                    label: cred.display_label(),
+                    source: CredentialSource::Vault(id.clone()),
+                })
+                .collect();
+            self.modal = Some(Modal::CredentialEditChooser(CredentialEditChooserModal {
+                host_id: host_id.to_string(),
+                host_label: host.display_name(),
+                items,
+                selected: 0,
+            }));
+            self.force_redraw = true;
+            return;
+        }
+        if let Some((cred_id, cred)) = valid_pairs.into_iter().next() {
+            let username = if cred.username.trim().is_empty() {
+                host.username.clone()
+            } else {
+                cred.username.clone()
+            };
+            self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
+                id: Some(cred_id),
+                name: cred.name,
+                username,
+                password: String::new(),
+                key_passphrase: String::new(),
+                clear_password: false,
+                clear_key_passphrase: false,
+                field: 2,
+                editing: true,
+                error: None,
+                return_to: CredentialReturn::HostPassword { host_id: host_id.to_string() },
+            }));
+            self.force_redraw = true;
+            return;
         }
         let name = if host.name.trim().is_empty() { host.host.clone() } else { host.name.clone() };
         self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
             id: None,
             name,
             username: host.username.clone(),
+            password: String::new(),
+            key_passphrase: String::new(),
+            clear_password: false,
+            clear_key_passphrase: false,
+            field: 2,
+            editing: true,
+            error: None,
+            return_to: CredentialReturn::HostPassword { host_id: host_id.to_string() },
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 多配对主机 `p` 选择后打开对应凭证编辑框（保留其它配对）。
+    pub fn open_host_password_editor_for_credential(&mut self, host_id: &str, cred_id: &str) {
+        let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            self.set_status("找不到该主机", StatusKind::Error);
+            return;
+        };
+        let Some(cred) = self.vault.as_ref().and_then(|v| v.get(cred_id)).cloned() else {
+            self.set_status("找不到该凭证", StatusKind::Error);
+            return;
+        };
+        let username = if cred.username.trim().is_empty() { host.username.clone() } else { cred.username.clone() };
+        self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
+            id: Some(cred_id.to_string()),
+            name: cred.name,
+            username,
             password: String::new(),
             key_passphrase: String::new(),
             clear_password: false,
@@ -4209,6 +4646,99 @@ impl App {
             items,
             selected,
             proxy_mode: false,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开主机编辑器的登录凭证多选配对弹窗。
+    pub fn open_credential_pairing(&mut self, mut editor: HostEditorModal) {
+        editor.editing = false;
+        editor.error = None;
+        let current = editor.draft.credential_refs.clone();
+        let mut items = Vec::new();
+        if let Some(vault) = &self.vault {
+            for (id, cred) in vault.list() {
+                let checked = current.iter().any(|r| r == &id);
+                items.push(PairingItem {
+                    label: cred.display_label(),
+                    id,
+                    checked,
+                    valid: true,
+                    has_password: cred.password.as_deref().is_some_and(|p| !p.is_empty()),
+                    has_key_passphrase: cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()),
+                });
+            }
+        }
+        // 失效引用不静默删除：保留并标注，让用户可取消勾选。
+        for id in &current {
+            if !items.iter().any(|i| &i.id == id) {
+                items.push(PairingItem {
+                    label: format!("{id}（已失效）"),
+                    id: id.clone(),
+                    checked: true,
+                    valid: false,
+                    has_password: false,
+                    has_key_passphrase: false,
+                });
+            }
+        }
+        let selected = items.iter().position(|i| i.checked).unwrap_or(0);
+        self.modal = Some(Modal::CredentialPair(CredentialPairModal {
+            host_editor: Box::new(editor),
+            items,
+            selected,
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 应用多选配对结果并返回主机编辑器。
+    pub fn finish_credential_pairing(&mut self, mut pair: CredentialPairModal, confirm: bool) {
+        if confirm {
+            let checked = pair.checked_ids();
+            pair.host_editor.draft.credential_refs = checked.clone();
+            pair.host_editor.credential_name = Some(pair.summary());
+            // 单选配对且凭证带用户名时做一个显示/兼容同步；多选时不覆盖其它凭证对应的用户名。
+            if checked.len() == 1 {
+                if let Some(user) = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.get(&checked[0]))
+                    .map(|c| c.username.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                {
+                    pair.host_editor.draft.username = user;
+                }
+            }
+        }
+        self.modal = Some(Modal::HostEditor(*pair.host_editor));
+        self.force_redraw = true;
+    }
+
+    /// 从多选配对弹窗打开内联新建凭证。
+    pub fn open_new_credential_from_pair(&mut self, mut pair: CredentialPairModal) {
+        if self.vault.is_none() {
+            pair.error = Some("未启用凭据库，无法新建凭证".to_string());
+            self.modal = Some(Modal::CredentialPair(pair));
+            return;
+        }
+        let name = {
+            let d = &pair.host_editor.draft;
+            if d.name.trim().is_empty() { d.host.trim().to_string() } else { d.name.trim().to_string() }
+        };
+        let username = pair.host_editor.draft.username.clone();
+        self.modal = Some(Modal::CredentialEditor(CredentialEditorModal {
+            id: None,
+            name,
+            username,
+            password: String::new(),
+            key_passphrase: String::new(),
+            clear_password: false,
+            clear_key_passphrase: false,
+            field: 0,
+            editing: true,
+            error: None,
+            return_to: CredentialReturn::HostPairing(Box::new(pair)),
         }));
         self.force_redraw = true;
     }
@@ -4576,6 +5106,7 @@ impl App {
     pub fn handle_mouse_at(&mut self, m: MouseEvent, now: Instant) -> Vec<Action> {
         // R7：任意鼠标输入刷新空闲自动锁定计时。
         self.touch_activity();
+        self.touch_credential_manager_activity();
         // 滚轮事件走手势合并状态机（终端 / 弹窗列表 / 侧栏 / SFTP）。
         if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             return self.handle_wheel_scroll(m, now);
@@ -4852,6 +5383,9 @@ impl App {
             Some(Modal::Credentials(c)) => move_sel(&mut c.selected, c.items.len(), delta),
             Some(Modal::CredentialManager(m)) => move_sel(&mut m.selected, m.entries.len(), delta),
             Some(Modal::CredentialChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
+            Some(Modal::CredentialPair(p)) => move_sel(&mut p.selected, p.items.len(), delta),
+            Some(Modal::CredentialEditChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
+            Some(Modal::LoginCredentialChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
             Some(Modal::JumpChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
             Some(Modal::PortForward(m)) => move_sel(&mut m.selected, self.forwards.rules.len(), delta),
             Some(Modal::ForwardHostChooser(c)) => move_sel(&mut c.selected, self.hosts.len(), delta),
@@ -4994,6 +5528,9 @@ impl App {
                 }
                 Some(ModalButton::Cancel | ModalButton::Close) => {
                     self.clear_pending_confirm(&c.action);
+                    if let ConfirmAction::UpdateVaultPassword { session_id, .. } = c.action {
+                        actions.push(Action::RetrySessionNow { session_id });
+                    }
                 }
                 Some(_) => {
                     self.modal = Some(Modal::Confirm(c));
@@ -5053,10 +5590,10 @@ impl App {
                     }
                 } else if let Some(idx) = row {
                     if idx == HOST_CREDENTIAL_FIELD {
-                        // 点击「凭证」字段：直接打开凭证选择列表。
+                        // 点击「登录凭证」字段：打开多选配对弹窗。
                         h.field = idx;
                         h.editing = false;
-                        self.open_credential_chooser(h);
+                        self.open_credential_pairing(h);
                     } else if idx == HOST_COLOR_FIELD {
                         h.field = idx;
                         h.editing = false;
@@ -5122,7 +5659,13 @@ impl App {
                                 self.modal = Some(Modal::CredentialManager(m));
                             }
                         }
-                        ModalButton::Close => {}
+                        ModalButton::Toggle => {
+                            self.modal = Some(Modal::CredentialManager(m));
+                            self.request_credential_plaintext_toggle();
+                        }
+                        ModalButton::Close => {
+                            self.clear_plaintext_render_state();
+                        }
                         _ => {
                             self.modal = Some(Modal::CredentialManager(m));
                         }
@@ -5137,6 +5680,37 @@ impl App {
                     }
                 } else {
                     self.modal = Some(Modal::CredentialManager(m));
+                }
+            }
+            Modal::PlaintextVerify(mut v) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => {
+                            if v.verifying {
+                                self.modal = Some(Modal::PlaintextVerify(v));
+                            } else {
+                                let pw = std::mem::replace(&mut v.input, Zeroizing::new(String::new()));
+                                self.modal = Some(Modal::PlaintextVerify(v));
+                                if pw.is_empty() {
+                                    if let Some(Modal::PlaintextVerify(v)) = self.modal.as_mut() {
+                                        v.error = Some("请输入主密码".to_string());
+                                    }
+                                } else if let Err(e) = self.start_plaintext_verification(pw) {
+                                    if let Some(Modal::PlaintextVerify(v)) = self.modal.as_mut() {
+                                        v.error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        ModalButton::Cancel | ModalButton::Close => {
+                            let id = self.plaintext_pending_id.take();
+                            self.plaintext_verify_rx = None;
+                            self.open_credential_manager_selected(id.as_deref());
+                        }
+                        _ => self.modal = Some(Modal::PlaintextVerify(v)),
+                    }
+                } else {
+                    self.modal = Some(Modal::PlaintextVerify(v));
                 }
             }
             Modal::CredentialEditor(mut e) => {
@@ -5170,6 +5744,85 @@ impl App {
                 } else {
                     self.modal = Some(Modal::CredentialEditor(e));
                 }
+            }
+            Modal::CredentialEditChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::CredentialEditChooser(c)),
+                    }
+                } else if let Some(idx) = row {
+                    if let Some(item) = c.items.get(idx) {
+                        let cred_id = item.id.clone();
+                        let host_id = c.host_id.clone();
+                        self.open_host_password_editor_for_credential(&host_id, &cred_id);
+                    } else {
+                        self.modal = Some(Modal::CredentialEditChooser(c));
+                    }
+                } else {
+                    self.modal = Some(Modal::CredentialEditChooser(c));
+                }
+            }
+            Modal::LoginCredentialChooser(c) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {}
+                        _ => self.modal = Some(Modal::LoginCredentialChooser(c)),
+                    }
+                } else if let Some(idx) = row {
+                    if let Some(item) = c.items.get(idx) {
+                        actions.push(Action::ConfirmLoginCredential {
+                            origin: c.origin.clone(),
+                            credential_id: item.credential_id.clone(),
+                        });
+                    } else {
+                        self.modal = Some(Modal::LoginCredentialChooser(c));
+                    }
+                } else {
+                    self.modal = Some(Modal::LoginCredentialChooser(c));
+                }
+            }
+            Modal::AuthRecovery(m) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Cancel | ModalButton::Close => {
+                            self.modal = None;
+                            self.force_redraw = true;
+                        }
+                        _ => self.modal = Some(Modal::AuthRecovery(m)),
+                    }
+                } else if let Some(idx) = row {
+                    self.activate_auth_recovery_option(m, idx);
+                } else {
+                    self.modal = Some(Modal::AuthRecovery(m));
+                }
+            }
+            Modal::CredentialPair(mut p) => {
+                if let Some(b) = button {
+                    match b {
+                        ModalButton::Confirm => self.finish_credential_pairing(p, true),
+                        ModalButton::Cancel | ModalButton::Close => self.finish_credential_pairing(p, false),
+                        ModalButton::New => self.open_new_credential_from_pair(p),
+                        ModalButton::Clear => {
+                            for item in &mut p.items {
+                                item.checked = false;
+                            }
+                            p.error = None;
+                            self.modal = Some(Modal::CredentialPair(p));
+                        }
+                        _ => self.modal = Some(Modal::CredentialPair(p)),
+                    }
+                } else if let Some(idx) = row {
+                    if let Some(item) = p.items.get_mut(idx) {
+                        item.checked = !item.checked;
+                        p.selected = idx;
+                        p.error = None;
+                    }
+                    self.modal = Some(Modal::CredentialPair(p));
+                } else {
+                    self.modal = Some(Modal::CredentialPair(p));
+                }
+                self.force_redraw = true;
             }
             Modal::CredentialChooser(c) => {
                 if let Some(b) = button {
@@ -5683,6 +6336,7 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
         // R7：任意按键输入刷新空闲自动锁定计时。
         self.touch_activity();
+        self.touch_credential_manager_activity();
         // 任意按键结束当前滚轮手势并应用累计批次（R12）。
         self.interrupt_wheel();
         if self.modal.is_some() {
@@ -5738,6 +6392,15 @@ impl App {
     ///
     /// 命令模式下带 Ctrl / Alt / Cmd 的按键会被忽略（复制/粘贴已在外层处理）。
     fn handle_command_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        if self.focus == Focus::Terminal
+            && key.code == KeyCode::Char('p')
+            && key.modifiers.is_empty()
+            && self.active_auth_failure().is_some()
+        {
+            if self.open_auth_recovery_modal() {
+                return Vec::new();
+            }
+        }
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Vec::new();
         }
@@ -6718,8 +7381,8 @@ impl App {
                                 h.draft.favorite = !h.draft.favorite;
                                 self.modal = Some(Modal::HostEditor(h));
                             } else if h.field == HOST_CREDENTIAL_FIELD {
-                                // 凭证字段：打开多选配对弹窗（阶段 F 完整实现）。
-                                self.open_credential_chooser(h);
+                                // 凭证字段：打开多选配对弹窗。
+                                self.open_credential_pairing(h);
                             } else if h.field == HOST_COLOR_FIELD {
                                 HostEditorModal::cycle_host_draft_color(&mut h.draft);
                                 self.modal = Some(Modal::HostEditor(h));
@@ -6759,6 +7422,52 @@ impl App {
                     }
                 }
             }
+            Modal::PlaintextVerify(mut v) => {
+                if v.verifying {
+                    if key.code == KeyCode::Esc {
+                        let id = self.plaintext_pending_id.take();
+                        self.plaintext_verify_rx = None;
+                        self.open_credential_manager_selected(id.as_deref());
+                    } else {
+                        self.modal = Some(Modal::PlaintextVerify(v));
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            let id = self.plaintext_pending_id.take();
+                            self.plaintext_verify_rx = None;
+                            self.open_credential_manager_selected(id.as_deref());
+                        }
+                        KeyCode::Enter => {
+                            let pw = std::mem::replace(&mut v.input, Zeroizing::new(String::new()));
+                            if pw.is_empty() {
+                                v.error = Some("请输入主密码".to_string());
+                                self.modal = Some(Modal::PlaintextVerify(v));
+                            } else {
+                                self.modal = Some(Modal::PlaintextVerify(v));
+                                if let Err(e) = self.start_plaintext_verification(pw) {
+                                    if let Some(Modal::PlaintextVerify(v)) = self.modal.as_mut() {
+                                        v.error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            v.input.pop();
+                            v.error = None;
+                            self.modal = Some(Modal::PlaintextVerify(v));
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                        {
+                            v.input.push(c);
+                            v.error = None;
+                            self.modal = Some(Modal::PlaintextVerify(v));
+                        }
+                        _ => self.modal = Some(Modal::PlaintextVerify(v)),
+                    }
+                }
+            }
             Modal::CredentialManager(mut m) => {
                 if m.delete_target.is_some() {
                     match key.code {
@@ -6778,7 +7487,13 @@ impl App {
                     }
                 } else {
                     match key.code {
-                        KeyCode::Esc => {}
+                        KeyCode::Esc => {
+                            self.clear_plaintext_render_state();
+                        }
+                        KeyCode::Char('p') => {
+                            self.modal = Some(Modal::CredentialManager(m));
+                            self.request_credential_plaintext_toggle();
+                        }
                         KeyCode::Up | KeyCode::Char('k') => {
                             m.selected = m.selected.saturating_sub(1);
                             m.error = None;
@@ -6911,6 +7626,112 @@ impl App {
                             self.modal = Some(Modal::CredentialEditor(e));
                         }
                     }
+                }
+            }
+            Modal::LoginCredentialChooser(mut c) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::LoginCredentialChooser(c));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if c.selected + 1 < c.items.len() {
+                        c.selected += 1;
+                    }
+                    self.modal = Some(Modal::LoginCredentialChooser(c));
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    c.selected = 0;
+                    self.modal = Some(Modal::LoginCredentialChooser(c));
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    c.selected = c.items.len().saturating_sub(1);
+                    self.modal = Some(Modal::LoginCredentialChooser(c));
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = c.items.get(c.selected) {
+                        actions.push(Action::ConfirmLoginCredential {
+                            origin: c.origin.clone(),
+                            credential_id: item.credential_id.clone(),
+                        });
+                    } else {
+                        self.modal = Some(Modal::LoginCredentialChooser(c));
+                    }
+                }
+                _ => self.modal = Some(Modal::LoginCredentialChooser(c)),
+            },
+            Modal::CredentialEditChooser(mut c) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    c.selected = c.selected.saturating_sub(1);
+                    self.modal = Some(Modal::CredentialEditChooser(c));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if c.selected + 1 < c.items.len() {
+                        c.selected += 1;
+                    }
+                    self.modal = Some(Modal::CredentialEditChooser(c));
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = c.items.get(c.selected) {
+                        let cred_id = item.id.clone();
+                        let host_id = c.host_id.clone();
+                        self.open_host_password_editor_for_credential(&host_id, &cred_id);
+                    } else {
+                        self.modal = Some(Modal::CredentialEditChooser(c));
+                    }
+                }
+                _ => self.modal = Some(Modal::CredentialEditChooser(c)),
+            },
+            Modal::AuthRecovery(mut m) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.modal = None;
+                    self.force_redraw = true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    m.selected = m.selected.saturating_sub(1);
+                    self.modal = Some(Modal::AuthRecovery(m));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if m.selected + 1 < m.options().len() {
+                        m.selected += 1;
+                    }
+                    self.modal = Some(Modal::AuthRecovery(m));
+                }
+                KeyCode::Enter => { let idx = m.selected; self.activate_auth_recovery_option(m, idx); }
+                _ => self.modal = Some(Modal::AuthRecovery(m)),
+            },
+            Modal::CredentialPair(mut p) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Esc => self.finish_credential_pairing(p, false),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        p.selected = p.selected.saturating_sub(1);
+                        self.modal = Some(Modal::CredentialPair(p));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if p.selected + 1 < p.items.len() {
+                            p.selected += 1;
+                        }
+                        self.modal = Some(Modal::CredentialPair(p));
+                    }
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        if let Some(item) = p.items.get_mut(p.selected) {
+                            item.checked = !item.checked;
+                            p.error = None;
+                        }
+                        self.modal = Some(Modal::CredentialPair(p));
+                    }
+                    KeyCode::Char('n') if !ctrl => self.open_new_credential_from_pair(p),
+                    KeyCode::Char('c') if !ctrl => {
+                        for item in &mut p.items {
+                            item.checked = false;
+                        }
+                        p.error = None;
+                        self.modal = Some(Modal::CredentialPair(p));
+                    }
+                    KeyCode::Char('s') if ctrl => self.finish_credential_pairing(p, true),
+                    _ => self.modal = Some(Modal::CredentialPair(p)),
                 }
             }
             Modal::CredentialChooser(mut c) => match key.code {
@@ -7351,8 +8172,23 @@ impl App {
             Modal::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.clear_pending_confirm(&c.action);
+                    if let ConfirmAction::UpdateVaultPassword { session_id, .. } = c.action {
+                        actions.push(Action::RetrySessionNow { session_id });
+                    }
                 }
-                KeyCode::Enter | KeyCode::Char('y') => {
+                KeyCode::Enter => {
+                    if let ConfirmAction::UpdateVaultPassword { session_id, .. } = c.action {
+                        // 更新凭据库确认默认 N：Enter 不写库，直接按内存新密码重试。
+                        self.clear_pending_confirm(&c.action);
+                        actions.push(Action::RetrySessionNow { session_id });
+                    } else {
+                        if matches!(c.action, ConfirmAction::Quit) {
+                            self.quit = true;
+                        }
+                        actions.push(Action::ConfirmAction(c.action));
+                    }
+                }
+                KeyCode::Char('y') => {
                     if matches!(c.action, ConfirmAction::Quit) {
                         self.quit = true;
                     }
@@ -7365,7 +8201,16 @@ impl App {
             Modal::TextInput(mut t) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
-                    actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
+                    let must_nonempty = matches!(
+                        t.target,
+                        TextTarget::PreConnectSecret { .. } | TextTarget::AuthFailureSecret { .. }
+                    );
+                    if must_nonempty && t.input.trim().is_empty() {
+                        t.error = Some("请输入密码/口令".to_string());
+                        self.modal = Some(Modal::TextInput(t));
+                    } else {
+                        actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
+                    }
                 }
                 KeyCode::Backspace => {
                     t.input.pop();
@@ -7800,6 +8645,377 @@ impl App {
         items
     }
 
+    /// 主机编辑器的配对凭证字段摘要（名称（用户名））。
+    pub fn credential_summary_for_host(&self, host: &HostConfig) -> Option<String> {
+        let pairs = self.valid_paired_credentials_for_host(host);
+        let labels: Vec<String> = pairs.iter().map(|(_, c)| c.display_label()).collect();
+        match labels.len() {
+            0 => None,
+            1 => Some(labels[0].clone()),
+            2 => Some(format!("{}、{}", labels[0], labels[1])),
+            n => Some(format!("{}、{} 等 {n} 个", labels[0], labels[1])),
+        }
+    }
+
+    /// 主机有效配对凭证（存在、去重、保序）。不删除失效引用。
+    pub fn valid_paired_credentials_for_host(&self, host: &HostConfig) -> Vec<(String, Credential)> {
+        let Some(vault) = &self.vault else { return Vec::new() };
+        let mut out = Vec::new();
+        for id in host.normalized_credential_refs() {
+            if out.iter().any(|(x, _): &(String, Credential)| x == &id) {
+                continue;
+            }
+            if let Some(cred) = vault.get(&id) {
+                out.push((id, cred.clone()));
+            }
+        }
+        out
+    }
+
+    /// 本次认证缺失的秘密类型；没有缺失时返回 None。
+    pub fn missing_secret_for_host(host: &HostConfig, cred: &Credential) -> Option<CredentialKind> {
+        let has_pw = cred.password.as_deref().is_some_and(|p| !p.is_empty());
+        let has_kp = cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty());
+        match host.auth {
+            AuthKind::Password => (!has_pw).then_some(CredentialKind::Password),
+            AuthKind::Key => {
+                if has_kp {
+                    return None;
+                }
+                let Some(path) = host.private_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    return None;
+                };
+                let path = crate::ssh::expand_tilde(path);
+                match russh::keys::load_secret_key(&path, None) {
+                    Ok(_) => None,
+                    Err(_) => Some(CredentialKind::KeyPassphrase),
+                }
+            }
+            AuthKind::KeyOrPassword => {
+                if has_pw || has_kp {
+                    return None;
+                }
+                // 若私钥无需口令即可读取，则无需预输入；否则让协议层按缺失请求交互。
+                None
+            }
+        }
+    }
+
+    /// 打开登录凭证选择（连接前多配对，或失败恢复“更换凭证”）。
+    pub fn open_login_credential_chooser(
+        &mut self,
+        origin: ConnectionOrigin,
+        role: Role,
+        title: &str,
+        include_manual: bool,
+        current_id: Option<&str>,
+    ) -> bool {
+        let Some(host_id) = origin.host_id(&self.sessions).map(str::to_string) else {
+            self.set_status("找不到目标主机", StatusKind::Error);
+            return false;
+        };
+        let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            self.set_status("找不到目标主机", StatusKind::Error);
+            return false;
+        };
+        let host_label = host.display_name();
+        let pairs = self.valid_paired_credentials_for_host(&host);
+        let mut items = Vec::new();
+        if pairs.is_empty() {
+            if let Some(vault) = &self.vault {
+                for (id, cred) in vault.list() {
+                    items.push(LoginCredentialItem {
+                        current: current_id == Some(id.as_str()),
+                        label: cred.display_label(),
+                        has_password: cred.password.as_deref().is_some_and(|p| !p.is_empty()),
+                        has_key_passphrase: cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()),
+                        credential_id: Some(id),
+                    });
+                }
+            }
+        } else {
+            for (id, cred) in pairs {
+                items.push(LoginCredentialItem {
+                    current: current_id == Some(id.as_str()),
+                    label: cred.display_label(),
+                    has_password: cred.password.as_deref().is_some_and(|p| !p.is_empty()),
+                    has_key_passphrase: cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty()),
+                    credential_id: Some(id),
+                });
+            }
+        }
+        if include_manual {
+            items.push(LoginCredentialItem {
+                credential_id: None,
+                label: if role == Role::Jump { "手动输入跳板机密码…".to_string() } else { "手动输入…".to_string() },
+                has_password: false,
+                has_key_passphrase: false,
+                current: false,
+            });
+        }
+        if items.is_empty() {
+            self.set_status("没有可用凭证（请先在凭证管理中新建）", StatusKind::Error);
+            return false;
+        }
+        let selected = items.iter().position(|i| i.current).unwrap_or(0);
+        self.menu = None;
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.modal = Some(Modal::LoginCredentialChooser(LoginCredentialChooserModal {
+            origin,
+            host_id,
+            host_label,
+            title: title.to_string(),
+            items,
+            selected,
+            include_manual,
+        }));
+        self.force_redraw = true;
+        true
+    }
+
+    /// 把凭据请求定位到非秘密槽位。
+    pub fn credential_slot_for_request(&self, request: &CredentialRequest) -> crate::session::CredentialSlot {
+        let rec = self.record_by_id(request.session_id);
+        match request.role {
+            Role::Jump => {
+                let host = rec.and_then(|r| r.jump_host.as_ref());
+                crate::session::CredentialSlot::jump(
+                    host.map(|h| h.id.clone()).unwrap_or_default(),
+                    request.host_label.clone(),
+                    request.kind,
+                )
+            }
+            Role::Target | Role::Proxy => crate::session::CredentialSlot::target(
+                rec.map(|r| r.host_id.clone()).unwrap_or_default(),
+                request.host_label.clone(),
+                request.kind,
+            ),
+        }
+    }
+
+    /// 在收到答复前记录来源元数据（仅 id / 名称，不包含秘密）。
+    pub fn note_credential_source(&mut self, target: &CredentialTarget, source: &CredentialSource) {
+        let CredentialTarget::ProtocolAuth { request } = target else { return };
+        let slot = self.credential_slot_for_request(request);
+        let (credential_id, credential_name, manual) = match source {
+            CredentialSource::Vault(id) => (
+                Some(id.clone()),
+                self.vault.as_ref().and_then(|v| v.get(id)).map(|c| c.name.clone()),
+                false,
+            ),
+            CredentialSource::Manual => (None, None, true),
+        };
+        if let Some(rec) = self.record_by_id_mut(request.session_id) {
+            if rec.attempt == request.attempt {
+                rec.last_credential_slot = Some(slot.clone());
+                rec.creds.set_source(crate::session::CredentialSourceMeta {
+                    slot,
+                    credential_id,
+                    credential_name,
+                    manual,
+                });
+            }
+        }
+    }
+
+    /// 当前活动会话是否处于可恢复的认证失败状态。
+    pub fn active_auth_failure(&self) -> Option<(SessionId, crate::session::CredentialSlot, AuthRejectKind)> {
+        let rec = self.active_session()?;
+        if rec.state != SessionState::Failed {
+            return None;
+        }
+        let kind = rec.auth_failure_kind?;
+        let slot = rec.auth_failure_slot.clone().or_else(|| rec.last_credential_slot.clone()).unwrap_or_else(|| {
+            crate::session::CredentialSlot::target(
+                rec.host_id.clone(),
+                rec.host_label.clone(),
+                match kind {
+                    AuthRejectKind::Password => CredentialKind::Password,
+                    _ => CredentialKind::KeyPassphrase,
+                },
+            )
+        });
+        Some((rec.id, slot, kind))
+    }
+
+    /// 认证失败时的上下文提示（键位提示栏/状态栏使用）。
+    pub fn auth_failure_hint(&self) -> Option<String> {
+        let (_, _, kind) = self.active_auth_failure()?;
+        Some(if kind.can_reenter_secret() {
+            "p 重输密码/换凭证 · R 重试".to_string()
+        } else {
+            "p 更换凭证/检查私钥 · R 重试".to_string()
+        })
+    }
+
+    /// 按 `p` 打开认证失败恢复菜单。
+    pub fn open_auth_recovery_modal(&mut self) -> bool {
+        let Some((session_id, slot, kind)) = self.active_auth_failure() else {
+            return false;
+        };
+        self.modal = Some(Modal::AuthRecovery(AuthRecoveryModal { session_id, slot, kind, selected: 0 }));
+        self.force_redraw = true;
+        true
+    }
+
+    /// 根据槽位找到目标/跳板机配置（优先当前内存配置，回退会话快照）。
+    pub fn host_for_slot(&self, session_id: SessionId, slot: &crate::session::CredentialSlot) -> Option<HostConfig> {
+        let rec = self.record_by_id(session_id)?;
+        let live = self.hosts.iter().find(|h| h.id == slot.host_id).cloned();
+        if slot.role == Role::Jump {
+            live.or_else(|| rec.jump_host.clone())
+        } else {
+            live.or_else(|| Some(rec.host.clone()))
+        }
+    }
+
+    /// 打开认证失败后的掩码重输框。
+    pub fn open_auth_reenter_input(&mut self, session_id: SessionId, slot: crate::session::CredentialSlot, kind: AuthRejectKind) {
+        let host = self.host_for_slot(session_id, &slot);
+        let label = host.as_ref().map(|h| h.display_name()).unwrap_or_else(|| slot.host_label.clone());
+        let target_hint = host.as_ref().map(|h| h.target()).unwrap_or_default();
+        let (title, hint) = match kind {
+            AuthRejectKind::Password => (
+                format!("重新输入密码（{label}）"),
+                format!("{target_hint}；密码以 * 掩码显示，仅本次重试使用"),
+            ),
+            AuthRejectKind::KeyPassphrase => (
+                format!("重新输入私钥口令（{label}）"),
+                format!("{target_hint}；口令以 * 掩码显示，仅本次重试使用"),
+            ),
+            AuthRejectKind::PublicKey => ("更换凭证".into(), "公钥被拒，请更换凭证或检查私钥路径".into()),
+        };
+        let credential_kind = match kind {
+            AuthRejectKind::KeyPassphrase => CredentialKind::KeyPassphrase,
+            _ => CredentialKind::Password,
+        };
+        self.modal = Some(Modal::TextInput(TextInputModal {
+            title,
+            hint,
+            input: String::new(),
+            target: TextTarget::AuthFailureSecret { session_id, slot, kind, credential_kind },
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 打开认证失败后的“更换凭证”列表（按该跳配对规则）。
+    pub fn open_auth_change_credential(&mut self, session_id: SessionId, slot: crate::session::CredentialSlot) -> bool {
+        let origin = ConnectionOrigin::Recovery { session_id, slot: slot.clone() };
+        let title = format!("更换凭证（{}）", slot.host_label);
+        let current = self
+            .record_by_id(session_id)
+            .and_then(|r| r.creds.credential_id_for(slot.role, slot.kind))
+            .map(str::to_string);
+        self.open_login_credential_chooser(origin, slot.role, &title, true, current.as_deref())
+    }
+
+    /// 写入认证失败后手动重输的新秘密；返回 Some((id, name)) 表示应询问是否同步更新库。
+    pub fn set_auth_failure_secret(
+        &mut self,
+        session_id: SessionId,
+        slot: &crate::session::CredentialSlot,
+        auth_kind: AuthRejectKind,
+        secret: Zeroizing<String>,
+    ) -> Option<(String, String)> {
+        let credential_kind = match auth_kind {
+            AuthRejectKind::KeyPassphrase => CredentialKind::KeyPassphrase,
+            _ => CredentialKind::Password,
+        };
+        let (prev_source, local_secret) = {
+            let rec = self.record_by_id(session_id)?;
+            let prev = rec
+                .creds
+                .source_for(slot.role, slot.kind)
+                .or_else(|| rec.creds.source_for(slot.role, credential_kind))
+                .cloned();
+            (prev, rec.creds.secret_for(slot.role, credential_kind).map(str::to_string))
+        };
+        let _ = local_secret;
+        let rec = self.record_by_id_mut(session_id)?;
+        rec.creds.clear_hop(slot.role);
+        rec.creds.set_slot_secret(slot.role, credential_kind, secret);
+        let slot_for_meta = crate::session::CredentialSlot { kind: credential_kind, ..slot.clone() };
+        let cred_id = prev_source.as_ref().and_then(|m| m.credential_id.clone());
+        let cred_name = prev_source.as_ref().and_then(|m| m.credential_name.clone());
+        rec.creds.set_source(crate::session::CredentialSourceMeta {
+            slot: slot_for_meta,
+            credential_id: cred_id.clone(),
+            credential_name: cred_name.clone(),
+            manual: cred_id.is_none(),
+        });
+        if cred_id.is_some() && self.vault.is_some() && !self.is_vault_locked() {
+            Some((cred_id.unwrap_or_default(), cred_name.unwrap_or_else(|| "未命名凭证".to_string())))
+        } else {
+            None
+        }
+    }
+
+    /// 认证失败更新确认选择 y：只更新对应凭证的对应秘密，保留其它字段并原子保存。
+    pub fn update_vault_secret_after_auth_failure(
+        &mut self,
+        session_id: SessionId,
+        slot: &crate::session::CredentialSlot,
+    ) -> Result<(), String> {
+        let (cred_id, secret, field_kind) = {
+            let rec = self
+                .record_by_id(session_id)
+                .ok_or_else(|| "会话已关闭，无法更新凭证库".to_string())?;
+            let kind = if slot.kind == CredentialKind::KeyPassphrase
+                || rec.auth_failure_kind == Some(AuthRejectKind::KeyPassphrase)
+            {
+                CredentialKind::KeyPassphrase
+            } else {
+                CredentialKind::Password
+            };
+            let source = rec
+                .creds
+                .source_for(slot.role, kind)
+                .or_else(|| rec.creds.source_for(slot.role, slot.kind))
+                .ok_or_else(|| "找不到本次失败所用凭据来源".to_string())?;
+            let id = source
+                .credential_id
+                .clone()
+                .ok_or_else(|| "本次密码为手动输入，不写入凭据库".to_string())?;
+            let secret = rec
+                .creds
+                .secret_for(slot.role, kind)
+                .ok_or_else(|| "没有可保存的新密码".to_string())?
+                .to_string();
+            (id, secret, kind)
+        };
+        let Some(vault) = self.vault.as_mut() else {
+            return Err("凭据库未启用，无法更新".to_string());
+        };
+        let mut cred = vault.get(&cred_id).cloned().ok_or_else(|| "找不到对应凭证".to_string())?;
+        match field_kind {
+            CredentialKind::KeyPassphrase => cred.key_passphrase = Some(secret),
+            _ => cred.password = Some(secret),
+        }
+        vault.set(cred_id, cred);
+        vault.save().map_err(|e| format!("保存凭据库失败：{e}"))
+    }
+
+    /// 执行认证恢复菜单选项。
+    pub fn activate_auth_recovery_option(&mut self, m: AuthRecoveryModal, idx: usize) {
+        let options = m.options();
+        if idx >= options.len() {
+            self.modal = Some(Modal::AuthRecovery(m));
+            return;
+        }
+        let choice = options[idx];
+        if choice.starts_with("重新输入") {
+            self.open_auth_reenter_input(m.session_id, m.slot, m.kind);
+        } else if choice.starts_with("更换凭证") {
+            self.open_auth_change_credential(m.session_id, m.slot);
+        } else {
+            self.modal = None;
+            self.force_redraw = true;
+        }
+    }
+
     /// 某个凭据目标对应的凭据类型。
     pub fn credential_kind_for_target(target: &CredentialTarget) -> CredentialKind {
         match target {
@@ -7872,8 +9088,10 @@ impl App {
             request.answer(None);
             return;
         }
+        let slot = self.credential_slot_for_request(&request);
         if let Some(rec) = self.record_by_id_mut(request.session_id) {
             rec.mark_authenticating();
+            rec.last_credential_slot = Some(slot);
         }
         self.credential_queue.push_back(request);
         self.show_next_credential_request();
@@ -7907,11 +9125,71 @@ impl App {
             self.open_proxy_auth_modal(request);
             return;
         }
-        let title = if request.role == Role::Jump {
-            match request.kind {
-                CredentialKind::KeyPassphrase => format!("选择私钥口令（{}）", request.host_label),
-                _ => format!("选择密码（{}）", request.host_label),
+        // 跳板机/目标分别按自身主机的配对规则解析，互不混用。
+        let host = self.record_by_id(request.session_id).and_then(|rec| match request.role {
+            Role::Jump => rec.jump_host.clone(),
+            Role::Target => Some(rec.host.clone()),
+            Role::Proxy => None,
+        });
+        let pairs = host
+            .as_ref()
+            .map(|h| self.valid_paired_credentials_for_host(h))
+            .unwrap_or_default();
+        if pairs.len() == 1 {
+            let (cred_id, cred) = pairs[0].clone();
+            let secret = match request.kind {
+                CredentialKind::Password | CredentialKind::ProxyPassword => {
+                    cred.password.as_deref().filter(|p| !p.is_empty())
+                }
+                CredentialKind::KeyPassphrase => cred.key_passphrase.as_deref().filter(|p| !p.is_empty()),
+            };
+            if let Some(secret) = secret {
+                let slot = self.credential_slot_for_request(&request);
+                let answer = CredentialAnswer {
+                    username: (!cred.username.trim().is_empty()).then(|| cred.username.trim().to_string()),
+                    secret: Zeroizing::new(secret.to_string()),
+                };
+                if let Some(rec) = self.record_by_id_mut(request.session_id) {
+                    if rec.attempt == request.attempt {
+                        rec.last_credential_slot = Some(slot.clone());
+                        rec.creds.set_source(crate::session::CredentialSourceMeta {
+                            slot,
+                            credential_id: Some(cred_id.clone()),
+                            credential_name: Some(cred.name.clone()),
+                            manual: false,
+                        });
+                        rec.creds.set_slot_secret(request.role, request.kind, answer.secret.clone());
+                    }
+                }
+                self.set_status(
+                    format!("正在使用{}配对凭证 “{}” 登录", request.role, cred.name),
+                    StatusKind::Info,
+                );
+                request.answer(Some(answer));
+                return;
             }
+            // 恰好 1 个配对凭证但缺少所需秘密：只弹该缺失项手动输入，不列未配对凭证。
+            let label = request.host_label.clone();
+            let title = match request.kind {
+                CredentialKind::KeyPassphrase => format!("输入私钥口令（{label}）"),
+                _ => format!("输入密码（{label}）"),
+            };
+            self.modal = Some(Modal::TextInput(TextInputModal {
+                title,
+                hint: format!("配对凭证 “{}” 缺少{}；仅本次连接使用，不保存", cred.name, request.kind.label()),
+                input: String::new(),
+                target: TextTarget::ManualPassword { target: Box::new(CredentialTarget::ProtocolAuth { request }) },
+                error: None,
+            }));
+            self.force_redraw = true;
+            return;
+        }
+        let slot = self.credential_slot_for_request(&request);
+        if let Some(rec) = self.record_by_id_mut(request.session_id) {
+            rec.last_credential_slot = Some(slot);
+        }
+        let title = if request.role == Role::Jump {
+            format!("选择登录凭证（{}）", request.host_label)
         } else {
             match request.kind {
                 CredentialKind::Password => "选择密码（SSH 认证）".to_string(),
@@ -7948,23 +9226,73 @@ impl App {
             return;
         }
         let kind = Self::credential_kind_for_target(&target);
-        let mut items = self.credential_items_for_kind(kind);
-        let bound = self.bound_credential_for_target(&target);
-        let mut selected = 0;
-        if let Some(bound_id) = bound {
-            if let Some(pos) =
-                items.iter().position(|i| i.source == CredentialSource::Vault(bound_id.clone()))
-            {
-                let item = items.remove(pos);
-                items.insert(0, item);
-                selected = 0;
+        let host = match &target {
+            CredentialTarget::ProtocolAuth { request } => {
+                self.record_by_id(request.session_id).and_then(|rec| match request.role {
+                    Role::Jump => rec.jump_host.clone(),
+                    Role::Target => Some(rec.host.clone()),
+                    Role::Proxy => None,
+                })
             }
+            CredentialTarget::ShellPrompt { session } => {
+                self.record_by_id(*session).map(|rec| rec.host.clone())
+            }
+        };
+        let pairs = host
+            .as_ref()
+            .map(|h| self.valid_paired_credentials_for_host(h))
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        if pairs.is_empty() {
+            items = self.credential_items_for_kind(kind);
+            let bound = self.bound_credential_for_target(&target);
+            if let Some(bound_id) = bound {
+                if let Some(pos) =
+                    items.iter().position(|i| i.source == CredentialSource::Vault(bound_id.clone()))
+                {
+                    let item = items.remove(pos);
+                    items.insert(0, item);
+                }
+            }
+        } else {
+            // 配对主机只显示配对凭证（绝不混入未配对凭证），最后的手动项仍需显式确认。
+            for (id, cred) in &pairs {
+                let has_secret = match kind {
+                    CredentialKind::Password | CredentialKind::ProxyPassword => {
+                        cred.password.as_deref().is_some_and(|p| !p.is_empty())
+                    }
+                    CredentialKind::KeyPassphrase => {
+                        cred.key_passphrase.as_deref().is_some_and(|p| !p.is_empty())
+                    }
+                };
+                if !has_secret {
+                    continue;
+                }
+                items.push(CredentialItem {
+                    id: id.clone(),
+                    label: cred.display_label(),
+                    source: CredentialSource::Vault(id.clone()),
+                });
+            }
+            let manual_label = match kind {
+                CredentialKind::KeyPassphrase => "手动输入口令…",
+                _ => "手动输入密码…",
+            };
+            items.push(CredentialItem {
+                id: "__manual__".into(),
+                label: manual_label.into(),
+                source: CredentialSource::Manual,
+            });
         }
         self.menu = None;
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
-        self.modal =
-            Some(Modal::Credentials(CredentialsModal { title: title.to_string(), items, selected, target }));
+        self.modal = Some(Modal::Credentials(CredentialsModal {
+            title: title.to_string(),
+            items,
+            selected: 0,
+            target,
+        }));
     }
 
     /// 使用选中的凭据。
@@ -8208,6 +9536,77 @@ impl App {
                 self.set_status("连接已断开", StatusKind::Info);
             }
         } else {
+            // 认证被拒：区分密码/口令/公钥，记录槽位并清除被拒跳的旧内存秘密；强制命令模式。
+            if let Some(auth_kind) = reason.auth_reject_kind() {
+                let rejected_role = reason.auth_reject_role().unwrap_or(Role::Target);
+                let fallback_kind = match auth_kind {
+                    AuthRejectKind::KeyPassphrase | AuthRejectKind::PublicKey => CredentialKind::KeyPassphrase,
+                    AuthRejectKind::Password => CredentialKind::Password,
+                };
+                let (fallback_host_id, fallback_label) = {
+                    let rec = &self.sessions[idx];
+                    if rejected_role == Role::Jump {
+                        let j = rec.jump_host.as_ref();
+                        (
+                            j.map(|h| h.id.clone()).unwrap_or_default(),
+                            j.map(|h| h.display_name()).unwrap_or_else(|| "跳板机".to_string()),
+                        )
+                    } else {
+                        (rec.host_id.clone(), rec.host_label.clone())
+                    }
+                };
+                let slot = self.sessions[idx]
+                    .last_credential_slot
+                    .clone()
+                    .filter(|s| s.role == rejected_role)
+                    .or_else(|| {
+                        self.sessions[idx]
+                            .auth_failure_slot
+                            .clone()
+                            .filter(|s| s.role == rejected_role)
+                    })
+                    .unwrap_or_else(|| crate::session::CredentialSlot {
+                        role: rejected_role,
+                        hop_index: u8::from(rejected_role == Role::Jump),
+                        host_id: fallback_host_id,
+                        host_label: fallback_label,
+                        kind: fallback_kind,
+                    });
+                let slot = if slot.host_id.is_empty() {
+                    crate::session::CredentialSlot {
+                        host_id: if rejected_role == Role::Jump {
+                            self.sessions[idx].jump_host.as_ref().map(|j| j.id.clone()).unwrap_or_default()
+                        } else {
+                            self.sessions[idx].host_id.clone()
+                        },
+                        ..slot
+                    }
+                } else {
+                    slot
+                };
+                {
+                    let rec = &mut self.sessions[idx];
+                    rec.auth_failure_kind = Some(auth_kind);
+                    rec.auth_failure_slot = Some(slot.clone());
+                    rec.last_credential_slot = Some(slot.clone());
+                    // 只清除被拒这一跳的旧秘密（目标失败保留跳板机密，反之亦然）。
+                    rec.creds.clear_hop(slot.role);
+                    rec.mark_failed(reason.clone());
+                    rec.reload_sftp_after_reconnect = false;
+                }
+                self.mode = Mode::Command;
+                self.focus = Focus::Terminal;
+                self.set_status(
+                    format!(
+                        "认证失败（{}）：{}；按 p 重新输入/更换凭证，或按 R 重试",
+                        slot.host_label, reason
+                    ),
+                    StatusKind::Error,
+                );
+                self.drop_credential_requests_for(session_id);
+                self.force_redraw = true;
+                return None;
+            }
             // R7：主机密钥变更 → 确认框（每个 SessionId 只允许信任更新并重连一次）。
             if let SshFailure::HostKeyMismatch { role, host, port, expected, actual, name } = &reason {
                 let already = self.sessions[idx].host_key_trust_reconnected;
@@ -8221,6 +9620,8 @@ impl App {
                 };
                 {
                     let rec = &mut self.sessions[idx];
+                    rec.auth_failure_kind = None;
+                    rec.auth_failure_slot = None;
                     rec.mark_failed(reason.clone());
                     rec.reload_sftp_after_reconnect = false;
                 }
@@ -8289,6 +9690,8 @@ impl App {
                     format!("连接失败：{text}")
                 };
                 let rec = &mut self.sessions[idx];
+                rec.auth_failure_kind = None;
+                rec.auth_failure_slot = None;
                 rec.mark_failed(reason.clone());
                 rec.reload_sftp_after_reconnect = false;
                 self.set_status(status, StatusKind::Error);
@@ -9923,6 +11326,15 @@ pub enum Action {
         host_id: String,
         password: Option<String>,
     },
+    /// 连接前/失败恢复选择登录凭证（不保存秘密）。
+    ConfirmLoginCredential {
+        origin: ConnectionOrigin,
+        credential_id: Option<String>,
+    },
+    /// 认证失败后以当前内存凭据立即开始新 attempt（不更新凭据库）。
+    RetrySessionNow {
+        session_id: SessionId,
+    },
     /// 断开当前会话（保留记录与只读终端内容）。
     Disconnect,
     /// 关闭指定会话（移除记录并清理）。
@@ -11449,30 +12861,30 @@ mod tests {
         m.field = HOST_CREDENTIAL_FIELD;
         m.editing = false;
         a.modal = Some(Modal::HostEditor(m));
-        // Enter 打开凭证选择列表。
+        // Enter 打开多选配对弹窗。
         let actions = a.handle_key(key(KeyCode::Enter));
         assert!(actions.is_empty());
         match a.modal.as_ref() {
-            Some(Modal::CredentialChooser(c)) => {
-                assert_eq!(c.items.len(), 3);
+            Some(Modal::CredentialPair(c)) => {
+                assert_eq!(c.items.len(), 1);
                 assert_eq!(c.items[0].label, "生产机（deploy）");
-                assert_eq!(c.items[1].choice, CredentialChoice::New);
-                assert_eq!(c.items[2].choice, CredentialChoice::None);
+                assert!(!c.items[0].checked);
             }
-            other => panic!("应打开凭证选择列表：{other:?}"),
+            other => panic!("应打开多选配对弹窗：{other:?}"),
         }
-        // Enter 选择第一项已有凭证。
-        a.handle_key(key(KeyCode::Enter));
+        // Space 勾选，Ctrl+S 确定返回主机编辑器。
+        a.handle_key(key(KeyCode::Char(' ')));
+        a.handle_key(ctrl('s'));
         match a.modal.as_ref() {
             Some(Modal::HostEditor(h)) => {
                 assert_eq!(h.draft.credential_refs.as_slice(), [id.as_str()]);
-                assert_eq!(h.draft.username, "deploy", "选择凭证应自动同步用户名");
-                assert_eq!(h.credential_name.as_deref(), Some("生产机"));
-                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "生产机");
+                assert_eq!(h.draft.username, "deploy", "单选配对应同步用户名");
+                assert_eq!(h.credential_name.as_deref(), Some("生产机（deploy）"));
+                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "生产机（deploy）");
             }
             other => panic!("{other:?}"),
         }
-        // Ctrl+S 保存主机 → config.toml 里 credential_ref 指向该凭证。
+        // Ctrl+S 保存主机。
         let actions = a.handle_key(ctrl('s'));
         let (draft, is_new) = match actions.as_slice() {
             [Action::SaveHost { draft, is_new }] => (draft.clone(), *is_new),
@@ -11482,10 +12894,10 @@ mod tests {
         let loaded = AppConfig::load(&cfg_path).unwrap();
         assert_eq!(loaded.hosts[0].credential_refs.as_slice(), [id.as_str()]);
         assert_eq!(loaded.hosts[0].username, "deploy");
-        // 重新打开编辑显示已绑定凭证名；未绑定显示（无）。
-        let cred_name = a.host_credential(&a.hosts[0]).map(|c| c.name.clone());
+        // 重新打开编辑显示已配对摘要；未配对显示（未配对）。
+        let cred_name = a.credential_summary_for_host(&a.hosts[0]);
         let edit = HostEditorModal::for_existing(&a.hosts[0], cred_name);
-        assert_eq!(edit.field_value_at(HOST_CREDENTIAL_FIELD), "生产机");
+        assert_eq!(edit.field_value_at(HOST_CREDENTIAL_FIELD), "生产机（deploy）");
         let mut unbound = a.hosts[0].clone();
         unbound.credential_refs.clear();
         let edit2 = HostEditorModal::for_existing(&unbound, None);
@@ -11496,10 +12908,9 @@ mod tests {
         m.editing = false;
         a.modal = Some(Modal::HostEditor(m));
         a.handle_key(key(KeyCode::Enter));
-        // 最后一项是不使用（已有凭证 + 新建凭证… + 不使用凭证）。
-        a.handle_key(key(KeyCode::Down));
-        a.handle_key(key(KeyCode::Down));
-        a.handle_key(key(KeyCode::Enter));
+        // 配对弹窗按 c 清空，Ctrl+S 确定。
+        a.handle_key(ch('c'));
+        a.handle_key(ctrl('s'));
         match a.modal.as_ref() {
             Some(Modal::HostEditor(h)) => {
                 assert!(h.draft.credential_refs.is_empty());
@@ -11520,21 +12931,20 @@ mod tests {
         m.editing = false;
         a.modal = Some(Modal::HostEditor(m));
         a.handle_key(key(KeyCode::Enter));
-        // 空凭据库：第一项就是「新建凭证…」。
+        // 空凭据库：多选配对弹窗，按 n 内联新建。
         match a.modal.as_ref() {
-            Some(Modal::CredentialChooser(c)) => {
-                assert_eq!(c.items[0].choice, CredentialChoice::New);
-                assert_eq!(c.items[1].choice, CredentialChoice::None);
+            Some(Modal::CredentialPair(p)) => {
+                assert!(p.items.is_empty());
             }
             other => panic!("{other:?}"),
         }
-        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(ch('n'));
         match a.modal.as_ref() {
             Some(Modal::CredentialEditor(e)) => {
                 assert!(e.id.is_none());
                 assert_eq!(e.name, "web", "内联新建预填主机名");
                 assert_eq!(e.username, "root", "内联新建预填主机用户名");
-                assert!(matches!(e.return_to, CredentialReturn::HostEditor(_)));
+                assert!(matches!(e.return_to, CredentialReturn::HostPairing(_)));
             }
             other => panic!("应打开新建凭证编辑框：{other:?}"),
         }
@@ -11569,13 +12979,22 @@ mod tests {
         let cred_id = a.save_credential(editor, &cfg_path).unwrap();
         assert!(cred_id.starts_with("cred-"));
         match a.modal.as_ref() {
+            Some(Modal::CredentialPair(p)) => {
+                assert_eq!(p.checked_ids(), vec![cred_id.clone()]);
+                assert_eq!(p.items[0].label, "web-cred（ops）");
+            }
+            other => panic!("保存凭证后应回到配对弹窗：{other:?}"),
+        }
+        // 配对确认后回到主机编辑器。
+        a.handle_key(ctrl('s'));
+        match a.modal.as_ref() {
             Some(Modal::HostEditor(h)) => {
                 assert_eq!(h.draft.credential_refs.as_slice(), [cred_id.as_str()]);
                 assert_eq!(h.draft.username, "ops", "内联新建后自动填好用户名");
-                assert_eq!(h.credential_name.as_deref(), Some("web-cred"));
-                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "web-cred");
+                assert_eq!(h.credential_name.as_deref(), Some("web-cred（ops）"));
+                assert_eq!(h.field_value_at(HOST_CREDENTIAL_FIELD), "web-cred（ops）");
             }
-            other => panic!("保存凭证后应回到主机编辑框：{other:?}"),
+            other => panic!("配对确认后应回到主机编辑框：{other:?}"),
         }
         let v = Vault::open(&dir.path().join("vault.bin"), "master").unwrap();
         assert_eq!(v.password(&cred_id), Some("inline-pw"));
@@ -11661,8 +13080,8 @@ mod tests {
         match a.modal.as_ref() {
             Some(Modal::Credentials(c)) => {
                 let labels: Vec<&str> = c.items.iter().map(|i| i.label.as_str()).collect();
-                assert_eq!(labels[0], "生产（deploy）", "绑定凭证应排在最前：{labels:?}");
-                assert!(labels.contains(&"备用（ops）"));
+                assert_eq!(labels[0], "生产（deploy）", "配对主机只列配对凭证：{labels:?}");
+                assert!(!labels.contains(&"备用（ops）"), "不得混入未配对凭证");
                 assert!(!labels.iter().any(|l| l.contains("仅口令")), "没有密码的凭证不列入密码选择");
                 assert_eq!(*labels.last().unwrap(), "手动输入密码…");
                 assert_eq!(c.selected, 0, "绑定凭证默认选中");
@@ -15322,5 +16741,452 @@ mod tests {
         }
         b.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(b.modal, Some(Modal::Confirm(_))), "{:?}", b.modal);
+    }
+
+    // ---- v0.3/v0.4 凭证配对、明文验证与认证失败恢复 -------------------------
+
+    fn render_lines_for_test(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        crate::ui::buffer_to_lines(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn auth_failure_forces_command_clears_only_rejected_slot_and_p_opens_recovery() {
+        let mut app = App::new(AppConfig::default(), None);
+        let mut host = HostConfig::new("h1", "web", "10.0.0.1");
+        host.username = "root".into();
+        let mut jump = HostConfig::new("j1", "bastion", "10.0.0.2");
+        jump.username = "ops".into();
+        let id = app.create_session_record(host);
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.jump_host = Some(jump);
+            rec.term.feed(b"old terminal history\r\n");
+            rec.creds.password = Some(Zeroizing::new("old-target-secret".into()));
+            rec.creds.jump_password = Some(Zeroizing::new("jump-keep".into()));
+            rec.last_credential_slot = Some(crate::session::CredentialSlot::target(
+                "h1",
+                "web",
+                CredentialKind::Password,
+            ));
+        }
+        app.mode = Mode::Terminal;
+        app.focus = Focus::Terminal;
+        let plan = app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 root 的密码被 10.0.0.1 拒绝".into()),
+        );
+        assert!(plan.is_none());
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.state, SessionState::Failed);
+        assert_eq!(rec.auth_failure_kind, Some(AuthRejectKind::Password));
+        assert_eq!(rec.auth_failure_slot.as_ref().map(|s| s.role), Some(Role::Target));
+        assert!(rec.creds.password.is_none(), "被拒目标密码必须从内存清除");
+        assert_eq!(
+            rec.creds.jump_password.as_ref().map(|s| s.as_str()),
+            Some("jump-keep"),
+            "目标失败不得清除跳板机秘密"
+        );
+        assert_eq!(app.mode, Mode::Command, "认证失败必须强制 Command 模式");
+        assert!(!format!("{:?}", rec.creds).contains("old-target-secret"));
+        assert_eq!(app.auth_failure_hint().as_deref(), Some("p 重输密码/换凭证 · R 重试"));
+        let kb = keymap::key_bar_items(&app);
+        assert!(kb.iter().any(|i| i.display == "p/R" && i.label.contains("重输密码")), "{kb:?}");
+        let rendered: String = render_lines_for_test(&mut app, 120, 30)
+            .join("\n")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(rendered.contains("按p重新输入密码/更换凭证"), "{rendered}");
+        assert!(rendered.contains("按R重试"), "{rendered}");
+
+        let actions = app.handle_key(ch('p'));
+        assert!(actions.is_empty(), "失败页 p 不得发送远端字符");
+        match app.modal.as_ref() {
+            Some(Modal::AuthRecovery(m)) => assert_eq!(m.options(), vec!["重新输入密码/口令…", "更换凭证…", "取消"]),
+            other => panic!("按 p 应打开认证恢复弹窗：{other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.record_by_id(id).unwrap().state, SessionState::Failed, "取消保持 Failed 且不重连");
+    }
+
+    #[test]
+    fn public_key_rejection_has_no_pure_reenter_option_and_non_auth_has_no_p_entry() {
+        let mut app = App::new(AppConfig::default(), None);
+        let id = app.create_session_record(HostConfig::new("h1", "web", "h"));
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机公钥被拒：root@h 拒绝了该密钥".into()),
+        );
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.auth_failure_kind, Some(AuthRejectKind::PublicKey));
+        app.handle_key(ch('p'));
+        match app.modal.as_ref() {
+            Some(Modal::AuthRecovery(m)) => {
+                assert!(!m.options().iter().any(|o| o.contains("重新输入")), "公钥被拒不提供纯重输");
+                assert!(m.options().iter().any(|o| o.contains("更换凭证")));
+            }
+            other => panic!("{other:?}"),
+        }
+        app.modal = None;
+
+        let id2 = app.create_session_record(HostConfig::new("h2", "web2", "h2"));
+        app.on_ssh_disconnected(id2, 1, SshFailure::ConnectionClosed);
+        let rec2 = app.record_by_id(id2).unwrap();
+        assert!(rec2.auth_failure_kind.is_none());
+        app.active = app.record_index_by_id(id2);
+        app.focus = Focus::Terminal;
+        let actions = app.handle_key(ch('p'));
+        assert!(actions.is_empty());
+        assert!(app.modal.is_none(), "非认证失败按 p 不打开恢复弹窗");
+    }
+
+    #[test]
+    fn auth_failure_change_credential_filters_to_paired_plus_manual_and_esc_cancels() {
+        let mut host = HostConfig::new("h1", "web", "10.0.0.1");
+        host.username = "root".into();
+        host.credential_refs = vec!["cred-a".into(), "cred-b".into()];
+        let (mut app, _dir, _cfg) = cred_app(vec![host.clone()]);
+        {
+            let v = app.vault.as_mut().unwrap();
+            v.set("cred-a", Credential::with_password("配对A", "ua", "pw-a"));
+            v.set("cred-b", Credential::with_password("配对B", "ub", "pw-b"));
+            v.set("cred-unpaired", Credential::with_password("未配对", "uc", "pw-c"));
+            v.save().unwrap();
+        }
+        let id = app.create_session_record(host);
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 ua 的密码被 10.0.0.1 拒绝".into()),
+        );
+        let slot = app.record_by_id(id).unwrap().auth_failure_slot.clone().unwrap();
+        assert!(app.open_auth_change_credential(id, slot));
+        match app.modal.as_ref() {
+            Some(Modal::LoginCredentialChooser(c)) => {
+                let labels: Vec<&str> = c.items.iter().map(|i| i.label.as_str()).collect();
+                assert!(labels.iter().any(|l| l.contains("配对A（ua）")), "{labels:?}");
+                assert!(labels.iter().any(|l| l.contains("配对B（ub）")), "{labels:?}");
+                assert!(labels.iter().any(|l| l.contains("手动输入")), "{labels:?}");
+                assert!(!labels.iter().any(|l| l.contains("未配对")), "不得列出未配对凭证：{labels:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.record_by_id(id).unwrap().state, SessionState::Failed);
+    }
+
+    #[test]
+    fn auth_reentry_secret_replaces_old_and_updates_only_target_secret_when_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let random_master = format!("m-{}", rand::random::<u64>());
+        let random_old = format!("old-{}", rand::random::<u64>());
+        let random_new = format!("new-{}", rand::random::<u64>());
+        let random_kp = format!("kp-{}", rand::random::<u64>());
+        let vault_path = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vault_path, &random_master).unwrap();
+        let mut cred = Credential::with_password("生产", "deploy", &random_old);
+        cred.key_passphrase = Some(random_kp.clone());
+        vault.set("cred-1", cred);
+        vault.save().unwrap();
+        let vault = Vault::open(&vault_path, &random_master).unwrap();
+        let mut host = HostConfig::new("h1", "web", "10.0.0.1");
+        host.username = "fallback".into();
+        host.credential_refs = vec!["cred-1".into()];
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(host.clone());
+        let mut app = App::new(cfg, Some(vault));
+        app.set_config_path(dir.path().join("config.toml"));
+        let id = app.create_session_record(host);
+        let slot = crate::session::CredentialSlot::target("h1", "web", CredentialKind::Password);
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.jump_host = Some(HostConfig::new("j1", "jump", "10.0.0.2"));
+            rec.creds.password = Some(Zeroizing::new(random_old.clone()));
+            rec.creds.jump_password = Some(Zeroizing::new("jump-memory-only".into()));
+            rec.creds.set_source(crate::session::CredentialSourceMeta {
+                slot: slot.clone(),
+                credential_id: Some("cred-1".into()),
+                credential_name: Some("生产".into()),
+                manual: false,
+            });
+            rec.last_credential_slot = Some(slot.clone());
+        }
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 deploy 的密码被 10.0.0.1 拒绝".into()),
+        );
+        assert!(app.record_by_id(id).unwrap().creds.password.is_none(), "旧错误密码应清除");
+        let prompt = app.set_auth_failure_secret(
+            id,
+            &slot,
+            AuthRejectKind::Password,
+            Zeroizing::new(random_new.clone()),
+        );
+        assert_eq!(prompt.as_ref().map(|(id, _)| id.as_str()), Some("cred-1"), "来自库的凭据应询问更新");
+        {
+            let rec = app.record_by_id(id).unwrap();
+            assert_eq!(rec.creds.password.as_ref().map(|s| s.as_str()), Some(random_new.as_str()));
+            assert_eq!(
+                rec.creds.jump_password.as_ref().map(|s| s.as_str()),
+                Some("jump-memory-only"),
+                "目标恢复不得改跳板秘密"
+            );
+            assert!(!format!("{rec:?}").contains(&random_new));
+        }
+        // 未确认 y 前，库中仍是旧密码。
+        let before = Vault::open(&vault_path, &random_master).unwrap();
+        assert_eq!(before.password("cred-1"), Some(random_old.as_str()));
+
+        app.update_vault_secret_after_auth_failure(id, &slot).unwrap();
+        let after = Vault::open(&vault_path, &random_master).unwrap();
+        let updated = after.get("cred-1").unwrap();
+        assert_eq!(updated.password.as_deref(), Some(random_new.as_str()));
+        assert_eq!(updated.key_passphrase.as_deref(), Some(random_kp.as_str()), "保留另一秘密字段");
+        assert_eq!((updated.name.as_str(), updated.username.as_str()), ("生产", "deploy"));
+        assert!(!after.password("cred-1").unwrap().contains(&random_old));
+
+        // 纯手动失败（无 credential_id）不弹更新确认。
+        let manual_slot = crate::session::CredentialSlot::target("h1", "web", CredentialKind::Password);
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.creds.set_source(crate::session::CredentialSourceMeta {
+                slot: manual_slot.clone(),
+                credential_id: None,
+                credential_name: None,
+                manual: true,
+            });
+        }
+        let another = format!("manual-{}", rand::random::<u64>());
+        assert!(app
+            .set_auth_failure_secret(id, &manual_slot, AuthRejectKind::Password, Zeroizing::new(another.clone()))
+            .is_none());
+
+        // 秘密不进入状态栏 / 配置 / 日志 / Debug。
+        app.set_status("认证失败：密码被拒", StatusKind::Error);
+        app.save_config_if_known().unwrap();
+        let cfg_text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        let status_text = app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(!status_text.contains(&random_new) && !cfg_text.contains(&random_new));
+        let raw_vault = std::fs::read(&vault_path).unwrap();
+        assert!(!raw_vault.windows(random_new.len()).any(|w| w == random_new.as_bytes()));
+    }
+
+    #[test]
+    fn plaintext_requires_background_master_verification_and_masks_on_timeout_or_hide() {
+        let dir = tempfile::tempdir().unwrap();
+        let random_master = format!("master-{}", rand::random::<u64>());
+        let random_secret = format!("plain-{}", rand::random::<u64>());
+        let random_kp = format!("kp-plain-{}", rand::random::<u64>());
+        let vault_path = dir.path().join("vault.bin");
+        let mut vault = Vault::create(&vault_path, &random_master).unwrap();
+        let mut cred = Credential::with_password("生产", "deploy", &random_secret);
+        cred.key_passphrase = Some(random_kp.clone());
+        vault.set("cred-1", cred);
+        vault.save().unwrap();
+        let vault = Vault::open(&vault_path, &random_master).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut app = App::new(AppConfig { hosts: vec![HostConfig::new("h1", "alpha", "1.1.1.1")], ..Default::default() }, Some(vault));
+        app.set_config_path(cfg_path.clone());
+        app.open_credential_manager();
+        let initial = render_lines_for_test(&mut app, 120, 30).join("\n");
+        assert!(!initial.contains(&random_secret), "默认必须掩码");
+        assert!(!initial.contains(&random_kp));
+        let initial_compact: String = initial.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(initial_compact.contains("显示密码"));
+
+        app.handle_key(ch('p'));
+        assert!(matches!(app.modal, Some(Modal::PlaintextVerify(_))));
+        // 错误主密码：输入被掩码并清空，显示中文错误，仍不显示明文。
+        let wrong = format!("wrong-{}", rand::random::<u64>());
+        for c in wrong.chars() {
+            app.handle_key(ch(c));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        match app.modal.as_ref() {
+            Some(Modal::PlaintextVerify(v)) => {
+                assert!(v.verifying, "Argon2id 校验应在后台进行并显示验证中");
+                assert!(v.input.is_empty(), "提交后主密码缓冲应清空");
+            }
+            other => panic!("{other:?}"),
+        }
+        for _ in 0..300 {
+            let done = app.plaintext_verify_rx.is_none();
+            app.poll_plaintext_verify();
+            if app.plaintext_verify_rx.is_none() || done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match app.modal.as_ref() {
+            Some(Modal::PlaintextVerify(v)) => {
+                assert!(!v.verifying);
+                assert!(v.error.as_deref().unwrap_or("").contains("主密码错误"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!render_lines_for_test(&mut app, 120, 30).join("\n").contains(&random_secret));
+        app.handle_key(key(KeyCode::Esc));
+        match app.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert!(!m.plaintext_verified && !m.plaintext_shown);
+                assert!(!m.error.as_deref().unwrap_or("").contains(&random_secret));
+                assert!(!m.error.as_deref().unwrap_or("").contains(&random_master));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // 正确主密码：后台校验成功后显示选中凭证明文；p 可隐藏/再显示。
+        app.handle_key(ch('p'));
+        for c in random_master.chars() {
+            app.handle_key(ch(c));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        for _ in 0..500 {
+            app.poll_plaintext_verify();
+            if app.plaintext_verify_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match app.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert!(m.plaintext_verified && m.plaintext_shown);
+                assert!(!m.error.as_deref().unwrap_or("").contains(&random_master));
+            }
+            other => panic!("{other:?}"),
+        }
+        let revealed = render_lines_for_test(&mut app, 120, 30).join("\n");
+        assert!(revealed.contains(&random_secret), "验证成功应显示明文");
+        assert!(revealed.contains(&random_kp), "口令同机制显示");
+
+        app.handle_key(ch('p'));
+        let hidden = render_lines_for_test(&mut app, 120, 30).join("\n");
+        assert!(!hidden.contains(&random_secret) && !hidden.contains(&random_kp), "p 应可隐藏");
+        app.handle_key(ch('p'));
+        assert!(render_lines_for_test(&mut app, 120, 30).join("\n").contains(&random_secret));
+
+        // 60 秒无键鼠事件：保持弹窗但恢复掩码并退出已验证状态。
+        let expired = app.check_plaintext_timeout(Instant::now() + Duration::from_secs(61));
+        assert!(expired);
+        match app.modal.as_ref() {
+            Some(Modal::CredentialManager(m)) => {
+                assert!(!m.plaintext_verified && !m.plaintext_shown);
+                assert!(m.error.as_deref().unwrap_or("").contains("超时"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let masked = render_lines_for_test(&mut app, 120, 30).join("\n");
+        assert!(!masked.contains(&random_secret) && !masked.contains(&random_kp));
+        // 超时后再次查看必须重新验证主密码。
+        app.handle_key(ch('p'));
+        assert!(matches!(app.modal, Some(Modal::PlaintextVerify(_))));
+
+        // 关闭弹窗/强制重绘后无残留明文；配置中也没有秘密。
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        app.save_config_if_known().unwrap();
+        let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_text.contains(&random_secret) && !cfg_text.contains(&random_master));
+        let status_text = app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(!status_text.contains(&random_secret) && !status_text.contains(&random_master));
+    }
+
+    #[test]
+    fn jump_auth_failure_clears_only_jump_secret_and_change_picker_uses_jump_pairs() {
+        let mut target = HostConfig::new("target", "web", "10.0.0.1");
+        target.username = "tu".into();
+        target.proxy_jump = Some("jump".into());
+        target.credential_refs = vec!["cred-target".into()];
+        let mut jump = HostConfig::new("jump", "bastion", "10.0.0.2");
+        jump.username = "ju".into();
+        jump.credential_refs = vec!["cred-j1".into(), "cred-j2".into()];
+        let (mut app, _dir, _cfg) = cred_app(vec![target.clone(), jump.clone()]);
+        {
+            let v = app.vault.as_mut().unwrap();
+            v.set("cred-target", Credential::with_password("目标", "tu", "tp"));
+            v.set("cred-j1", Credential::with_password("跳板一", "j1", "jp1"));
+            v.set("cred-j2", Credential::with_password("跳板二", "j2", "jp2"));
+            v.save().unwrap();
+        }
+        let id = app.create_session_record(target);
+        {
+            let rec = app.record_by_id_mut(id).unwrap();
+            rec.jump_host = Some(jump);
+            rec.creds.password = Some(Zeroizing::new("target-memory".into()));
+            rec.creds.jump_password = Some(Zeroizing::new("jump-old".into()));
+            rec.last_credential_slot = Some(crate::session::CredentialSlot::jump(
+                "jump",
+                "bastion",
+                CredentialKind::Password,
+            ));
+        }
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("跳板机密码被拒：用户 ju 的密码被 10.0.0.2 拒绝".into()),
+        );
+        let rec = app.record_by_id(id).unwrap();
+        assert_eq!(rec.auth_failure_slot.as_ref().map(|s| s.role), Some(Role::Jump));
+        assert!(rec.creds.jump_password.is_none(), "跳板失败清除跳板旧秘密");
+        assert_eq!(
+            rec.creds.password.as_ref().map(|s| s.as_str()),
+            Some("target-memory"),
+            "跳板失败不得清除目标密码"
+        );
+        let slot = rec.auth_failure_slot.clone().unwrap();
+        assert!(app.open_auth_change_credential(id, slot));
+        match app.modal.as_ref() {
+            Some(Modal::LoginCredentialChooser(c)) => {
+                assert!(c.items.iter().any(|i| i.label.contains("跳板一（j1）")));
+                assert!(c.items.iter().any(|i| i.label.contains("跳板二（j2）")));
+                assert!(!c.items.iter().any(|i| i.label.contains("目标（tu）")), "跳板恢复不得混入目标凭证");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn sidebar_p_with_multiple_pairs_chooses_one_and_preserves_other_pairings() {
+        let mut host = HostConfig::new("h1", "alpha", "1.1.1.1");
+        host.username = "root".into();
+        host.credential_refs = vec!["cred-a".into(), "cred-b".into()];
+        let (mut a, _dir, cfg_path) = cred_app(vec![host]);
+        {
+            let v = a.vault.as_mut().unwrap();
+            v.set("cred-a", Credential::with_password("甲", "ua", "pa"));
+            v.set("cred-b", Credential::with_password("乙", "ub", "pb"));
+            v.save().unwrap();
+        }
+        a.open_host_password_editor("h1");
+        match a.modal.as_ref() {
+            Some(Modal::CredentialEditChooser(c)) => {
+                assert_eq!(c.items.len(), 2);
+                assert!(c.items.iter().any(|i| i.label == "甲（ua）"));
+                assert!(c.items.iter().any(|i| i.label == "乙（ub）"));
+            }
+            other => panic!("多配对 p 应先选择要编辑的凭证：{other:?}"),
+        }
+        a.handle_key(key(KeyCode::Enter));
+        let mut editor = match a.modal.take() {
+            Some(Modal::CredentialEditor(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        editor.password = "updated-a".into();
+        a.save_credential(editor, &cfg_path).unwrap();
+        assert_eq!(a.hosts[0].credential_refs, vec!["cred-a", "cred-b"], "不得破坏其它配对");
+        let v = Vault::open(&_dir.path().join("vault.bin"), "master").unwrap();
+        assert_eq!(v.password("cred-a"), Some("updated-a"));
+        assert_eq!(v.password("cred-b"), Some("pb"));
     }
 }
