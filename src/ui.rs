@@ -529,19 +529,16 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         return;
     }
 
-    // 先算脏行；非 Connected 状态总是整屏重绘（保留内容只读）。
-    let rows: Option<Vec<usize>> = if app.force_redraw || state != SessionState::Connected {
-        None
-    } else {
-        app.sessions[session_idx].term.damaged_rows()
-    };
-
+    // ratatui 每帧提供的是全新/清空的缓冲区，因此每帧都必须把终端可见区完整
+    // 写进 buffer；不能只画 `Term::damage()` 的脏行，否则未绘制的历史行在新帧
+    // 中会变成空白（表现为只显示当前输入行，选区/整屏重绘时闪一下又消失）。
     let (cursor_row, cursor_col, shape) = {
         let term = &app.sessions[session_idx].term;
         let search = if app.search.active { Some(&app.search) } else { None };
-        let _info = term.render_with_search(frame.buffer_mut(), area, rows.as_deref(), search);
+        let _info = term.render_with_search(frame.buffer_mut(), area, None, search);
         term.cursor_info()
     };
+    // 清空 damage 记录，避免跨帧累积（本帧已完整重绘，无需依赖增量信息）。
     app.sessions[session_idx].term.reset_damage();
 
     // 仅在 Connected 状态绘制光标；断开/失败保留内容为只读。

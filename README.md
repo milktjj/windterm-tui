@@ -1036,7 +1036,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] **密码掩码**：凭证编辑、手动密码输入、私钥口令输入全部以 `*` 掩码显示，绝不明文
 - [x] 密码弹窗（协议层 + 远端 shell 提示），列表显示 `名称（用户名）`、绑定凭证置顶/默认选中，绝不自动发送，同一提示不重复弹
 - [x] 完整 VT 模拟：16/256/truecolor、粗体/斜体/下划线/反色/删除线、宽字符、alt screen、光标形状
-- [x] 脏行优化（`Term::damage()`），滚动历史 10000 行
+- [x] 终端每帧整屏渲染当前可见区（不再按 `Term::damage()` 脏行裁剪；ratatui 每帧缓冲区全新清空，只画脏行会丢失历史内容），滚动历史 10000 行
 - [x] 本地回滚查看（滚轮 / `PgUp` / `PgDn` / `Home`），**回滚键组可配置**（页级 + 行级）
 - [x] 窗口尺寸变化时 `term.resize` + 向远端发送 `window-change`
 - [x] 独立可单测的按键编码器（遵循 `TermMode` 的 application cursor / keypad 模式）
@@ -1163,8 +1163,8 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（560 个：单元 389 + 集成 171；doc 0）
-cargo test --lib              # 库单元测试（372 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
+cargo test                    # 全部测试（567 个：单元 389 + 集成 178；doc 0）
+cargo test --lib              # 库单元测试（373 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI 等）
 cargo test --bin wtui         # 主程序单元测试（16 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作与生命周期）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
 cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
@@ -1177,7 +1177,7 @@ cargo test --test sftp_workflow       # R5 App 级真实 sshd 工作流：上传
 cargo test --test forward_integration # R4 端口转发 Local/Dynamic/Remote/生命周期集成（6 个）
 cargo test --test forward_ui          # R4 端口转发菜单/管理/编辑/主机选择界面（8 个）
 cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭证/旧 host_id 凭据认证（6 个）
-cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认 + 搜索/响铃/URL + R13/R8/R7 界面（51 个）
+cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助/过滤/退出确认 + 搜索/响铃/URL + R13/R8/R7 界面 + 终端历史帧间保持回归（58 个）
 cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认 + 片段/主机密钥/导出导入点击（40 个）
 cargo test --test r7_integration      # R7 真实 sshd：主机密钥变更确认→信任→known_hosts→重连成功；自动锁定保持活 SSH 会话（2 个）
 cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm（含真实 WindTerm 前缀字段 52→45 与 52→39 重复去重夹具）/exec/cp/forward 与退出码契约（8 个）
@@ -1221,7 +1221,7 @@ src/
   scrolling.rs   通用垂直滚动窗口（选中保持可见、位置/总数、可见行→原始下标映射）
   session.rs     会话记录、状态机（Pending/Authenticating/Connected/Reconnecting/Disconnected/Failed）与凭据模型
   sftp.rs        `Arc<SftpSession>` 并发 SFTP 会话包装、目录操作、兼容旧 SftpClient
-  term.rs        alacritty_terminal 集成、脏行渲染、颜色/样式映射、鼠标选区、BellListener 响铃标志、视口 URL 提取
+  term.rs        alacritty_terminal 集成、终端整屏渲染（`Term::damage()` 仅作库 API/测试）、颜色/样式映射、鼠标选区、BellListener 响铃标志、视口 URL 提取
   search.rs      终端回滚搜索（网格扫描、宽字符列映射、负行坐标、状态机与高亮查询）
   input.rs       滚轮手势合并 WheelReducer（静默窗口 / 方向翻转 / 打断 / 单批上限）
   url.rs         URL 识别/清理/去重/列范围、opener 构造与异步有界打开

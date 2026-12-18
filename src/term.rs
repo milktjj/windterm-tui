@@ -3,7 +3,8 @@
 //! 远端字节 → `vte::ansi::Processor` → `alacritty_terminal::Term` → 单元格/样式 →
 //! ratatui `Buffer`。
 //!
-//! 渲染使用 `Term::damage()` 做脏行优化：只有被标记为损坏的行才会重绘。
+//! 渲染默认每帧整屏输出当前可见区域（ratatui 每帧缓冲区会被清空，不能只画脏行）；
+//! `Term::damage()` 仍作为库 API 暴露并每帧清空，调用方也可显式传 `rows` 做局部重绘。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -433,7 +434,10 @@ impl TerminalState {
 
     /// 把终端内容画进 ratatui 的 buffer。
     ///
-    /// `rows` 为 `None` 时整屏重绘；否则只重绘给定行（脏行优化）。
+    /// `rows` 为 `None` 时整屏重绘（TUI 每帧都用此模式）；否则只重绘给定行。
+    ///
+    /// 注意：`rows = Some(..)` 只适合调用方自己维护持久化后备缓冲的场景；若 `buf`
+    /// 是新清空的缓冲区，只画部分行会丢失其余内容。
     pub fn render(&self, buf: &mut Buffer, area: Rect, rows: Option<&[usize]>) -> RenderInfo {
         self.render_with_search(buf, area, rows, None)
     }

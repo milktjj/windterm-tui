@@ -1393,3 +1393,53 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 
 * 真实 macOS WindTerm 文件仍需用更新后的 `wtui import windterm --dry-run <user.sessions>` 复核摘要是否显示「新增 39 台主机；跳过已存在/重复 6 台；跳过非 SSH 协议 7 台」。
 * 未 push、未改版本号；仅修复本次摘要计数问题，未做无关重构。
+
+---
+
+## 23. 修复：终端历史内容刷新丢失（只显示当前输入行 / 选区可见 / SFTP 切换闪一下消失）
+
+实现日期：2026-12-18。针对线上反馈：正常登录后终端只显示等待输入的 shell 行、拖选后历史可见；SFTP 切换目录时历史闪现后消失。本次仅修复渲染路径并补回归测试，不改版本号、不做无关重构。总测试数由 560 增至 **567（+7）**（仅 `tests/ui_tests.rs` 51 → 58，其余套件数量不变）。
+
+### 23.1 根因确认
+
+* `src/ui.rs::draw_terminal` 在 `Connected` 且非 `force_redraw` 时调用 `term.damaged_rows()`（基于 `Term::damage()`）取得脏行，仅把这些行画进 `frame.buffer_mut()`，然后 `reset_damage()`。
+* ratatui 每帧 `Frame` 的缓冲区是全新/清空的；未绘制的行在新帧里就是空白。首帧或 `force_redraw` 帧走整屏绘制，历史可见；下一帧若只重绘光标/末尾脏行，前面所有历史行即变空白，表现为“只显示当前输入行”。鼠标选区/拖选、搜索或 `force_redraw`（如 SFTP 切换目录触发的重绘）那一帧整屏渲染历史短暂出现，下一帧又只画脏行 → “闪一下消失”。根因与初步定位一致。
+* 排查 `src/ui.rs` 其它 `draw_*`：仅 `draw_terminal` 使用增量/脏行裁剪；其余均渲染完整控件区域（`cell_mut` 仅用于叠加终端光标，不依赖上一帧内容），未发现同类隐患。
+
+### 23.2 修复与改动文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/ui.rs` | `draw_terminal` 每帧调用 `term.render_with_search(frame.buffer_mut(), area, None, search)` 整屏渲染完整可见区；移除按 damage 行裁剪路径；保留 `reset_damage()` 防止 damage 累积；`force_redraw` 语义保留（无坏处）。光标叠加、选区、搜索高亮、只读/占位逻辑不变。 |
+| `src/term.rs` | 更新模块与 `render` 文档注释：说明每帧整屏渲染原因、`rows = Some(..)` 仅适用于调用方自维护后备缓冲的场景；`TerminalState::damaged_rows` 保留为库 API/测试（既有 `damage_tracks_dirty_rows` 单测通过）。 |
+| `tests/ui_tests.rs` | 新增 7 个回归测试（见 §23.3），均使用每帧新建 `TestBackend`/`Buffer` 的现有 `render` 辅助。 |
+| `README.md` | 功能清单与文件说明中“脏行优化/脏行渲染”改为每帧整屏渲染实际行为；更新测试计数（567 / lib 373 / ui_tests 58）。 |
+| `docs/TEST_REPORT.md` | 追加本节（根因、修复、回归测试与验证记录）。 |
+
+### 23.3 新增回归测试（+7，`tests/ui_tests.rs` 51 → 58，合计 567）
+
+修复前验证：除占位/只读帧间保持用例外，其余 6 个终端历史用例均失败（第二帧/后续帧历史行空白），确认可复现原 bug。
+
+* `terminal_history_persists_on_second_frame_after_damage_reset`：喂入 `line1\r\nline2\r\n$ `，首帧整屏渲染并 reset damage 后，用新的 `TestBackend`/`Buffer` 渲染第二帧（无新输出），断言 `line1`、`line2`、`$` 仍在缓冲区（修复前失败）。
+* `terminal_history_persists_when_only_last_line_updates`：首帧后仅向末尾喂入 `cmd\r\nnext-output`（部分脏行），断言第 1、2 行历史仍在且新输入/输出可见（修复前失败）。
+* `terminal_history_persists_after_force_redraw_and_sftp_layout_change`：真实 sshd Live 会话 + SFTP 面板，强制整屏重绘帧后继续渲染下一帧、再次切换/重绘后下一帧，断言两行历史与 SFTP 条目不消失（修复前失败）。
+* `terminal_selection_and_history_persist_across_frames`：建立选区后连续两帧断言历史保留且选区 `REVERSED` 高亮保持（修复前失败）。
+* `terminal_search_highlight_and_history_persist_across_frames`：回滚搜索命中后连续两帧断言历史保留且黄色匹配高亮保持（修复前失败）。
+* `placeholders_and_readonly_content_persist_across_frames`：Pending 空终端占位两帧、Disconnected 只读内容两帧、Failed 空终端占位两帧均保持（回归保护，修复前已通过）。
+* `terminal_history_survives_resize_between_frames`：窗口缩小并 `term.resize` 后连续两帧断言历史保留（修复前失败）。
+
+### 23.4 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **567 passed / 0 failed**（373 lib + 16 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 58 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd 已启动；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过；"全部通过"） |
+
+### 23.5 遗留 / 风险
+
+* 每帧整屏渲染对终端尺寸（宽×高）复杂度为 O(宽×高)；当前 TUI 尺寸可接受，且避免了持久化后备缓冲的复杂状态同步。
+* `TerminalState::render/render_with_search` 的 `rows = Some(..)` 参数作为库 API 保留但 TUI 不再使用；如有外部调用需自行保证目标缓冲区持有未重绘行内容。
+* 未 push、未改版本号；仅修复本次终端渲染丢失历史问题，未做无关重构。

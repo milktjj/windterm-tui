@@ -1960,3 +1960,189 @@ fn r7_host_key_confirm_locked_and_export_modals_render_masked() {
     assert!(text.contains("导入密码"), "{text}");
     assert!(!text.contains("import-secret"), "导入密码应掩码：\n{text}");
 }
+
+// ---- 回归：终端历史在连续帧中不得丢失（整屏渲染，不做脏行裁剪） ----------
+
+/// 连续渲染两帧（每帧都是新的 ratatui Buffer/TestBackend，等价真实 TUI 每帧清空的缓冲区）。
+#[test]
+fn terminal_history_persists_on_second_frame_after_damage_reset() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"line1\r\nline2\r\n$ "), None);
+    let first = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(first.contains("line1"), "首帧应显示历史：\n{first}");
+    assert!(first.contains("line2"), "首帧应显示历史：\n{first}");
+    assert!(first.contains("$"), "首帧应显示提示符：\n{first}");
+
+    // 第二帧：无新输出，damage 已在首帧末尾 reset；修复前只按脏行绘制导致整屏空白。
+    let second = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(second.contains("line1"), "第二帧历史第 1 行丢失：\n{second}");
+    assert!(second.contains("line2"), "第二帧历史第 2 行丢失：\n{second}");
+    assert!(second.contains("$"), "第二帧当前输入行丢失：\n{second}");
+}
+
+#[test]
+fn terminal_history_persists_when_only_last_line_updates() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"line1\r\nline2\r\n$ "), None);
+    let _ = render(&mut app, 100, 24);
+
+    // 只有光标所在行附近发生输出（部分脏行）。
+    app.sessions[0].term.feed(b"cmd\r\nnext-output");
+    let second = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(second.contains("line1"), "仅末尾变化时历史第 1 行丢失：\n{second}");
+    assert!(second.contains("line2"), "仅末尾变化时历史第 2 行丢失：\n{second}");
+    assert!(second.contains("$ cmd"), "新输入应显示：\n{second}");
+    assert!(second.contains("next-output"), "新输出应显示：\n{second}");
+}
+
+#[tokio::test]
+async fn terminal_history_persists_after_force_redraw_and_sftp_layout_change() {
+    let sshd = TestSshd::start_pubkey().expect("启动临时 sshd");
+    let (tx, _rx) = mpsc::unbounded_channel::<SshEvent>();
+    let mut host = HostConfig::new("h", "livehost", sshd.host());
+    host.port = sshd.port;
+    host.username = "root".into();
+    host.auth = AuthKind::Key;
+    host.private_key_path = Some(sshd.client_key.display().to_string());
+    let req = ConnectRequest {
+        host: host.clone(),
+        password: None,
+        key_passphrase: None,
+        jump: None,
+        proxy: None,
+        cols: 80,
+        rows: 24,
+    };
+    let session = ssh::connect(req, None, tx, 1).await.expect("连接失败");
+    let mut cfg = AppConfig::default();
+    cfg.hosts.push(host.clone());
+    let mut app = App::new(cfg, None);
+    let live_id = attach_live(&mut app, session, host);
+    app.sessions[0].term.feed(b"sftp-line1\r\nsftp-line2\r\n$ ");
+    let _ = render(&mut app, 120, 24);
+
+    // 打开 SFTP 面板并强制整屏重绘（等价切换目录后刷新）。
+    app.sftp_visible = true;
+    app.sftp_runtimes.insert(
+        live_id,
+        windterm_tui::app::SftpRuntime::for_test(
+            live_id,
+            "/home/user",
+            vec![windterm_tui::sftp::SftpEntry {
+                name: "a.txt".into(),
+                path: "/home/user/a.txt".into(),
+                is_dir: false,
+                size: 12,
+                permissions: None,
+            }],
+        ),
+    );
+    app.force_redraw = true;
+    let redraw = lines(&render(&mut app, 120, 24)).join("\n");
+    assert!(redraw.contains("sftp-line1"), "force_redraw 帧历史丢失：\n{redraw}");
+    assert!(redraw.contains("sftp-line2"), "force_redraw 帧历史丢失：\n{redraw}");
+    assert!(redraw.contains("a.txt"), "SFTP 面板应显示条目：\n{redraw}");
+
+    // 下一帧（无 force_redraw、无新输出）：历史内容不得消失（原“闪一下消失”）。
+    let next = lines(&render(&mut app, 120, 24)).join("\n");
+    assert!(next.contains("sftp-line1"), "force_redraw 后下一帧历史第 1 行丢失：\n{next}");
+    assert!(next.contains("sftp-line2"), "force_redraw 后下一帧历史第 2 行丢失：\n{next}");
+    assert!(next.contains("a.txt"), "下一帧 SFTP 面板应仍在：\n{next}");
+
+    // 再切换一次目录后（再次 force_redraw）下一帧仍保留。
+    app.force_redraw = true;
+    let _ = render(&mut app, 120, 24);
+    let after_switch = lines(&render(&mut app, 120, 24)).join("\n");
+    assert!(after_switch.contains("sftp-line1"), "再次切换后下一帧历史丢失：\n{after_switch}");
+    assert!(after_switch.contains("sftp-line2"), "再次切换后下一帧历史丢失：\n{after_switch}");
+}
+
+#[test]
+fn terminal_selection_and_history_persist_across_frames() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"select-one\r\nselect-two\r\n$ "), None);
+    app.sessions[0].term.start_selection(0, 0);
+    app.sessions[0].term.update_selection(5, 0);
+    app.sessions[0].term.end_selection();
+
+    let first = render(&mut app, 100, 24);
+    let area = app.layout.terminal;
+    assert!(first[(area.x, area.y)].modifier.contains(ratatui::style::Modifier::REVERSED), "首帧选区应高亮");
+    assert!(lines(&first).join("\n").contains("select-two"));
+
+    let second = render(&mut app, 100, 24);
+    let text = lines(&second).join("\n");
+    assert!(text.contains("select-one"), "选区存在时下一帧历史第 1 行丢失：\n{text}");
+    assert!(text.contains("select-two"), "选区存在时下一帧历史第 2 行丢失：\n{text}");
+    assert!(
+        second[(area.x, area.y)].modifier.contains(ratatui::style::Modifier::REVERSED),
+        "第二帧选区高亮应保持"
+    );
+}
+
+#[test]
+fn terminal_search_highlight_and_history_persist_across_frames() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"needle here\r\nother line\r\n$ "), None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    for c in "needle".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    let first = render(&mut app, 100, 24);
+    let area = app.layout.terminal;
+    assert_eq!(first[(area.x, area.y)].bg, Color::Yellow, "首帧搜索匹配应高亮");
+
+    let second = render(&mut app, 100, 24);
+    let text = lines(&second).join("\n");
+    assert!(text.contains("needle here"), "搜索时下一帧历史丢失：\n{text}");
+    assert!(text.contains("other line"), "搜索时下一帧历史丢失：\n{text}");
+    assert_eq!(second[(area.x, area.y)].bg, Color::Yellow, "第二帧搜索匹配高亮应保持");
+}
+
+#[test]
+fn placeholders_and_readonly_content_persist_across_frames() {
+    // Pending 空终端占位连续两帧显示。
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Pending, None, None);
+    let first = lines(&render(&mut app, 100, 24)).join("\n");
+    let second = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(first.contains("正在连接") && second.contains("正在连接"), "Pending 占位丢失：\n{second}");
+
+    // Disconnected 只读内容连续两帧保留。
+    let mut app = app_with_hosts();
+    record_in_state(
+        &mut app,
+        SessionState::Disconnected,
+        Some(b"readonly-line1\r\nreadonly-line2\r\n$ "),
+        Some(SshFailure::ConnectionClosed),
+    );
+    let _ = render(&mut app, 100, 24);
+    let second = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(second.contains("readonly-line1"), "Disconnected 下一帧内容丢失：\n{second}");
+    assert!(second.contains("readonly-line2"), "Disconnected 下一帧内容丢失：\n{second}");
+
+    // Failed 空终端占位连续两帧显示。
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Failed, None, Some(SshFailure::ConnectionClosed));
+    let _ = render(&mut app, 100, 24);
+    let second = lines(&render(&mut app, 100, 24)).join("\n");
+    assert!(second.contains("连接失败"), "Failed 占位丢失：\n{second}");
+    assert!(second.contains("按 R 重试"), "Failed 重试提示丢失：\n{second}");
+}
+
+#[test]
+fn terminal_history_survives_resize_between_frames() {
+    let mut app = app_with_hosts();
+    record_in_state(&mut app, SessionState::Connected, Some(b"resize-line1\r\nresize-line2\r\n$ "), None);
+    let _ = render(&mut app, 120, 24);
+
+    // 模拟窗口缩小：更新终端尺寸并渲染新尺寸帧，再渲染一帧确认历史仍在。
+    app.sessions[0].term.resize(70, 16);
+    let after_resize = lines(&render(&mut app, 80, 20)).join("\n");
+    assert!(after_resize.contains("resize-line1"), "resize 后历史第 1 行丢失：\n{after_resize}");
+    assert!(after_resize.contains("resize-line2"), "resize 后历史第 2 行丢失：\n{after_resize}");
+    let next = lines(&render(&mut app, 80, 20)).join("\n");
+    assert!(next.contains("resize-line1"), "resize 后下一帧历史第 1 行丢失：\n{next}");
+    assert!(next.contains("resize-line2"), "resize 后下一帧历史第 2 行丢失：\n{next}");
+}
