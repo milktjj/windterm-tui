@@ -1,27 +1,31 @@
 # frozen_string_literal: true
 
-# Source-build formula for wtui (package/crate name: windterm-tui).
-# Published in the homebrew-tap repository (github.com/milktjj/homebrew-tap).
 class Wtui < Formula
   desc "WindTerm-like TUI SSH client with SFTP and encrypted credential vault"
   homepage "https://github.com/milktjj/windterm-tui"
-  url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-src.tar.gz"
-  sha256 "f743874854c7da40a9f4c2efed2faf2bbf6f8367f93de4f7f969b8fbf17cc32d"
+  version "0.1.0"
   license "MIT"
-  head "https://github.com/milktjj/windterm-tui.git", branch: "master"
 
-  depends_on "cmake" => :build
-  depends_on "pkgconf" => :build
-  depends_on "rust" => :build
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-aarch64-apple-darwin.tar.gz"
+      sha256 "f993be682784690d7f383ced30868b93a1016cd473dba8e2c1007b34968ce361"
+    else
+      url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-x86_64-apple-darwin.tar.gz"
+      sha256 "edda7baab0c19a665ff18d14363b0bf020e693b931eab80b22f431fbf857a6fd"
+    end
+  end
+
+  on_linux do
+    url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "55441338e6af483a33be451ba1a4d46c36b5fbe677d9bf7eb43c876f340dc0ac"
+  end
 
   def install
-    # Crate is named `windterm-tui`; it builds the `wtui` binary
-    # (default-run = "wtui"), which std_cargo_args installs into bin.
-    system "cargo", "install", *std_cargo_args
+    bin.install "wtui"
   end
 
   test do
-    output = shell_output("#{bin}/wtui --help")
-    assert_match "wtui", output
+    assert_match "wtui", shell_output("#{bin}/wtui --help")
   end
 end
