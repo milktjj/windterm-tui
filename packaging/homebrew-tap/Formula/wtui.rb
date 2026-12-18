@@ -1,24 +1,24 @@
 # frozen_string_literal: true
 
 class Wtui < Formula
-  desc "WindTerm-like TUI SSH client with SFTP and encrypted credential vault"
+  desc "WindTerm-like TUI SSH client with SFTP, forwarding, proxy and encrypted credential vault"
   homepage "https://github.com/milktjj/windterm-tui"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-aarch64-apple-darwin.tar.gz"
-      sha256 "f993be682784690d7f383ced30868b93a1016cd473dba8e2c1007b34968ce361"
+      url "https://github.com/milktjj/windterm-tui/releases/download/v0.2.0/wtui-0.2.0-aarch64-apple-darwin.tar.gz"
+      sha256 "9e58dc09ff7e2376709ade407d7737277468946230bc0f688e755743632fad7e"
     else
-      url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-x86_64-apple-darwin.tar.gz"
-      sha256 "edda7baab0c19a665ff18d14363b0bf020e693b931eab80b22f431fbf857a6fd"
+      url "https://github.com/milktjj/windterm-tui/releases/download/v0.2.0/wtui-0.2.0-x86_64-apple-darwin.tar.gz"
+      sha256 "2210b0cee73327a6123f9085b1fe52178738b8339b461a8c53669d6d6a418abb"
     end
   end
 
   on_linux do
-    url "https://github.com/milktjj/windterm-tui/releases/download/v0.1.0/wtui-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "55441338e6af483a33be451ba1a4d46c36b5fbe677d9bf7eb43c876f340dc0ac"
+    url "https://github.com/milktjj/windterm-tui/releases/download/v0.2.0/wtui-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "60c671b658b6c4895aed40c33d9723a1eb355c16f87e7dd3cb415a9ade0dc5d8"
   end
 
   def install
