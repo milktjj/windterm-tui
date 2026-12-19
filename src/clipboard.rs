@@ -6,11 +6,14 @@
 //!   * Linux 依次尝试 `wl-copy` / `wl-paste`、`xclip`、`xsel`；
 //!   * 复制失败时退回到 **OSC 52**（把转义序列发给外层终端，由外层终端写入剪贴板）；
 //!   * 粘贴没有 OSC 52 对应能力，没有可用命令时给出清晰的错误提示。
+//!   * Windows 不在 v0.6 发行范围：不启用未验证的命令后端，复制/粘贴返回明确“不支持”错误。
 //!
 //! 所有外部命令都不存在时只会返回 [`ClipboardError`]，**不会 panic**，
 //! 因此在没有显示环境（CI、SSH、无 X11/Wayland）里也是安全的。
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::Write;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 
 /// 剪贴板操作失败。
@@ -80,7 +83,7 @@ impl ClipboardBackend for SystemClipboard {
                 Err(e) => self.osc52_fallback(text, e),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             let mut last_err = String::from("没有找到可用的剪贴板命令");
             for (prog, args) in copy_commands() {
@@ -91,6 +94,13 @@ impl ClipboardBackend for SystemClipboard {
             }
             self.osc52_fallback(text, last_err)
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = text;
+            Err(ClipboardError::Unavailable(
+                "当前平台暂不支持系统剪贴板（v0.6 仅支持 Linux 与 macOS）".to_string(),
+            ))
+        }
     }
 
     fn paste(&self) -> Result<String, ClipboardError> {
@@ -98,7 +108,7 @@ impl ClipboardBackend for SystemClipboard {
         {
             run_pbpaste()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             let mut last_err = String::from("没有找到可用的剪贴板命令");
             for (prog, args) in paste_commands() {
@@ -109,11 +119,18 @@ impl ClipboardBackend for SystemClipboard {
             }
             Err(ClipboardError::Unavailable(format!("{last_err}（OSC 52 只能写入、不能读取剪贴板）")))
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err(ClipboardError::Unavailable(
+                "当前平台暂不支持系统剪贴板（v0.6 仅支持 Linux 与 macOS）".to_string(),
+            ))
+        }
     }
 }
 
 impl SystemClipboard {
     /// OSC 52 兜底。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn osc52_fallback(&self, text: &str, last_err: String) -> Result<(), ClipboardError> {
         if !self.osc52_fallback {
             return Err(ClipboardError::Unavailable(last_err));
@@ -123,7 +140,7 @@ impl SystemClipboard {
 }
 
 /// 复制命令候选（按优先级）。
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn copy_commands() -> Vec<(&'static str, Vec<&'static str>)> {
     let mut list = Vec::new();
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -135,7 +152,7 @@ fn copy_commands() -> Vec<(&'static str, Vec<&'static str>)> {
 }
 
 /// 粘贴命令候选（按优先级）。
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn paste_commands() -> Vec<(&'static str, Vec<&'static str>)> {
     let mut list = Vec::new();
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -147,6 +164,7 @@ fn paste_commands() -> Vec<(&'static str, Vec<&'static str>)> {
 }
 
 /// 运行一个复制命令，把文本送进它的标准输入。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_copy_command(prog: &str, args: &[&str], text: &str) -> Result<(), String> {
     let mut child = Command::new(prog)
         .args(args)
@@ -167,6 +185,7 @@ fn run_copy_command(prog: &str, args: &[&str], text: &str) -> Result<(), String>
 }
 
 /// 运行一个粘贴命令，读取它的标准输出。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_paste_command(prog: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(prog)
         .args(args)
@@ -307,7 +326,7 @@ mod tests {
         assert!(paste.is_ok() || paste.is_err());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_command_lists_are_prioritised() {
         let copy = copy_commands();

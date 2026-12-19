@@ -3,6 +3,8 @@
 > 状态：需求设计 v0.6（2026-12-18），**已实现并通过自动验收（见实现状态与 §14）**。v0.2 已吸收主人对 v0.1 讨论项的决定；v0.3 新增凭证-主机配对、登录凭证选择、凭证列表显示用户名、主密码验证后查看密码明文（§11）；v0.4 新增认证失败后重新输入密码/更换凭证（§12）；v0.5 新增主机分组与主机/组颜色块标识（§13）；**v0.6 根据 DeepSeek Flash（DeepSeek 官方渠道）评审意见修正设计矛盾、交互优先级、数据迁移与安全细节（见 §14）**；今晚实现阶段 A–F 一并完成（按 §9 批次顺序，自动验收与手工终端矩阵分离）。
 >
 > 实现状态（2026-12-18）：阶段 A–D + F 已按本需求实现并通过自动验收（最终提交 `912d41a`，已推送 GitHub；实现批次提交 `8dfe1d4`/`121bd2a`/`d6d5e09`/`9c2294c`/`912d41a`）；验收结果与如实记录的差异见 `docs/TEST_REPORT.md` §21，macOS 真终端 Mod 矩阵见 `docs/MACOS_TEST_CHECKLIST.md` §11（真机待验证）。本文件已确认需求内容未改动。
+>
+> 批次 B 复核修复（2026-12-20）：跨平台按键适配与输入语义的实现边界、平台支持范围及冲突规则见 §3.3；**Windows 未支持，不在 v0.6 发行范围**（仅保留可编译的 `Win` 键名标签抽象，不提供未验证运行时）。验收记录见 `docs/TEST_REPORT.md` §24。
 > 基线：master `8f89262`（v0.2.2 之后）。
 
 ## 0. 主人已确认的决策（v0.2）
@@ -125,6 +127,19 @@ enum Container {
 | 终端模式 | 默认 Alt/Ctrl 给远端；窗口 Mod 绑定仅在命令模式生效 | `window_mod_in_terminal=false` 可配；true 时终端模式也拦截窗口键 |
 
 > 命令模式现有单键（`w` 关闭当前会话/Tab 等）保持不变；Mod 组合是独立层。若终端模式需要即时窗口操作，按 `Esc`/切换命令模式或用 `window_mod_in_terminal=true`。
+>
+> 批次 B 实现备注：上表为原始需求草案；分屏别名、保留快捷键与窗口 `Esc` 冲突校验的具体实现以 §3.3 为准。
+
+### 3.3 批次 B 实现备注（平台边界、终端适配与按键语义）
+
+以下为 2026-12-20 批次 B（B1–B5）复核修复后的实现边界，不改变 §3.1/§3.2 的已确认需求，仅记录范围裁剪与可验证行为：
+
+* **平台边界（B1）**：v0.6 正式支持/发行范围为 **Linux x86_64 与 macOS arm64（Apple Silicon）**；**Windows 未支持，不在 v0.6 发行范围**。原因：`src/fsutil.rs` 的跨进程写锁与 0600 私有权限、`src/clipboard.rs` 的 `pbcopy/pbpaste` / `wl-copy`·`xclip`·`xsel` 后端、信号处理与终端输入协议均为 Unix/macOS 路径。代码仅提供可编译、可单测的键名标签抽象（`src/platform.rs`：macOS `Cmd`、Linux `Super`、Windows `Win`），不提供未验证的 Windows 运行时；非 Linux/macOS 的剪贴板操作返回明确“当前平台暂不支持”错误。
+* **终端探测与诊断（B2）**：`src/platform.rs` 读取 `TERM_PROGRAM`、`TERM`、`WTUI_SUPER_KEYS`、`WTUI_KEYBOARD_PROTOCOL`，分类 Apple Terminal / iTerm2 / kitty / WezTerm / Ghostty / tmux / screen / generic / unknown；tmux/screen 作为外层包装优先识别并提示透传限制；分类结果与建议只使用固定文案，不回显原始环境值或秘密。`auto` 按合并后的能力判定（`WTUI_SUPER_KEYS=1/0` > `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` > 本次启动增强键盘协议实际启用成功）选择 Super，否则安全回退 `Alt`；增强协议仅在 kitty/WezTerm/Ghostty/foot 等环境标记或显式 `WTUI_KEYBOARD_PROTOCOL` 下探测/尝试 push，失败静默回退。`?` 速查与 `H` 完整手册的「终端与按键适配」章节只读展示终端类型、生效 Mod、`auto` 原因与适配建议（Settings 布局与键操作不变）；真实各终端/复用器的 Super 可达性仍需按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工矩阵验证。
+* **`window_mod_key` 与分屏别名（B5）**：`window_mod_key = "auto" | "super" | "alt" | "ctrl+alt" | "ctrl+shift"`。窗口分屏别名按 Mod 区分：`Alt`/`Ctrl+Alt` 使用 `Mod+v/b`；`Super` 下 `Super+v` 与保留粘贴冲突，分屏统一使用 `Mod+Shift+v/b`；`Ctrl+Shift` 下 `Ctrl+Shift+v/b` 被保留粘贴抢占，改用 `Ctrl+Alt+Shift+v/b`；`Mod+Shift+space` 切回 Split 布局不受影响。保留剪贴板快捷键为 `Ctrl+Shift+C/V` 与平台 Super 键 `Super+C/V`（macOS `Cmd+C/V`，不含 Shift；`Cmd+Shift+V` 留给 Super 分屏别名）。`[keybindings]` 把命令模式或窗口 intent 绑到这些保留键、或把窗口 intent 绑到 `Esc`（终端模式 `Esc` 固定切回命令模式）时，覆盖会被忽略并在启动/保存时于状态栏报中文冲突错误，合法条目继续生效；默认绑定不含此类冲突。
+* **特殊键编码与 AltGr（B3）**：`src/keys.rs::encode_key` 对方向键、Home/End、Insert/Delete/PgUp/PgDn、F1–F12 使用标准 xterm 修饰序列（`CSI 1;{mod}{final}` 或 `CSI {n};{mod}~`，`mod = 1 + Shift(1) + Alt(2) + Ctrl(4)`）；无修饰保持原 SS3/CSI/波浪号序列，应用光标/应用键盘模式下带修饰改用 CSI；`Shift+Tab` 为 `ESC [Z`，`Ctrl+Tab` 保持保守 `\t`，不为 Enter/Space 发明非标准组合；`SUPER` 组合始终不转发远端。`CONTROL|ALT` + 可打印字符（如 `@`、`€`、`{}`、空格）按 AltGr 语义发送字符本身（UTF-8、无 ESC、不转 C0）；终端无法仅凭 modifier 区分 AltGr 与真实 Ctrl+Alt，因此 `window_mod_key="ctrl+alt"` 且 `window_mod_in_terminal=true` 时已注册窗口键（如 `Ctrl+Alt+h/j/k/l`）仍会拦截，欧洲键位建议选 `Alt` 或 `Super`。
+* **平台标签统一（B4）**：`Platform::super_key_label()`、`KeySpec::label()`、`WindowMod::label()`、状态栏、键位提示栏、帮助/QuickHelp 与冲突报错统一使用当前平台标签（macOS `Cmd`、Linux `Super`、Windows `Win`——仅标签）；同一界面不混用 `Cmd` 与 `Super`。
+* **范围**：本批次只做 B1–B5，不包含批次 A/C；不新增联网 crate、不修改版本号或 Formula。
 
 ---
 

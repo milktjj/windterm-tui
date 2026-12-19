@@ -1547,11 +1547,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             format!(
                 "{}·{}{}",
                 app.mode.label(),
-                app.effective_window_mod.label(),
+                app.effective_window_mod.label_for(app.platform),
                 if app.config.general.window_mod_in_terminal { "·拦截" } else { "·直通" }
             )
         } else {
-            format!("{}·{}", app.mode.label(), app.effective_window_mod.label())
+            format!("{}·{}", app.mode.label(), app.effective_window_mod.label_for(app.platform))
         }),
     ];
 

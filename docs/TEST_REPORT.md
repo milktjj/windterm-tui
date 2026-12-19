@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui`（需求复核批次 A 在隔离 worktree 验收） |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-20（需求复核批次 A，A1–A5；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
+| 测试时间 | 2026-12-20（需求复核批次 A/B 合并验收；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（651 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；需求复核批次 A 见 §24）**；macOS/真实 kitty 类终端 Mod 与协议恢复矩阵仍待手工验证，不阻塞 Linux 自动验收 |
+| 总体结论 | **全部通过（自动化测试与 1 个 PTY 冒烟脚本，0 失败；批次 A 见 §24，批次 B 见 §25）**；macOS 真机 Mod 矩阵与真实终端适配待人工验证，不阻塞 Linux 自动验收 |
 
 ---
 
@@ -1475,7 +1475,7 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 
 ### 21.3 实现差异与已知限制（如实记录）
 
-- **Mod 自适应的能力探测**：`auto` 仅在显式环境标记 `WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 时选择 Super；未确认时一律回退 Alt（不做事件丢失猜测）。程序未在运行时主动推送 kitty keyboard protocol 序列，Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Super 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 在 macOS 真机手工验证。
+- **Mod 自适应的能力探测**：`auto` 仅在显式环境标记 `WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 时选择 Super；未确认时一律回退 Alt（不做事件丢失猜测）。合并后（批次 A）仅在 kitty/WezTerm/Ghostty/foot 环境标记或显式 `WTUI_KEYBOARD_PROTOCOL` 下探测并 push 增强键盘协议，失败/普通终端静默回退 Alt；Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Super 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 在 macOS 真机手工验证。
 - **`restore_auto_connect = true` 的安全范围**：自动连接仅针对“公钥认证 + 有私钥路径 + 无 `key_passphrase_ref` + 无 `credential_refs`”的安全候选；密码类和带绑定凭据的主机保持待连接占位，由用户按 Enter/R/双击触发 §11.3 解析，避免静默使用密码。
 - **完整手册搜索**为单次 `/查询` 跳转首命中、`n` 跳下一处（不回绕到首项、无高亮）；没有扩展为多词/正则搜索。
 - **远端 shell 彩色输出**：PTY 仅传递 TERM/COLORTERM；彩色提示符、`ls` 配色仍取决于远端 shell 配置，无法由 TUI 单方面保证。
@@ -1537,3 +1537,99 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 * 嵌套 Tabbed/Stacked 标题条未提供 `✕`/中键关闭；现有 `Mod+Shift+q/x`、命令模式 `w` 与 Pane/会话栏关闭路径保持可用。
 * 工作区 `● ` 仅表示绑定 Pane 处于 `Connected/Authenticating/Reconnecting`；未读标记因无事件源尚未定义。
 * 按本次任务约束，未实现批次 B/C 的完整键盘诊断面板、bracketed paste/focus 事件、标题关闭控件或未读事件跟踪。
+
+---
+
+## 25. 批次 B：跨平台按键适配与输入语义修复（2026-12-20）
+
+本节对应《键盘/多平台按键/鼠标/遗漏需求复核》中的 **批次 B（B1–B5）**；与批次 A 合并后由 §24/§25 统一受理，未改版本号、Formula，未引入新依赖。基线为 master `3eabcd4`（634 个测试）；批次 B 单独为 654 个测试（+20），合并后数量见顶部与 §25.4。
+
+### 25.1 改动文件
+
+| 文件 | 改动摘要 |
+| --- | --- |
+| `src/platform.rs`（新增） | 平台/终端探测纯函数：`Platform`（`MacOs`/`Linux`/`Windows`，`super_key_label()` → `Cmd`/`Super`/`Win`、`is_release_supported()` Windows=false）、`TerminalKind`（Apple Terminal / iTerm2 / kitty / WezTerm / Ghostty / tmux / screen / generic / unknown）、`TerminalEnv`（读取 `TERM_PROGRAM`/`TERM`/`WTUI_SUPER_KEYS`/`WTUI_KEYBOARD_PROTOCOL`，tmux/screen 外层优先）与 `super_keyboard_confirmed_from()`。4 个单测。 |
+| `src/lib.rs` | 导出 `platform` 模块。 |
+| `src/keybind.rs` | 新增 `KeySpec::label_for(Platform)`、`KeyChord::display_for(Platform)`；`label()`/`display()` 委托当前平台，不再硬编码 `Cmd`；修饰键显示顺序统一为 Ctrl、Alt、Super 平台标签、Shift。新增三平台标签测试。 |
+| `src/keys.rs` | `encode_key`：方向键、Home/End、Insert/Delete/PgUp/PgDn、F1–F12 标准 xterm 修饰序列（`CSI 1;{mod}{final}` / `CSI {n};{mod}~`，mod=1+Shift+Alt×2+Ctrl×4）；应用光标/应用键盘模式无修饰保持 SS3、带修饰改用 CSI；Shift+Tab → `ESC [Z`、Ctrl+Tab 保守 `\t`、Enter/Space 不发明序列；AltGr（`CONTROL|ALT` + 可打印字符）直接发送 UTF-8 字符，不转 C0/不加 ESC；SUPER 组合始终返回 `None`；新增 `ALTGR_NOTE`。 |
+| `src/keymap.rs` | 平台注入解析函数（`resolve_binding_for`/`resolve_bindings_for`/`resolve_table_for`/`window_bindings_for`）；`WindowMod::label_for(Platform)`；终端诊断模型 `TerminalDiagnostics`/`build_terminal_diagnostics` 并在 `?`/`H` 生成只读诊断行与「终端与按键适配」章节（不回显原始环境值）；状态栏/提示栏/帮助/QuickHelp/覆盖键统一用 `app.platform`；`split_specs` 按 Mod 避让冲突（Alt/CtrlAlt：`Mod+v/b`；Super：`Mod+Shift+v/b`；CtrlShift：`Ctrl+Alt+Shift+v/b`；`Mod+Shift+space` 不变）；`find_window_conflicts`/`find_binding_conflicts` 检测保留剪贴板快捷键（`Ctrl+Shift+C/V`、`Super+C/V`，不含 Shift）与窗口 `Esc`；`validate_overrides` 跨上下文去重；`parse_keybindings` 忽略并报错冲突覆盖。 |
+| `src/app.rs` | `App` 新增 `platform`、`terminal_env`、`super_keyboard_confirmed` 字段与 `terminal_diagnostics()`；启动时读取快照并按现有 `detect_super_keyboard_support`/`effective_window_mod` 计算生效 Mod；设置项修改 `window_mod_key` 使用存储的探测结果；新增启动/保存冲突与 AltGr/窗口层取舍测试。 |
+| `src/ui.rs` | 状态栏模式/生效 Mod 使用 `label_for(app.platform)`，与提示栏/帮助一致。 |
+| `src/clipboard.rs` | Linux 后端 cfg 精确为 `target_os = "linux"`、macOS 保持 `target_os = "macos"`；其他平台复制/粘贴返回明确的“当前平台暂不支持系统剪贴板（v0.6 仅支持 Linux 与 macOS）”错误；平台专用辅助函数/导入加 cfg，避免未验证平台误用 Linux 命令。 |
+| `README.md` | 明确 Linux x86_64 + macOS arm64 支持范围与 Windows 不支持结论；新增 §4.7.1《终端与按键适配》（终端分类表、`window_mod_key`/`WTUI_*`、平台标签、分屏别名与冲突规则、AltGr 取舍、xterm 特殊键编码）；同步快速表、帮助/冲突说明、已知限制、测试计数与项目结构。 |
+| `docs/WORKSPACE_REQUIREMENTS.md` | 顶部状态与 §3 增加批次 B 实现备注（§3.3）：Windows 不在 v0.6 发行范围、Linux/macOS 终端适配边界、`window_mod_key` 语义、分屏别名/冲突规则与 AltGr 取舍；未改动已确认需求正文。 |
+| `docs/TEST_REPORT.md` | 顶部汇总更新并追加本节。 |
+
+### 25.2 B1–B5 实现要点
+
+* **B1 平台边界与最小清理**：
+  * 不做完整 Windows 移植；README 与需求状态明确当前仅支持/发行 **Linux x86_64 + macOS arm64（Apple Silicon）**，**Windows 未支持、不在 v0.6 发行范围**（Unix 写锁/0600 权限、剪贴板后端、终端输入协议未移植）。
+  * `src/platform.rs` 提供可编译的键名标签抽象（Windows → `Win`）与 `is_release_supported()`；Windows 仅标签，不启用未验证运行时。
+  * `src/clipboard.rs` 对非 Linux/macOS 显式返回不支持错误，并收紧 cfg 边界；默认 Linux 构建/测试不变。
+* **B2 终端能力探测与诊断 / 引导**：
+  * 读取 `TERM_PROGRAM`、`TERM`、`WTUI_SUPER_KEYS`、`WTUI_KEYBOARD_PROTOCOL`；分类 Apple Terminal / iTerm2 / kitty / WezTerm / Ghostty / tmux / screen / generic / unknown，外层复用器 tmux/screen 优先级高于内层终端。
+  * `auto` 依据现有 `detect_super_keyboard_support()`（`WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced`）确认 Super，否则安全回退 Alt；不靠事件丢失猜测；`WTUI_SUPER_KEYS=0` 可显式否定。
+  * 诊断只读显示在 `?` 速查与 `H` 完整手册的「终端与按键适配」章节：终端分类、平台、生效 Mod、`auto` 选择/回退原因、各终端建议、tmux `extended-keys` 通用提示、Ctrl+Alt/CtrlShift 取舍、`WTUI_*` 与 AltGr 说明；只输出分类与固定文案，不回显任何原始环境值或秘密。Settings 布局与键操作保持不变。
+* **B3 `encode_key` 特殊键修饰透传与 AltGr**：
+  * xterm 修饰公式 `1 + Shift(1) + Alt(2) + Ctrl(4)`；方向键/Home/End（应用模式无修饰保持 SS3，带修饰 CSI 1;mod）、Insert/Delete/PgUp/PgDn（`CSI n~` / `CSI n;mod~`）、F1–F4（SS3 / `CSI 1;mod P/Q/R/S`）、F5–F12（`15/17/18/19/20/21/23/24~` / `CSI n;mod~`）。
+  * Shift+Tab=`ESC [Z`；Ctrl+Tab 保持 `\t`、不发明序列；Enter/Space 带修饰保持保守行为；Alt 对普通可打印字符保留 ESC 前缀，但特殊键不再双重加 ESC。
+  * `CONTROL|ALT` + 可打印字符（alpha/digit/symbol/space、Shift 组合如 `{}`）按 AltGr 直接发送字符 UTF-8（`@`、`€`、`{}`、空格、字母等），不加 ESC、不转 C0；SUPER 优先返回 `None`（含 SUPER+CTRL+ALT）。
+  * 明确记录架构取舍：无法仅凭 modifier 区分 AltGr 与真实 Ctrl+Alt；`window_mod_key="ctrl+alt"` 且 `window_mod_in_terminal=true` 时已注册窗口键（如 `Ctrl+Alt+h/j/k/l`）仍会拦截，建议欧洲键位选 Alt/Super；`window_mod_in_terminal=false` 直通时 AltGr 文本经 `encode_key` 正确发送。
+* **B4 平台标签与命名统一**：
+  * `Platform::super_key_label()`：macOS → `Cmd`，Linux → `Super`，Windows → `Win`；`KeySpec::label()` 不再硬编码 `Cmd`，`KeyChord::display()`/`WindowMod::label()` 按平台显示；修饰顺序为 `Ctrl+Alt+[Cmd|Super|Win]+Shift+Key`。
+  * 状态栏（`ui.rs`）、键位提示栏（`key_bar_items`）、窗口绑定显示、帮助/QuickHelp、覆盖显示与冲突报错统一使用同一平台标签（注入 `App::platform` 测试 Mac/Linux/Windows 三平台一致，不混用 `Cmd` 与 `Super`）。
+  * 对非字母键名（方向键/PgUp 等）保持既有显示；窗口默认字符键继续紧凑小写显示，空格显示为 `Space`。
+* **B5 冲突校验与 split 别名条件**：
+  * 保留剪贴板快捷键集合与剪贴板层实际优先级一致：`Ctrl+Shift+C/V`、平台 `Super+C/V`（无额外 Shift；`Super+Shift+V` 保留为 Super 分屏别名）。
+  * `find_window_conflicts` 检测窗口解析键（覆盖与默认）是否撞保留剪贴板快捷键或绑定 `Esc`（终端模式 `Esc` 固定切回 Command）；`find_binding_conflicts` 检测命令模式覆盖撞保留剪贴板；`parse_keybindings` 在启动与 `save_config` 路径拒绝并忽略冲突覆盖，合法条目继续生效，状态栏/保存返回中文错误。
+  * 分屏别名按 Mod 修正：Alt/CtrlAlt 仅 `Mod+v/b`；Super 仅 `Mod+Shift+v/b`（`Super+v` 让位粘贴，主键不再保留不可达项）；CtrlShift 改用无冲突 `Ctrl+Alt+Shift+v/b`（`Ctrl+Shift+v/b` 被保留粘贴抢占，明确不声称可用）；`Mod+Shift+space` 不受影响。`validate_overrides` 默认绑定校验为空，跨命令焦点/窗口 Mod 的保留快捷键冲突只报告一次。
+
+### 25.3 新增/更新测试明细（+20，合计 654）
+
+* **`src/platform.rs`（新增 4 个）**：
+  * `platform_super_labels_are_stable`：Mac `Cmd` / Linux `Super` / Windows `Win`，Windows `is_release_supported()==false`。
+  * `classifies_terminal_programs_and_terms`：TERM_PROGRAM 与 TERM 各分类、wrapper 标记与未知/generic。
+  * `multiplexer_wrapper_wins_over_inner_terminal_program`：tmux/screen 外层优先于内层终端。
+  * `super_key_markers_override_and_fall_back`：`WTUI_SUPER_KEYS=1/0` 覆盖、`WTUI_KEYBOARD_PROTOCOL=kitty/kitty-enhanced`、大小写与回退。
+* **`src/keybind.rs`（+1）**：
+  * `super_labels_follow_platform_and_never_mix`：`KeySpec`/`KeyChord` 三平台标签与修饰顺序（`Cmd+C`/`Super+C`/`Win+C`、`Cmd+Shift+V`/`Super+Shift+V`/`Win+Shift+V`、含 PgUp 键名保持）。
+* **`src/app.rs`（+2）**：
+  * `batch_b_reserved_and_esc_keybinding_conflicts_reported_on_startup_and_save`：配置含 `focus_left=esc`、`split_vertical=ctrl+shift+v`、`split_horizontal=super+v` 启动即 `StatusKind::Error` 并丢弃冲突覆盖、保留合法 `quit=z`；`save_config` 对 `help=ctrl+shift+c` / `toggle_sidebar=super+v` 返回含“保留的剪贴板”的错误并仍写出配置。
+  * `batch_b_altgr_printable_text_and_ctrl_alt_window_layer_tradeoff`：Ctrl+Alt+`@` 不命中窗口 intent 且编码为 `@`；Ctrl+Alt+h 命中 `WindowFocusLeft`（已知取舍）而 `encode_key` 仍发送 `h`；Ctrl+Alt+Shift+`{` 直接发送 `{`。
+* **`src/keys.rs`（+6，并更新/替换 4 个既有测试）**：
+  * 新增 `altgr_printable_characters_are_sent_verbatim`、`arrows_use_xterm_modifier_sequences_in_both_cursor_modes`、`home_end_with_modifiers_use_csi_even_in_application_keypad_mode`、`navigation_keys_use_xterm_modifiers`、`function_keys_use_xterm_modifiers_and_keep_unmodified_sequences`、`tab_enter_space_modifiers_stay_conservative`、`xterm_modifier_encoding_formula_is_standard`；更新 `alt_prefixes_printable_characters_without_double_escaping_special_keys`、`super_combos_are_not_forwarded` 等（方向/Home/End/Insert/Delete/PgUp/PgDn/F1–F12 均覆盖 Ctrl、Alt、Shift、Ctrl+Alt；无修饰回归；SUPER+Ctrl+Alt 不转发）。
+  * 移除旧 `control_and_alt_combine_as_esc_prefix`（被 AltGr 语义取代），净增 6。
+* **`src/keymap.rs`（+5，并更新既有窗口别名/帮助期望）**：
+  * `window_split_aliases_only_exist_for_conflict_modes_and_ctrlshift_has_safe_alias`：Alt/CtrlAlt/Super/CtrlShift 分屏键生成、Super 仅 Shift 别名（`Cmd+Shift+v`）、CtrlShift `Ctrl+Alt+Shift+v/b`、`Mod+Shift+space` 不变、默认 `validate_overrides` 为空。
+  * `reserved_clipboard_and_esc_window_overrides_are_rejected`：窗口覆盖 `ctrl+shift+c/v`、`super+c/v` 报保留剪贴板冲突；窗口 `esc` 报终端模式冲突；`parse_keybindings` 忽略并给中文错误。
+  * `command_mode_overrides_cannot_shadow_reserved_clipboard_shortcuts`：命令模式覆盖到保留键被拒、跨焦点去重一次、合法 `quit` 保留。
+  * `terminal_diagnostics_cover_auto_reasons_advice_and_never_echo_env`：iTerm2 auto 回退/kitty 确认 Super/tmux extended-keys/CtrlAlt/CtrlShift 建议、`plain_text()` 稳定且不回显含哨兵的环境值。
+  * `platform_labels_stay_consistent_across_keybar_help_and_quickhelp`：Mac/Linux/Windows 注入下 `Mod:`、`窗口 Mod（…）`、`生效 Mod：…`、`Super 键标签：…` 一致，覆盖键 `Cmd+H` 不混用 `Super+H`。
+  * 更新 `window_bindings_cover_required_keys_and_override_with_full_modifiers`（Alt 不再有 Shift 分屏别名、Super 无 `Super+v`）；窗口帮助 `Mod+Shift+Space` 显示修正。
+* **`tests/ui_tests.rs`（+2，并更新 1 个既有测试）**：
+  * `help_and_quick_help_show_terminal_diagnostics_without_echoing_env`：注入 iTerm2/哨兵环境，`?` 与 `H` 均包含终端分类、平台、生效 Mod、auto 原因、Option as Meta 建议、`WTUI_*` 与 AltGr 说明，且不回显哨兵。
+  * `status_bar_key_bar_and_help_use_consistent_platform_super_labels`：Mac/Linux/Windows 注入下渲染状态栏、提示栏与帮助，标签一致且不混用。
+  * 更新 `help_modal_renders_shortcut_list`：不再断言 Linux 易误判的硬编码 `Cmd+C`，改断言平台中性复制/粘贴与 `Ctrl+Shift+C/V` 文案并保持帮助内容不截断。
+
+### 25.4 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **654 passed / 0 failed**（443 lib + 23 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 68 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 全部通过（临时 sshd；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4） |
+
+> 说明：本机沙箱默认禁止 `TcpListener::bind` / 启动临时 sshd（EPERM）；`cargo test` 与 PTY 冒烟的 SSH 集成用例在允许本地 loopback/临时 sshd 的受控环境下运行，未修改系统 sshd 配置，临时目录/进程全部清理。所有单元测试（含无网络的 443 个 lib 测试）与 UI 测试在同等代码下通过。
+
+### 25.5 已知遗留 / 风险
+
+* **Windows 未支持**：仅保留可编译的 `Win` 标签抽象与文档边界，没有 Windows 运行时/构建验收；真实 Windows 剪贴板、文件锁/权限、信号与终端输入协议未验证。
+* **真实终端与 macOS 真机矩阵**：本机为 Linux，无法在真实 Terminal.app / iTerm2 / kitty / WezTerm / Ghostty / tmux / screen 上验证 Super/修饰键可达性；终端探测分类与建议为纯函数/注入测试，真实矩阵仍按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工确认。
+* **AltGr 与 Ctrl+Alt 窗口 Mod 的不可避免冲突**：`encode_key` 无法区分 AltGr 与真实 Ctrl+Alt；`window_mod_key="ctrl+alt"` 且 `window_mod_in_terminal=true` 时已注册窗口键（`Ctrl+Alt+h/j/k/l` 等）会拦截对应 AltGr 字符；文档/帮助已建议欧洲键位优先选 Alt/Super。
+* **`auto` 与增强协议的关系（合并后）**：`WTUI_*` 仍只影响探测/显式覆盖；批次 A 会在支持的终端环境标记或显式 `WTUI_KEYBOARD_PROTOCOL` 下尝试 push 增强键盘协议，实际启用成功才允许 `auto` 选 Super；不支持/探测或 push 失败时静默回退 Alt。真实终端能力仍需手工确认。
+* **Cmd+Shift+C/V 保留范围**：当前剪贴板层只保留 `Ctrl+Shift+C/V` 与无 Shift 的 `Super+C/V`；`Super+Shift+V/B` 是 Super 分屏别名，故不纳入剪贴板保留键。若后续批次 A/C 把 `Cmd+Shift+C/V` 加入剪贴板层，需同步更新 `reserved_clipboard_action`、分屏别名与测试。
+* **Esc 窗口覆盖保守拒绝**：当前实现拒绝任何绑定到 `Esc` 的窗口覆盖（含带修饰），因为终端模式对 `KeyCode::Esc` 无论修饰都会退出；未提供更细粒度的“仅拒裸 Esc”例外，避免产生不可用绑定。
+* 本节记录批次 B 原始验收；合并批次 A 后统一状态见 §24 与 README。未改版本号、Formula；未做批次 C 内容。
+

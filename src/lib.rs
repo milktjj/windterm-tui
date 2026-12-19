@@ -12,6 +12,7 @@ pub mod keymap;
 pub mod keys;
 pub mod menu;
 pub mod persist;
+pub mod platform;
 pub mod prompt;
 pub mod proxy;
 pub mod scrolling;

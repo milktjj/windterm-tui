@@ -21,6 +21,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::platform::Platform;
+
 /// 按键解析失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyParseError {
@@ -193,8 +195,13 @@ impl KeySpec {
         }
     }
 
-    /// 可读的按键描述（用于界面提示与文档）。
+    /// 可读的按键描述（按当前平台显示 Super 标签：macOS `Cmd`、Linux `Super`、Windows `Win`）。
     pub fn label(&self) -> String {
+        self.label_for(Platform::current())
+    }
+
+    /// 可读的按键描述（显式注入平台，便于三平台标签单测与界面一致性）。
+    pub fn label_for(&self, platform: Platform) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.modifiers.contains(KeyModifiers::CONTROL) {
             parts.push("Ctrl".to_string());
@@ -202,11 +209,11 @@ impl KeySpec {
         if self.modifiers.contains(KeyModifiers::ALT) {
             parts.push("Alt".to_string());
         }
+        if self.modifiers.contains(KeyModifiers::SUPER) {
+            parts.push(platform.super_key_label().to_string());
+        }
         if self.modifiers.contains(KeyModifiers::SHIFT) {
             parts.push("Shift".to_string());
-        }
-        if self.modifiers.contains(KeyModifiers::SUPER) {
-            parts.push("Cmd".to_string());
         }
         parts.push(key_label(self.code));
         parts.join("+")
@@ -248,11 +255,16 @@ impl KeyChord {
         self.to_spec().matches(event)
     }
 
-    /// 界面显示的键名（含修饰键，如 `Ctrl+Shift+V`；单独大字母显示为 `R`）。
+    /// 界面显示的键名（含修饰键，如 `Ctrl+Shift+V`；单独大写字母显示为 `R`）。
     pub fn display(&self) -> String {
+        self.display_for(Platform::current())
+    }
+
+    /// 按显式平台生成界面显示的键名。
+    pub fn display_for(&self, platform: Platform) -> String {
         match (self.code, self.modifiers) {
             (KeyCode::Char(c), m) if m == KeyModifiers::NONE || m == KeyModifiers::SHIFT => c.to_string(),
-            _ => self.to_spec().label(),
+            _ => self.to_spec().label_for(platform),
         }
     }
 }
@@ -582,6 +594,27 @@ mod tests {
         assert_eq!(KeySpec::parse("pgup").unwrap().label(), "PgUp");
         assert_eq!(KeySpec::parse("shift+1").unwrap().label(), "Shift+1");
         assert_eq!(KeySpec::parse("!").unwrap().label(), "!");
+    }
+
+    #[test]
+    fn super_labels_follow_platform_and_never_mix() {
+        let spec = KeySpec::parse("super+c").unwrap();
+        assert_eq!(spec.label_for(Platform::MacOs), "Cmd+C");
+        assert_eq!(spec.label_for(Platform::Linux), "Super+C");
+        assert_eq!(spec.label_for(Platform::Windows), "Win+C");
+        // `cmd` 只是 `super` 的输入别名，显示始终跟随实际平台（Linux 不得显示 Cmd）。
+        let alias = KeySpec::parse("cmd+c").unwrap();
+        assert_eq!(alias.label_for(Platform::MacOs), "Cmd+C");
+        assert_eq!(alias.label_for(Platform::Linux), "Super+C");
+        assert_eq!(alias.label_for(Platform::Windows), "Win+C");
+        let chord = KeyChord::parse("super+shift+v").unwrap();
+        assert_eq!(chord.display_for(Platform::MacOs), "Cmd+Shift+V");
+        assert_eq!(chord.display_for(Platform::Linux), "Super+Shift+V");
+        assert_eq!(chord.display_for(Platform::Windows), "Win+Shift+V");
+        let pgup = KeySpec::parse("super+pgup").unwrap();
+        assert_eq!(pgup.label_for(Platform::MacOs), "Cmd+PgUp");
+        assert_eq!(pgup.label_for(Platform::Linux), "Super+PgUp");
+        assert_eq!(pgup.label_for(Platform::Windows), "Win+PgUp");
     }
 
     #[test]

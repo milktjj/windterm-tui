@@ -23,6 +23,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Focus, Modal, Mode};
 use crate::keybind::{KeyChord, KeySpec};
+use crate::keys::ALTGR_NOTE;
+use crate::platform::{Platform, TerminalEnv, TerminalKind};
 
 /// 按键上下文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,9 +659,14 @@ impl ResolvedBinding {
 /// 默认 overrides 为空时输出与静态表完全一致；被覆盖的绑定用单个 override 键替换
 /// 其全部默认别名，display 更新为 override 键名。
 pub fn resolve_binding(b: &Binding, overrides: &KeyOverrides) -> ResolvedBinding {
+    resolve_binding_for(b, overrides, Platform::current())
+}
+
+/// 按显式平台解析单条绑定（用于可注入平台标签的界面/帮助测试）。
+pub fn resolve_binding_for(b: &Binding, overrides: &KeyOverrides, platform: Platform) -> ResolvedBinding {
     let override_chord = b.intent.intent_id().and_then(|id| overrides.get(&id).copied());
     let (keys, display) = match override_chord {
-        Some(chord) => (vec![chord.to_spec()], chord.display()),
+        Some(chord) => (vec![chord.to_spec()], chord.display_for(platform)),
         None => (b.keys.to_vec(), b.display.to_string()),
     };
     ResolvedBinding {
@@ -677,12 +684,30 @@ pub fn resolve_binding(b: &Binding, overrides: &KeyOverrides) -> ResolvedBinding
 
 /// 解析某上下文下的全部绑定（已应用覆盖）。
 pub fn resolve_bindings(context: Context, overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
-    bindings_for(context).into_iter().map(|b| resolve_binding(b, overrides)).collect()
+    resolve_bindings_for(context, overrides, Platform::current())
+}
+
+/// 按显式平台解析某上下文下的全部绑定。
+pub fn resolve_bindings_for(
+    context: Context,
+    overrides: &KeyOverrides,
+    platform: Platform,
+) -> Vec<ResolvedBinding> {
+    bindings_for(context).into_iter().map(|b| resolve_binding_for(b, overrides, platform)).collect()
 }
 
 /// 解析任意静态绑定表（帮助里按小节展示全局/其它上下文时使用）。
 pub fn resolve_table(bindings: &[Binding], overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
-    bindings.iter().map(|b| resolve_binding(b, overrides)).collect()
+    resolve_table_for(bindings, overrides, Platform::current())
+}
+
+/// 按显式平台解析任意静态绑定表。
+pub fn resolve_table_for(
+    bindings: &[Binding],
+    overrides: &KeyOverrides,
+    platform: Platform,
+) -> Vec<ResolvedBinding> {
+    bindings.iter().map(|b| resolve_binding_for(b, overrides, platform)).collect()
 }
 
 /// 生效的窗口修饰键层。
@@ -704,10 +729,16 @@ impl WindowMod {
         }
     }
 
+    /// 按当前平台显示 Mod 标签（Super 在 macOS 显示 Cmd、Linux 显示 Super、Windows 显示 Win）。
     pub fn label(self) -> &'static str {
+        self.label_for(Platform::current())
+    }
+
+    /// 按显式平台显示 Mod 标签。
+    pub fn label_for(self, platform: Platform) -> &'static str {
         match self {
             WindowMod::Alt => "Alt",
-            WindowMod::Super => "Super",
+            WindowMod::Super => platform.super_key_label(),
             WindowMod::CtrlAlt => "Ctrl+Alt",
             WindowMod::CtrlShift => "Ctrl+Shift",
         }
@@ -803,14 +834,128 @@ pub fn keyboard_protocol_summary(app: &App) -> String {
     let configured = app.config.general.window_mod_key.trim().to_ascii_lowercase().replace(' ', "");
     let selection = if configured == "auto" {
         match app.effective_window_mod {
-            WindowMod::Super => "auto→Super".to_string(),
-            WindowMod::Alt => "auto→Alt".to_string(),
-            other => return format!("键盘协议:{state}（{source}）· 显式 {}", other.label()),
+            WindowMod::Super => format!("auto→{}", WindowMod::Super.label_for(app.platform)),
+            WindowMod::Alt => format!("auto→{}", WindowMod::Alt.label_for(app.platform)),
+            other => return format!("键盘协议:{state}（{source}）· 显式 {}", other.label_for(app.platform)),
         }
     } else {
-        format!("显式 {}", app.effective_window_mod.label())
+        format!("显式 {}", app.effective_window_mod.label_for(app.platform))
     };
     format!("键盘协议:{state}（{source}）· {selection}")
+}
+
+/// 终端与按键适配诊断（只读；用于 `?` 速查与 `H` 完整手册）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalDiagnostics {
+    pub terminal: TerminalKind,
+    pub platform: Platform,
+    pub configured_mod: String,
+    pub effective_mod: WindowMod,
+    pub super_confirmed: bool,
+    pub reason: String,
+    pub advice: Vec<String>,
+}
+
+impl TerminalDiagnostics {
+    /// 稳定摘要行（不包含任何原始环境变量或秘密）。
+    pub fn summary_line(&self) -> String {
+        format!(
+            "终端：{} · 平台：{} · 生效 Mod：{} · 原因：{}",
+            self.terminal.label(),
+            self.platform.label(),
+            self.effective_mod.label_for(self.platform),
+            self.reason
+        )
+    }
+
+    /// 把诊断压成纯文本（测试与日志安全核对用；不读取秘密）。
+    pub fn plain_text(&self) -> String {
+        let mut out = self.summary_line();
+        for advice in &self.advice {
+            out.push('\n');
+            out.push_str("建议：");
+            out.push_str(advice);
+        }
+        out
+    }
+}
+
+/// 构造终端适配诊断。`effective_mod` 由调用方通过 [`effective_window_mod`] 计算后注入，
+/// 生产路径使用现有 `detect_super_keyboard_support` 的结果，测试可完全注入布尔值。
+pub fn build_terminal_diagnostics(
+    env: &TerminalEnv,
+    configured_mod: &str,
+    super_confirmed: bool,
+    effective_mod: WindowMod,
+    platform: Platform,
+) -> TerminalDiagnostics {
+    let terminal = env.classify();
+    let normalized = configured_mod.trim().to_ascii_lowercase().replace(' ', "");
+    let auto = !matches!(normalized.as_str(), "super" | "alt" | "ctrl+alt" | "ctrl+shift");
+    let reason = if auto {
+        if effective_mod == WindowMod::Super {
+            format!("auto 选择 {}：已确认增强键盘协议或显式 WTUI 标记", effective_mod.label_for(platform))
+        } else {
+            format!("auto 回退 {}：未确认增强键盘协议，不靠事件丢失猜测", effective_mod.label_for(platform))
+        }
+    } else {
+        format!("显式配置 window_mod_key={normalized}")
+    };
+
+    let mut advice: Vec<String> = Vec::new();
+    if !platform.is_release_supported() {
+        advice.push("Windows 不在 v0.6 发行范围；Win 标签仅用于可编译的键名抽象，运行时未验证。".to_string());
+    }
+    advice.push(match terminal {
+        TerminalKind::AppleTerminal => {
+            "Apple Terminal 常占用 macOS Cmd 组合，auto 回退 Alt 属预期；需要 Super 时在终端设置或 window_mod_key 中显式选择，Alt 组合请在终端设置开启“将 Option 作为 Meta 发送”。".to_string()
+        }
+        TerminalKind::Iterm2 => {
+            "iTerm2 常将 Cmd 留给终端菜单，auto 回退 Alt 属预期；请在 iTerm2 键盘配置中确认映射与“Option as Meta”，或在 wtui 设置中显式选择 window_mod_key。".to_string()
+        }
+        TerminalKind::Kitty => {
+            "kitty：请确认键盘协议/增强按键上报已启用；确认后可在启动 wtui 前设 WTUI_SUPER_KEYS=1 让 auto 选择 Super。".to_string()
+        }
+        TerminalKind::WezTerm => {
+            "WezTerm：请确认键盘协议与修饰键透传已启用；确认后可在启动 wtui 前设 WTUI_SUPER_KEYS=1 让 auto 选择 Super。".to_string()
+        }
+        TerminalKind::Ghostty => {
+            "Ghostty：请确认键盘协议与修饰键透传已启用；确认后可在启动 wtui 前设 WTUI_SUPER_KEYS=1 让 auto 选择 Super。".to_string()
+        }
+        TerminalKind::Tmux => {
+            "tmux 作为外层包装可能拦截或改写修饰键；需确认 tmux 与外层终端都支持并透传扩展键（较新 tmux 可了解 set -g extended-keys on）。WTUI_* 只影响 wtui 探测，不会修改 tmux 配置。".to_string()
+        }
+        TerminalKind::Screen => {
+            "screen 作为外层包装可能限制扩展修饰键透传；请确认所用版本能力，或尽量在外层终端直接运行 wtui。".to_string()
+        }
+        TerminalKind::Generic => {
+            "未能识别具体终端；Super 可能被桌面或终端占用，auto 未确认时回退 Alt 属预期。请检查终端键盘设置，或按需显式设置 window_mod_key。".to_string()
+        }
+        TerminalKind::Unknown => {
+            "未读取到 TERM_PROGRAM/TERM；auto 无法确认键盘协议时回退 Alt。可按需设置 window_mod_key，或在确认终端支持后设 WTUI_SUPER_KEYS=1。".to_string()
+        }
+    });
+    if effective_mod == WindowMod::CtrlAlt {
+        advice.push(
+            "Ctrl+Alt 窗口 Mod 与欧洲键位 AltGr 冲突：可打印 AltGr 字符优先按文本发送，但 Ctrl+Alt+h/j/k/l 等窗口键仍会拦截；建议改用 Alt 或 Super。".to_string(),
+        );
+    }
+    if effective_mod == WindowMod::CtrlShift {
+        advice.push(
+            "Ctrl+Shift 模式保留 Ctrl+Shift+C/V 给复制/粘贴，分屏改用无冲突的 Ctrl+Alt+Shift+v/b。"
+                .to_string(),
+        );
+    }
+
+    TerminalDiagnostics {
+        terminal,
+        platform,
+        configured_mod: normalized,
+        effective_mod,
+        super_confirmed,
+        reason,
+        advice,
+    }
 }
 
 pub struct WindowBindingDef {
@@ -904,24 +1049,64 @@ pub static WINDOW_BINDINGS: &[WindowBindingDef] = &[
     wdef(KeyCode::Char('n'), true, None, Intent::WindowRenameWorkspace, "重命名工作区", 3),
 ];
 
-fn window_code_label(code: KeyCode) -> String {
+fn window_code_label(code: KeyCode, platform: Platform) -> String {
     match code {
+        // 窗口键位沿用紧凑的小写字母显示（如 Mod+Shift+v），空格/非字符键使用统一键名。
+        KeyCode::Char(' ') => "Space".to_string(),
         KeyCode::Char(c) => c.to_string(),
-        other => crate::keybind::KeySpec::plain(other).label(),
+        other => crate::keybind::KeySpec::plain(other).label_for(platform),
     }
 }
 
-fn window_display(window_mod: WindowMod, code: KeyCode, shift: bool) -> String {
-    let mut out = window_mod.label().to_string();
-    if shift {
-        out.push_str("+Shift");
+fn window_spec_display(spec: &KeySpec, platform: Platform) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if spec.modifiers.contains(KeyModifiers::CONTROL) {
+        parts.push("Ctrl".to_string());
     }
-    out.push('+');
-    out.push_str(&window_code_label(code));
-    out
+    if spec.modifiers.contains(KeyModifiers::ALT) {
+        parts.push("Alt".to_string());
+    }
+    if spec.modifiers.contains(KeyModifiers::SUPER) {
+        parts.push(platform.super_key_label().to_string());
+    }
+    if spec.modifiers.contains(KeyModifiers::SHIFT) {
+        parts.push("Shift".to_string());
+    }
+    parts.push(window_code_label(spec.code, platform));
+    parts.join("+")
 }
 
-fn window_specs(window_mod: WindowMod, def: &WindowBindingDef) -> (Vec<KeySpec>, String) {
+/// 分屏键位按当前 WindowMod 避让保留的剪贴板快捷键：
+/// * Alt / Ctrl+Alt：直接使用 `Mod+v/b`；
+/// * Super：`Super+v` 被 `Super/Cmd+V` 粘贴抢占，分屏统一改为 `Mod+Shift+v/b`
+///   （避免同一动作在不同 Mod 下混用主键/别名）；
+/// * Ctrl+Shift：`Ctrl+Shift+v/b` 被粘贴抢占，改用 `Ctrl+Alt+Shift+v/b` 无冲突替代。
+fn split_specs(window_mod: WindowMod, def: &WindowBindingDef) -> Vec<KeySpec> {
+    let Some((alias_code, alias_shift)) = def.alias else {
+        return Vec::new();
+    };
+    match window_mod {
+        WindowMod::Super => {
+            let mut mods = KeyModifiers::SUPER;
+            if alias_shift {
+                mods |= KeyModifiers::SHIFT;
+            }
+            vec![KeySpec { code: alias_code, modifiers: mods }]
+        }
+        WindowMod::CtrlShift => vec![KeySpec {
+            code: def.code,
+            modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT,
+        }],
+        WindowMod::Alt | WindowMod::CtrlAlt => {
+            vec![KeySpec { code: def.code, modifiers: window_mod.modifiers() }]
+        }
+    }
+}
+
+fn window_specs(window_mod: WindowMod, def: &WindowBindingDef) -> Vec<KeySpec> {
+    if matches!(def.intent, Intent::WindowSplitVertical | Intent::WindowSplitHorizontal) {
+        return split_specs(window_mod, def);
+    }
     let mut mods = window_mod.modifiers();
     if def.shift {
         mods |= KeyModifiers::SHIFT;
@@ -934,19 +1119,32 @@ fn window_specs(window_mod: WindowMod, def: &WindowBindingDef) -> (Vec<KeySpec>,
         }
         specs.push(KeySpec { code: alias, modifiers: am });
     }
-    (specs, window_display(window_mod, def.code, def.shift))
+    specs
 }
 
 /// 解析当前生效窗口 Mod 下的全部窗口绑定（应用 `[keybindings]` 覆盖）。
 pub fn window_bindings(window_mod: WindowMod, overrides: &KeyOverrides) -> Vec<ResolvedBinding> {
+    window_bindings_for(window_mod, overrides, Platform::current())
+}
+
+/// 按显式平台解析当前生效窗口 Mod 下的全部窗口绑定。
+pub fn window_bindings_for(
+    window_mod: WindowMod,
+    overrides: &KeyOverrides,
+    platform: Platform,
+) -> Vec<ResolvedBinding> {
     WINDOW_BINDINGS
         .iter()
         .map(|def| {
             let id = def.intent.intent_id();
             let override_chord = id.and_then(|id| overrides.get(&id).copied());
             let (keys, display) = match override_chord {
-                Some(chord) => (vec![chord.to_spec()], chord.display()),
-                None => window_specs(window_mod, def),
+                Some(chord) => (vec![chord.to_spec()], chord.display_for(platform)),
+                None => {
+                    let specs = window_specs(window_mod, def);
+                    let display = specs.first().map(|s| window_spec_display(s, platform)).unwrap_or_default();
+                    (specs, display)
+                }
             };
             ResolvedBinding {
                 intent: def.intent,
@@ -969,10 +1167,60 @@ pub fn window_intent_for_key(
     window_mod: WindowMod,
     overrides: &KeyOverrides,
 ) -> Option<Intent> {
-    window_bindings(window_mod, overrides)
+    window_bindings_for(window_mod, overrides, Platform::current())
         .into_iter()
         .find(|binding| binding.matches(key))
         .map(|binding| binding.intent)
+}
+
+/// 返回该按键是否属于全局保留的剪贴板快捷键（Ctrl+Shift+C/V 或 Super+C/V）。
+///
+/// `Super+Shift+v/b` 不在此列：它们是 Super 模式下避开 Cmd+V 的分屏别名；
+/// `Super+Shift+C` 也暂不保留（当前剪贴板层只匹配无 Shift 的 Super+C/V）。
+/// 若后续批次 A/C 把 `Cmd+Shift+C/V` 加入剪贴板层，需同步更新此处与分屏绑定。
+fn reserved_clipboard_action(spec: &KeySpec) -> Option<&'static str> {
+    let modifiers = spec.modifiers
+        & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER);
+    let letter = match spec.code {
+        KeyCode::Char(c) if c.is_ascii_alphabetic() => c.to_ascii_lowercase(),
+        _ => return None,
+    };
+    const CTRL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
+    if letter == 'c' && modifiers == CTRL_SHIFT {
+        return Some("复制");
+    }
+    if letter == 'v' && modifiers == CTRL_SHIFT {
+        return Some("粘贴");
+    }
+    if letter == 'c' && modifiers == KeyModifiers::SUPER {
+        return Some("复制");
+    }
+    if letter == 'v' && modifiers == KeyModifiers::SUPER {
+        return Some("粘贴");
+    }
+    None
+}
+
+fn window_spec_conflict_message(window_mod: WindowMod, intent: IntentId, spec: &KeySpec) -> Option<String> {
+    let platform = Platform::current();
+    let key_display = window_spec_display(spec, platform);
+    if let Some(action) = reserved_clipboard_action(spec) {
+        return Some(format!(
+            "窗口按键冲突（{}）：{} 的 {} 被保留的剪贴板{}快捷键抢占",
+            window_mod.label_for(platform),
+            intent.as_str(),
+            key_display,
+            action
+        ));
+    }
+    if spec.code == KeyCode::Esc {
+        return Some(format!(
+            "窗口按键冲突（{}）：{} 绑定 Esc，但终端模式 Esc 固定切回命令模式；请改用其它按键",
+            window_mod.label_for(platform),
+            intent.as_str()
+        ));
+    }
+    None
 }
 
 /// 检测窗口层按键冲突（覆盖与默认/另一覆盖撞键）。
@@ -984,12 +1232,26 @@ pub fn find_window_conflicts(window_mod: WindowMod, overrides: &KeyOverrides) ->
             let override_chord = id.and_then(|id| overrides.get(&id).copied());
             let (specs, is_override) = match override_chord {
                 Some(chord) => (vec![chord.to_spec()], true),
-                None => (window_specs(window_mod, def).0, false),
+                None => (window_specs(window_mod, def), false),
             };
             (def, id, specs, is_override)
         })
         .collect::<Vec<_>>();
     let mut out = Vec::new();
+    // 保留快捷键/终端保留键冲突：即使不与其他窗口绑定相撞也必须拒绝或警告。
+    for (_def, id, specs, _is_override) in &entries {
+        let Some(intent) = id else { continue };
+        for spec in specs {
+            if let Some(message) = window_spec_conflict_message(window_mod, *intent, spec) {
+                out.push(KeyConflict {
+                    context: Context::WindowMod,
+                    intent: *intent,
+                    other_intent: None,
+                    message,
+                });
+            }
+        }
+    }
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {
             let (ad, aid, aspecs, aov) = &entries[i];
@@ -1099,6 +1361,29 @@ pub fn find_binding_conflicts(context: Context, overrides: &KeyOverrides) -> Vec
         .collect();
 
     let mut conflicts = Vec::new();
+    // 全局剪贴板快捷键在命令模式单键之前处理；任何覆盖到这些组合的条目都不可达。
+    for entry in &entries {
+        if !entry.is_override {
+            continue;
+        }
+        let Some(intent) = entry.intent_id else { continue };
+        for spec in &entry.specs {
+            if let Some(action) = reserved_clipboard_action(spec) {
+                let key_display = spec.label();
+                conflicts.push(KeyConflict {
+                    context,
+                    intent,
+                    other_intent: None,
+                    message: format!(
+                        "按键冲突（{context:?}）：{} 覆盖为 {} 与保留的剪贴板{}快捷键冲突",
+                        intent.as_str(),
+                        key_display,
+                        action
+                    ),
+                });
+            }
+        }
+    }
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {
             let a = &entries[i];
@@ -1142,20 +1427,25 @@ pub fn find_binding_conflicts(context: Context, overrides: &KeyOverrides) -> Vec
 pub fn validate_overrides(overrides: &KeyOverrides) -> Vec<KeyConflict> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut push_unique = |conflict: KeyConflict, seen: &mut HashSet<String>| {
+        // 剪贴板保留键与上下文/窗口 Mod 无关，跨三个命令焦点和四种 Mod 只报告一次。
+        let key = if conflict.message.contains("保留的剪贴板") {
+            format!("reserved|{:?}|{:?}", conflict.intent, conflict.other_intent)
+        } else {
+            format!("{:?}|{:?}|{:?}", conflict.context, conflict.intent, conflict.other_intent)
+        };
+        if seen.insert(key) {
+            out.push(conflict);
+        }
+    };
     for ctx in [Context::CommandTerminal, Context::CommandSidebar, Context::CommandSftp] {
         for conflict in find_binding_conflicts(ctx, overrides) {
-            let key = format!("{:?}|{:?}|{:?}", conflict.context, conflict.intent, conflict.other_intent);
-            if seen.insert(key) {
-                out.push(conflict);
-            }
+            push_unique(conflict, &mut seen);
         }
     }
     for wm in [WindowMod::Alt, WindowMod::Super, WindowMod::CtrlAlt, WindowMod::CtrlShift] {
         for conflict in find_window_conflicts(wm, overrides) {
-            let key = format!("{:?}|{:?}|{:?}", conflict.context, conflict.intent, conflict.other_intent);
-            if seen.insert(key) {
-                out.push(conflict);
-            }
+            push_unique(conflict, &mut seen);
         }
     }
     out
@@ -2063,7 +2353,7 @@ pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
         });
     }
     items.extend(
-        resolve_bindings(context_for(app), &app.key_overrides)
+        resolve_bindings_for(context_for(app), &app.key_overrides, app.platform)
             .into_iter()
             .filter(|b| !b.hidden && (b.shown)(app))
             .map(|b| KeyBarItem {
@@ -2094,7 +2384,7 @@ pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
         });
     }
     items.push(KeyBarItem {
-        display: format!("Mod:{}", app.effective_window_mod.label()),
+        display: format!("Mod:{}", app.effective_window_mod.label_for(app.platform)),
         label: format!("模式:{} · {} · {intercept}", app.mode.label(), keyboard_protocol_summary(app)),
         enabled: true,
         priority: 3,
@@ -2313,7 +2603,7 @@ const MANUAL_LINES: &[&str] = &[
     "鼠标：顶部菜单条单击展开；右键或 Ctrl+单击主机/SFTP 行；终端拖选与滚轮；弹窗按钮/行可点击。",
     "确认框：删除主机 / 删除文件 / 断开连接 / 有活动会话时退出均有确认；Enter/y 确认，Esc/n 取消。",
     "凭证管理：C 打开；凭证管理：n 新建 e/Enter 编辑 d 删除 Esc 关闭；密码均以 * 掩码。",
-    "主机编辑 Esc 先结束字段编辑，再按取消；macOS 可用 Cmd+C/V 复制粘贴（Ctrl+Shift+C/V 亦可）。",
+    "复制/粘贴：Ctrl+Shift+C/V 在命令/终端模式均可用；平台 Super 键组合在终端传递时也可用（标签与限制见“终端与按键适配”）。",
     "端口转发：顶部菜单「转发」→ 端口转发管理…（也可全部启动/全部停止）；规则存于 forwards.toml。",
     "端口转发管理：a 新建 e 编辑 d 删除 Enter/Space 启停 Esc 关闭；规则绑定当前活动或该主机第一条已连接会话。",
     "转发规则编辑：↑/↓ 选字段，Enter 编辑/选择/切换，Ctrl+S 保存，Esc 返回；主机列表回车选择。",
@@ -2323,9 +2613,41 @@ const MANUAL_LINES: &[&str] = &[
     "回滚搜索：命令模式终端焦点按 f（菜单「视图→搜索回滚」）打开底部搜索栏；输入实时增量搜索并从最新匹配定位，Enter 进入导航态，n/N 循环下/上一个，Esc 退出并清除高亮（保留滚动位置）；SFTP 焦点 f 仍为刷新。",
     "URL：命令模式按 o（任意焦点）打开当前视口 URL（多个弹出列表选择）；命令模式终端区域 Ctrl+左键单击 URL 打开（拖动仍为选择文本）；识别 http/https/ssh/sftp/mailto，自动清理尾部标点，失败时复制到剪贴板并提示原因。",
     "快捷片段：命令模式按 S（或会话菜单「快捷命令片段…」）打开列表；a 新建 e 编辑 d 删除 Enter 发送到当前已连接会话；内容存于 config.toml 的 [[snippets]]。",
-    "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；支持无修饰或 Super/Ctrl/Alt/Shift 任意组合，未知/冲突条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
+    "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；支持无修饰或 Super/Ctrl/Alt/Shift 任意组合，未知/冲突/保留快捷键条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
     "自动锁定：general.vault_auto_lock_secs>0 时，任意键/鼠标/文本输入刷新计时；超时清空内存凭据并要求输入主密码解锁（活 SSH 会话保持，凭据请求排队待解锁后显示）；--no-vault 不启用。",
 ];
+
+/// 把终端探测与适配建议加入帮助（`?` 用 compact，`H` 完整展示）。
+fn push_terminal_adaptation_lines(out: &mut Vec<HelpLine>, app: &App, width: usize, compact: bool) {
+    let diag = app.terminal_diagnostics();
+    out.push(HelpLine { text: "终端与按键适配".to_string(), style: HelpStyle::Header });
+    for part in wrap_text(&diag.summary_line(), width, "  ") {
+        out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Dim });
+    }
+    if compact {
+        if let Some(advice) = diag.advice.first() {
+            for part in wrap_text(&format!("建议：{advice}"), width, "  ") {
+                out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Normal });
+            }
+        }
+        return;
+    }
+    for advice in &diag.advice {
+        for part in wrap_text(&format!("建议：{advice}"), width, "  ") {
+            out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Normal });
+        }
+    }
+    for part in wrap_text(
+        "WTUI_SUPER_KEYS=1/0 与 WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced 仅用于确认探测，不会自动启用终端协议；Super 标签随平台显示为 Cmd/Super/Win。",
+        width,
+        "  ",
+    ) {
+        out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Dim });
+    }
+    for part in wrap_text(ALTGR_NOTE, width, "  ") {
+        out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Dim });
+    }
+}
 
 /// `?` 一屏上下文速查（由同一 keymap 数据源生成）。
 pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
@@ -2358,32 +2680,53 @@ pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
     out.push(HelpLine {
         text: format!(
             "  生效 Mod：{} · Terminal 窗口键：{}（window_mod_in_terminal={}）",
-            app.effective_window_mod.label(),
+            app.effective_window_mod.label_for(app.platform),
             intercept,
             app.config.general.window_mod_in_terminal
         ),
         style: HelpStyle::Dim,
     });
     out.push(HelpLine { text: format!("  {}", keyboard_protocol_summary(app)), style: HelpStyle::Dim });
+    let diag = app.terminal_diagnostics();
+    out.push(HelpLine {
+        text: format!(
+            "  终端：{} · Super 键标签：{} · {}",
+            diag.terminal.label(),
+            app.platform.super_key_label(),
+            diag.reason
+        ),
+        style: HelpStyle::Dim,
+    });
+    if let Some(advice) = diag.advice.first() {
+        for part in wrap_text(&format!("建议：{advice}"), width, "  ") {
+            out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Normal });
+        }
+    }
     out.push(HelpLine { text: String::new(), style: HelpStyle::Normal });
 
-    let mut current: Vec<ResolvedBinding> = resolve_bindings(help_context(app), &app.key_overrides)
-        .into_iter()
-        .filter(|b| !b.hidden && (b.shown)(app))
-        .collect();
+    let mut current: Vec<ResolvedBinding> =
+        resolve_bindings_for(help_context(app), &app.key_overrides, app.platform)
+            .into_iter()
+            .filter(|b| !b.hidden && (b.shown)(app))
+            .collect();
     current.sort_by_key(|b| b.priority);
     current.truncate(12);
     pack_bindings(&mut out, "当前上下文（常用）", &current, width);
 
-    let mut global = resolve_table(GLOBAL_COMMAND, &app.key_overrides);
+    let mut global = resolve_table_for(GLOBAL_COMMAND, &app.key_overrides, app.platform);
     global.retain(|b| !b.hidden && b.priority <= 2);
     global.truncate(10);
     pack_bindings(&mut out, "全局快捷键", &global, width);
 
-    let mut window = window_bindings(app.effective_window_mod, &app.key_overrides);
+    let mut window = window_bindings_for(app.effective_window_mod, &app.key_overrides, app.platform);
     window.retain(|b| b.priority <= 2);
     window.truncate(10);
-    pack_bindings(&mut out, &format!("窗口 Mod（{}）", app.effective_window_mod.label()), &window, width);
+    pack_bindings(
+        &mut out,
+        &format!("窗口 Mod（{}）", app.effective_window_mod.label_for(app.platform)),
+        &window,
+        width,
+    );
     out.push(HelpLine {
         text: "  按 H 或 F1 查看完整手册；Esc/Enter 关闭".to_string(),
         style: HelpStyle::Dim,
@@ -2401,7 +2744,7 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
     pack_bindings(
         &mut out,
         "全局快捷键（命令模式单键，任意焦点，无需前缀键）",
-        &resolve_table(GLOBAL_COMMAND, &app.key_overrides),
+        &resolve_table_for(GLOBAL_COMMAND, &app.key_overrides, app.platform),
         width,
     );
 
@@ -2415,11 +2758,13 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         _ => "当前上下文",
     };
     let current_bindings: Vec<ResolvedBinding> = match ctx {
-        Context::CommandTerminal => resolve_table(COMMAND_TERMINAL_EXTRA, &app.key_overrides),
-        Context::CommandSidebar => resolve_table(COMMAND_SIDEBAR, &app.key_overrides),
-        Context::CommandSftp => resolve_table(COMMAND_SFTP, &app.key_overrides),
-        Context::TerminalMode => resolve_table(TERMINAL_MODE, &app.key_overrides),
-        Context::FilterInput => resolve_table(FILTER_INPUT, &app.key_overrides),
+        Context::CommandTerminal => {
+            resolve_table_for(COMMAND_TERMINAL_EXTRA, &app.key_overrides, app.platform)
+        }
+        Context::CommandSidebar => resolve_table_for(COMMAND_SIDEBAR, &app.key_overrides, app.platform),
+        Context::CommandSftp => resolve_table_for(COMMAND_SFTP, &app.key_overrides, app.platform),
+        Context::TerminalMode => resolve_table_for(TERMINAL_MODE, &app.key_overrides, app.platform),
+        Context::FilterInput => resolve_table_for(FILTER_INPUT, &app.key_overrides, app.platform),
         _ => Vec::new(),
     };
     pack_bindings(&mut out, ctx_title, &current_bindings, width);
@@ -2440,14 +2785,14 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         if section_ctx == ctx {
             continue;
         }
-        let refs = resolve_table(table, &app.key_overrides);
+        let refs = resolve_table_for(table, &app.key_overrides, app.platform);
         pack_bindings(&mut out, title, &refs, width);
     }
 
-    let window_refs = window_bindings(app.effective_window_mod, &app.key_overrides);
+    let window_refs = window_bindings_for(app.effective_window_mod, &app.key_overrides, app.platform);
     pack_bindings(
         &mut out,
-        &format!("窗口 Mod（{}）", app.effective_window_mod.label()),
+        &format!("窗口 Mod（{}）", app.effective_window_mod.label_for(app.platform)),
         &window_refs,
         width,
     );
@@ -2464,13 +2809,15 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         text: format!(
             "  当前模式：{}；生效 Mod：{}；Terminal 窗口键：{}（window_mod_in_terminal={}）",
             app.mode.label(),
-            app.effective_window_mod.label(),
+            app.effective_window_mod.label_for(app.platform),
             intercept,
             app.config.general.window_mod_in_terminal
         ),
         style: HelpStyle::Dim,
     });
     out.push(HelpLine { text: format!("  {}", keyboard_protocol_summary(app)), style: HelpStyle::Dim });
+
+    push_terminal_adaptation_lines(&mut out, app, width, false);
 
     out.push(HelpLine { text: "说明".to_string(), style: HelpStyle::Header });
     for text in MANUAL_LINES {
@@ -3006,7 +3353,7 @@ mod tests {
                 && b.matches(&ev(KeyCode::Char('h'), KeyModifiers::ALT))));
         assert!(alt.iter().any(|b| b.intent == Intent::WindowSplitVertical
             && b.matches(&ev(KeyCode::Char('v'), KeyModifiers::ALT))
-            && b.matches(&ev(KeyCode::Char('V'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
+            && !b.matches(&ev(KeyCode::Char('V'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
         assert!(alt.iter().any(|b| b.intent == Intent::WindowClosePane
             && b.matches(&ev(KeyCode::Char('q'), KeyModifiers::ALT | KeyModifiers::SHIFT))));
         assert!(!alt
@@ -3025,10 +3372,11 @@ mod tests {
             ),
             Some(Intent::WindowMoveToWorkspace1)
         );
-        // 显式 Super 模式下 split 主键仍可由优先级让给粘贴，但 Shift 别名存在。
+        // 显式 Super 模式下 Super+v/b 让位给粘贴，仅保留 Shift 别名。
         let sup = window_bindings(WindowMod::Super, &empty);
         assert!(sup.iter().any(|b| b.intent == Intent::WindowSplitVertical
-            && b.matches(&ev(KeyCode::Char('V'), KeyModifiers::SUPER | KeyModifiers::SHIFT))));
+            && b.matches(&ev(KeyCode::Char('V'), KeyModifiers::SUPER | KeyModifiers::SHIFT))
+            && !b.matches(&ev(KeyCode::Char('v'), KeyModifiers::SUPER))));
         assert!(sup.iter().any(|b| b.intent == Intent::WindowLayoutSplit
             && b.matches(&ev(KeyCode::Char(' '), KeyModifiers::SUPER | KeyModifiers::SHIFT))));
 
@@ -3065,5 +3413,222 @@ mod tests {
         let (ov, errs) = parse_keybindings(&raw);
         assert_eq!(ov.len(), 1, "后一个冲突覆盖应被拒绝");
         assert!(errs.iter().any(|e| e.contains("冲突")), "{errs:?}");
+    }
+
+    #[test]
+    fn window_split_aliases_only_exist_for_conflict_modes_and_ctrlshift_has_safe_alias() {
+        let empty = KeyOverrides::new();
+        let alt = window_bindings_for(WindowMod::Alt, &empty, Platform::Linux);
+        let alt_split = alt.iter().find(|b| b.intent == Intent::WindowSplitVertical).unwrap();
+        assert_eq!(alt_split.keys, vec![KeySpec::parse("alt+v").unwrap()]);
+        assert_eq!(alt_split.display, "Alt+v");
+
+        let ctrl_alt = window_bindings_for(WindowMod::CtrlAlt, &empty, Platform::Linux);
+        let ca_split = ctrl_alt.iter().find(|b| b.intent == Intent::WindowSplitVertical).unwrap();
+        assert_eq!(ca_split.keys, vec![KeySpec::parse("ctrl+alt+v").unwrap()]);
+
+        let sup = window_bindings_for(WindowMod::Super, &empty, Platform::MacOs);
+        let sup_split = sup.iter().find(|b| b.intent == Intent::WindowSplitVertical).unwrap();
+        assert_eq!(sup_split.keys.len(), 1, "Super+v 被 Cmd+V 抢占，不应仍作为分屏主键");
+        assert!(sup_split.matches(&ev(KeyCode::Char('V'), KeyModifiers::SUPER | KeyModifiers::SHIFT)));
+        assert!(!sup_split.matches(&ev(KeyCode::Char('v'), KeyModifiers::SUPER)));
+        assert_eq!(sup_split.display, "Cmd+Shift+v");
+        let sup_h = sup.iter().find(|b| b.intent == Intent::WindowSplitHorizontal).unwrap();
+        assert!(sup_h.matches(&ev(KeyCode::Char('B'), KeyModifiers::SUPER | KeyModifiers::SHIFT)));
+        // Mod+Shift+space 切回 Split 不受分屏别名调整影响。
+        assert!(sup
+            .iter()
+            .find(|b| b.intent == Intent::WindowLayoutSplit)
+            .unwrap()
+            .matches(&ev(KeyCode::Char(' '), KeyModifiers::SUPER | KeyModifiers::SHIFT)));
+
+        let ctrl_shift = window_bindings_for(WindowMod::CtrlShift, &empty, Platform::Linux);
+        let cs_split = ctrl_shift.iter().find(|b| b.intent == Intent::WindowSplitVertical).unwrap();
+        assert_eq!(
+            cs_split.keys,
+            vec![KeySpec {
+                code: KeyCode::Char('v'),
+                modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+            }],
+            "Ctrl+Shift 模式应改用无冲突替代键位"
+        );
+        assert!(cs_split.matches(&ev(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
+        )));
+        assert!(!cs_split.matches(&ev(KeyCode::Char('v'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert_eq!(cs_split.display, "Ctrl+Alt+Shift+v");
+        let cs_h = ctrl_shift.iter().find(|b| b.intent == Intent::WindowSplitHorizontal).unwrap();
+        assert!(cs_h.matches(&ev(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
+        )));
+        assert!(ctrl_shift
+            .iter()
+            .find(|b| b.intent == Intent::WindowLayoutSplit)
+            .unwrap()
+            .matches(&ev(KeyCode::Char(' '), KeyModifiers::CONTROL | KeyModifiers::SHIFT)));
+        assert!(validate_overrides(&empty).is_empty(), "默认绑定不应包含保留剪贴板快捷键冲突");
+    }
+
+    #[test]
+    fn reserved_clipboard_and_esc_window_overrides_are_rejected() {
+        for (chord, expected) in
+            [("ctrl+shift+c", "复制"), ("ctrl+shift+v", "粘贴"), ("super+c", "复制"), ("super+v", "粘贴")]
+        {
+            let mut ov = KeyOverrides::new();
+            ov.insert(IntentId::WindowFocusLeft, KeyChord::parse(chord).unwrap());
+            let conflicts = find_window_conflicts(WindowMod::Alt, &ov);
+            assert!(
+                conflicts.iter().any(|c| c.intent == IntentId::WindowFocusLeft
+                    && c.message.contains("保留的剪贴板")
+                    && c.message.contains(expected)),
+                "{chord}: {conflicts:?}"
+            );
+        }
+
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::WindowSplitVertical, KeyChord::parse("ctrl+shift+v").unwrap());
+        let conflicts = find_window_conflicts(WindowMod::CtrlShift, &ov);
+        assert!(conflicts.iter().any(|c| c.message.contains("保留的剪贴板粘贴")), "{conflicts:?}");
+
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::WindowFocusLeft, KeyChord::parse("esc").unwrap());
+        let conflicts = find_window_conflicts(WindowMod::Alt, &ov);
+        assert!(
+            conflicts.iter().any(|c| c.intent == IntentId::WindowFocusLeft
+                && c.message.contains("Esc")
+                && c.message.contains("终端模式")),
+            "{conflicts:?}"
+        );
+
+        let mut raw = BTreeMap::new();
+        raw.insert("focus_left".to_string(), "esc".to_string());
+        raw.insert("split_vertical".to_string(), "ctrl+shift+v".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert!(ov.is_empty(), "保留键冲突的覆盖应被忽略：{ov:?}");
+        assert!(errs.iter().any(|e| e.contains("focus_left") && e.contains("Esc")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("split_vertical") && e.contains("剪贴板粘贴")), "{errs:?}");
+    }
+
+    #[test]
+    fn command_mode_overrides_cannot_shadow_reserved_clipboard_shortcuts() {
+        let mut ov = KeyOverrides::new();
+        ov.insert(IntentId::Help, KeyChord::parse("ctrl+shift+v").unwrap());
+        let conflicts = find_binding_conflicts(Context::CommandTerminal, &ov);
+        assert!(
+            conflicts.iter().any(|c| c.intent == IntentId::Help && c.message.contains("保留的剪贴板粘贴")),
+            "{conflicts:?}"
+        );
+        assert_eq!(
+            validate_overrides(&ov)
+                .iter()
+                .filter(|c| c.intent == IntentId::Help && c.message.contains("保留的剪贴板"))
+                .count(),
+            1,
+            "跨命令焦点只应报告一次保留快捷键冲突"
+        );
+
+        let mut raw = BTreeMap::new();
+        raw.insert("help".to_string(), "super+c".to_string());
+        raw.insert("quit".to_string(), "z".to_string());
+        let (ov, errs) = parse_keybindings(&raw);
+        assert_eq!(ov.len(), 1, "仅合法 quit 生效：{ov:?}");
+        assert!(ov.contains_key(&IntentId::Quit));
+        assert!(!ov.contains_key(&IntentId::Help));
+        assert!(errs.iter().any(|e| e.contains("help") && e.contains("保留的剪贴板复制")), "{errs:?}");
+    }
+
+    #[test]
+    fn terminal_diagnostics_cover_auto_reasons_advice_and_never_echo_env() {
+        let iterm =
+            crate::platform::TerminalEnv::from_values(Some("iTerm.app"), Some("xterm-256color"), None, None);
+        let fallback = effective_window_mod("auto", false);
+        let diag = build_terminal_diagnostics(&iterm, "auto", false, fallback, Platform::MacOs);
+        assert_eq!(diag.terminal, TerminalKind::Iterm2);
+        assert_eq!(diag.effective_mod, WindowMod::Alt);
+        assert!(diag.reason.contains("auto 回退 Alt"), "{}", diag.reason);
+        assert!(diag.advice.iter().any(|a| a.contains("Option as Meta")), "{:?}", diag.advice);
+        assert!(diag.plain_text().contains("终端：iTerm2"));
+        assert!(diag.plain_text().contains("平台：macOS"));
+
+        let kitty = crate::platform::TerminalEnv::from_values(Some("kitty"), Some("xterm-kitty"), None, None);
+        let confirmed = build_terminal_diagnostics(
+            &kitty,
+            "auto",
+            true,
+            effective_window_mod("auto", true),
+            Platform::Linux,
+        );
+        assert_eq!(confirmed.effective_mod, WindowMod::Super);
+        assert!(confirmed.reason.contains("auto 选择 Super"), "{}", confirmed.reason);
+        assert!(confirmed.advice.iter().any(|a| a.contains("WTUI_SUPER_KEYS=1")), "{:?}", confirmed.advice);
+
+        let tmux = crate::platform::TerminalEnv::from_values(None, Some("tmux-256color"), None, None);
+        let tmux_diag = build_terminal_diagnostics(&tmux, "alt", false, WindowMod::Alt, Platform::Linux);
+        assert_eq!(tmux_diag.terminal, TerminalKind::Tmux);
+        assert!(tmux_diag.reason.contains("显式配置 window_mod_key=alt"), "{}", tmux_diag.reason);
+        assert!(tmux_diag.advice.iter().any(|a| a.contains("extended-keys")), "{:?}", tmux_diag.advice);
+
+        let ctrl_alt =
+            build_terminal_diagnostics(&iterm, "ctrl+alt", false, WindowMod::CtrlAlt, Platform::MacOs);
+        assert!(ctrl_alt.advice.iter().any(|a| a.contains("AltGr")), "{:?}", ctrl_alt.advice);
+        let ctrl_shift =
+            build_terminal_diagnostics(&iterm, "ctrl+shift", false, WindowMod::CtrlShift, Platform::Linux);
+        assert!(
+            ctrl_shift.advice.iter().any(|a| a.contains("Ctrl+Alt+Shift+v/b")),
+            "{:?}",
+            ctrl_shift.advice
+        );
+
+        // 诊断只输出分类与固定建议，绝不回显原始环境值（即使其中含敏感标记）。
+        let sentinel = "ENV_SENTINEL_MUST_NOT_APPEAR_9f3d";
+        let env = crate::platform::TerminalEnv::from_values(
+            Some(sentinel),
+            Some(sentinel),
+            Some("0"),
+            Some(sentinel),
+        );
+        let safe = build_terminal_diagnostics(&env, "auto", false, WindowMod::Alt, Platform::Linux);
+        assert!(!safe.plain_text().contains(sentinel), "诊断不应回显环境原文：{}", safe.plain_text());
+    }
+
+    #[test]
+    fn platform_labels_stay_consistent_across_keybar_help_and_quickhelp() {
+        for (platform, expected) in
+            [(Platform::MacOs, "Cmd"), (Platform::Linux, "Super"), (Platform::Windows, "Win")]
+        {
+            let mut a = app();
+            a.platform = platform;
+            a.effective_window_mod = WindowMod::Super;
+            a.terminal_env = crate::platform::TerminalEnv::from_values(
+                Some("iTerm.app"),
+                Some("xterm-256color"),
+                None,
+                None,
+            );
+            a.super_keyboard_confirmed = false;
+            let items = key_bar_items(&a);
+            assert!(items.iter().any(|i| i.display == format!("Mod:{expected}")), "{platform:?}: {items:?}");
+            let help = help_lines(&a, 120).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+            assert!(help.contains(&format!("窗口 Mod（{expected}）")), "{platform:?}:\n{help}");
+            assert!(help.contains("终端与按键适配"), "{platform:?}:\n{help}");
+            assert!(help.contains("终端：iTerm2"), "{platform:?}:\n{help}");
+            assert!(help.contains("WTUI_SUPER_KEYS"), "{platform:?}:\n{help}");
+            let quick = quick_help_lines(&a, 120).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+            assert!(quick.contains(&format!("生效 Mod：{expected}")), "{platform:?}:\n{quick}");
+            assert!(quick.contains("终端：iTerm2"), "{platform:?}:\n{quick}");
+            assert!(quick.contains(&format!("Super 键标签：{expected}")), "{platform:?}:\n{quick}");
+            assert!(!quick.contains("Mod:Super") || expected == "Super", "不得混用标签：\n{quick}");
+        }
+
+        // 默认窗口键与覆盖键都必须使用同一平台标签。
+        let mut a = app();
+        a.platform = Platform::MacOs;
+        a.effective_window_mod = WindowMod::Super;
+        a.key_overrides.insert(IntentId::WindowFocusLeft, KeyChord::parse("super+h").unwrap());
+        let help = help_lines(&a, 140).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(help.contains("Cmd+H 焦点左移"), "覆盖键应显示 Cmd：\n{help}");
+        assert!(!help.contains("Super+H"), "同一界面不应混用 Super+H：\n{help}");
     }
 }

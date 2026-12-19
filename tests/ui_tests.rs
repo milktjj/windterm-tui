@@ -201,10 +201,102 @@ fn help_modal_renders_shortcut_list() {
     assert!(!text.contains("leader"), "帮助里不应再出现 leader 说明：\n{text}");
     assert!(text.contains("PgUp"), "帮助里没有回滚说明：\n{text}");
     assert!(text.contains("SFTP"), "帮助里没有 SFTP 说明：\n{text}");
-    assert!(text.contains("Cmd+C"), "帮助里没有 macOS 复制说明：\n{text}");
+    assert!(text.contains("复制/粘贴"), "帮助里没有复制粘贴说明：\n{text}");
+    assert!(text.contains("Ctrl+Shift+C/V"), "帮助里没有复制粘贴快捷键：\n{text}");
     // 帮助内容不能被裁掉（最后一行也要能看到）。
     assert!(text.contains("确认框"), "帮助的最后一行被裁掉了：\n{text}");
     assert!(text.contains("上一级"), "帮助内容被裁掉了：\n{text}");
+}
+
+#[test]
+fn help_and_quick_help_show_terminal_diagnostics_without_echoing_env() {
+    let mut app = app_with_hosts();
+    app.platform = windterm_tui::platform::Platform::MacOs;
+    app.effective_window_mod = windterm_tui::keymap::WindowMod::Alt;
+    app.super_keyboard_confirmed = false;
+    let sentinel = "ENV_SECRET_SENTINEL_BATCH_B_42";
+    app.terminal_env = windterm_tui::platform::TerminalEnv::from_values(
+        Some("iTerm.app"),
+        Some("xterm-256color"),
+        Some("0"),
+        Some(sentinel),
+    );
+
+    // `?` 一屏速查显示终端类型、生效 Mod、原因与建议，不回显原始环境值。
+    app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::QuickHelp)));
+    let text = lines(&render(&mut app, 120, 40)).join("\n");
+    assert!(text.contains("终端：iTerm2"), "速查缺少终端分类：\n{text}");
+    assert!(text.contains("生效 Mod：Alt"), "速查缺少生效 Mod：\n{text}");
+    assert!(text.contains("auto 回退 Alt"), "速查缺少 auto 原因：\n{text}");
+    assert!(text.contains("Option as Meta"), "速查缺少终端建议：\n{text}");
+    assert!(!text.contains(sentinel), "速查不应回显原始环境：\n{text}");
+
+    // `H` 完整手册包含“终端与按键适配”章节与 WTUI_* / AltGr 说明。
+    app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Help)));
+    let text = lines(&render(&mut app, 120, 120)).join("\n");
+    assert!(text.contains("终端与按键适配"), "手册缺少终端适配章节：\n{text}");
+    assert!(text.contains("终端：iTerm2"), "手册缺少终端分类：\n{text}");
+    assert!(text.contains("平台：macOS"), "手册缺少平台：\n{text}");
+    assert!(text.contains("生效 Mod：Alt"), "手册缺少生效 Mod：\n{text}");
+    assert!(text.contains("auto 回退 Alt"), "手册缺少 auto 原因：\n{text}");
+    assert!(text.contains("Option as Meta"), "手册缺少 iTerm2 建议：\n{text}");
+    assert!(text.contains("WTUI_SUPER_KEYS"), "手册缺少 WTUI_* 说明：\n{text}");
+    assert!(text.contains("AltGr"), "手册缺少 AltGr 说明：\n{text}");
+    assert!(!text.contains(sentinel), "手册不应回显原始环境：\n{text}");
+}
+
+#[test]
+fn status_bar_key_bar_and_help_use_consistent_platform_super_labels() {
+    for (platform, expected) in [
+        (windterm_tui::platform::Platform::MacOs, "Cmd"),
+        (windterm_tui::platform::Platform::Linux, "Super"),
+        (windterm_tui::platform::Platform::Windows, "Win"),
+    ] {
+        let mut app = app_with_hosts();
+        app.platform = platform;
+        app.effective_window_mod = windterm_tui::keymap::WindowMod::Super;
+        app.super_keyboard_confirmed = true;
+        app.terminal_env = windterm_tui::platform::TerminalEnv::from_values(
+            Some("kitty"),
+            Some("xterm-kitty"),
+            Some("1"),
+            None,
+        );
+        // 足够宽以显示全部提示栏项（含末尾的 Mod 摘要）。
+        let buf = render(&mut app, 600, 30);
+        let status = status_line(&buf);
+        assert!(status.contains(&format!("命令·{expected}")), "{platform:?} 状态栏 Mod 标签不一致：{status}");
+        let bar = key_bar_line(&buf);
+        assert!(bar.contains(&format!("Mod:{expected}")), "{platform:?} 提示栏 Mod 标签不一致：{bar}");
+        assert!(!bar.contains("Mod:Super") || expected == "Super", "{platform:?} 不得混用标签：{bar}");
+
+        app.modal = Some(Modal::Help);
+        let text = lines(&render(&mut app, 140, 120)).join("\n");
+        assert!(
+            text.contains(&format!("窗口 Mod（{expected}）")),
+            "{platform:?} 帮助窗口 Mod 标签不一致：\n{text}"
+        );
+        assert!(
+            text.contains(&format!("生效 Mod：{expected}")),
+            "{platform:?} 帮助生效 Mod 标签不一致：\n{text}"
+        );
+        assert!(
+            text.contains(&format!("Super 键标签：{expected}"))
+                || text.contains(&format!("平台：{}", platform.label())),
+            "{platform:?} 帮助缺少平台标签说明：\n{text}"
+        );
+        if expected != "Cmd" {
+            assert!(!text.contains("窗口 Mod（Cmd）"), "{platform:?} 帮助不应混用 Cmd：\n{text}");
+        }
+        if expected != "Super" {
+            assert!(!text.contains("窗口 Mod（Super）"), "{platform:?} 帮助不应混用 Super：\n{text}");
+        }
+        if expected != "Win" {
+            assert!(!text.contains("窗口 Mod（Win）"), "{platform:?} 帮助不应混用 Win：\n{text}");
+        }
+    }
 }
 
 #[test]

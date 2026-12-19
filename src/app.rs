@@ -28,6 +28,7 @@ use crate::keybind::{parse_specs, KeySpec};
 use crate::keymap::{self, Context, Intent, KeyOverrides};
 use crate::keys::encode_key;
 use crate::menu::{menu_items, MenuCommand, MenuKind, BAR_MENUS};
+use crate::platform::{Platform, TerminalEnv};
 use crate::proxy::ProxyAuth;
 use crate::search::{scroll_delta_to_reveal, search_terminal, SearchState};
 use crate::session::{SessionId, SessionRecord, SessionState};
@@ -2310,6 +2311,12 @@ pub struct App {
     pub effective_window_mod: keymap::WindowMod,
     /// 本次启动是否已实际成功启用终端增强键盘协议（供 auto 选择 Super 与 UI 提示）。
     pub keyboard_protocol_enabled: bool,
+    /// 当前平台（用于 `Cmd`/`Super`/`Win` 标签统一；Windows 仅标签抽象，不在 v0.6 发行范围）。
+    pub platform: Platform,
+    /// 启动时的终端环境快照（仅用于分类/诊断，不输出原始环境值）。
+    pub terminal_env: TerminalEnv,
+    /// 综合环境覆盖与实际协议启用后的 Super 键可达确认结果（可注入测试/诊断）。
+    pub super_keyboard_confirmed: bool,
     /// 上一次鼠标单击（用于双击判定）。
     pub last_click: Option<(usize, Instant)>,
     /// 双击判定窗口。
@@ -2517,10 +2524,11 @@ impl App {
 
         let clock: Box<dyn Clock> = Box::new(SystemClock);
         let last_activity = clock.now();
-        let effective_window_mod = keymap::effective_window_mod(
-            &config.general.window_mod_key,
-            keymap::detect_super_keyboard_support_for(false),
-        );
+        let platform = Platform::current();
+        let terminal_env = TerminalEnv::from_env();
+        let super_keyboard_confirmed = keymap::detect_super_keyboard_support_for(false);
+        let effective_window_mod =
+            keymap::effective_window_mod(&config.general.window_mod_key, super_keyboard_confirmed);
         let sftp_visible = config.general.sftp_visible;
         let mut app = Self {
             config,
@@ -2544,6 +2552,9 @@ impl App {
             last_prompt: None,
             effective_window_mod,
             keyboard_protocol_enabled: false,
+            platform,
+            terminal_env,
+            super_keyboard_confirmed,
             last_click: None,
             double_click_window: Duration::from_millis(500),
             next_session_id: 1,
@@ -2622,11 +2633,21 @@ impl App {
     /// 环境显式覆盖（`WTUI_SUPER_KEYS` / `WTUI_KEYBOARD_PROTOCOL`）仍由 keymap 优先处理。
     pub fn set_keyboard_protocol_enabled(&mut self, enabled: bool) {
         self.keyboard_protocol_enabled = enabled;
-        self.effective_window_mod = keymap::effective_window_mod(
-            &self.config.general.window_mod_key,
-            keymap::detect_super_keyboard_support_for(enabled),
-        );
+        self.super_keyboard_confirmed = keymap::detect_super_keyboard_support_for(enabled);
+        self.effective_window_mod =
+            keymap::effective_window_mod(&self.config.general.window_mod_key, self.super_keyboard_confirmed);
         self.force_redraw = true;
+    }
+
+    /// 当前终端/平台/生效 Mod 的只读诊断；`?` 速查与 `H` 手册共用，绝不输出原始环境或秘密。
+    pub fn terminal_diagnostics(&self) -> keymap::TerminalDiagnostics {
+        keymap::build_terminal_diagnostics(
+            &self.terminal_env,
+            &self.config.general.window_mod_key,
+            self.super_keyboard_confirmed,
+            self.effective_window_mod,
+            self.platform,
+        )
     }
 
     // ---- R7 空闲自动锁定 ----------------------------------------------------
@@ -5509,10 +5530,10 @@ impl App {
             "window_mod_key" => {
                 self.config.general.window_mod_key = crate::config::validate_window_mod_key(value)?;
                 let key_value = self.config.general.window_mod_key.clone();
-                self.effective_window_mod = keymap::effective_window_mod(
-                    &key_value,
-                    keymap::detect_super_keyboard_support_for(self.keyboard_protocol_enabled),
-                );
+                let super_confirmed =
+                    keymap::detect_super_keyboard_support_for(self.keyboard_protocol_enabled);
+                self.super_keyboard_confirmed = super_confirmed;
+                self.effective_window_mod = keymap::effective_window_mod(&key_value, super_confirmed);
             }
             "window_mod_in_terminal" => {
                 self.config.general.window_mod_in_terminal =
@@ -19427,6 +19448,81 @@ mod tests {
         a.config.snippets.clear();
         a.save_config(&path).unwrap();
         assert!(a.status.as_ref().unwrap().text.contains("") || a.status.is_some());
+    }
+
+    #[test]
+    fn batch_b_reserved_and_esc_keybinding_conflicts_reported_on_startup_and_save() {
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.insert("focus_left".into(), "esc".into());
+        cfg.keybindings.insert("split_vertical".into(), "ctrl+shift+v".into());
+        cfg.keybindings.insert("split_horizontal".into(), "super+v".into());
+        cfg.keybindings.insert("quit".into(), "z".into());
+        let a = app_with(cfg);
+        let status = a.status.clone().expect("启动应提示按键冲突");
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("focus_left") && status.text.contains("Esc"), "{}", status.text);
+        assert!(
+            status.text.contains("split_vertical") && status.text.contains("保留的剪贴板粘贴"),
+            "{}",
+            status.text
+        );
+        assert!(
+            status.text.contains("split_horizontal") && status.text.contains("保留的剪贴板粘贴"),
+            "{}",
+            status.text
+        );
+        assert_eq!(a.key_overrides.len(), 1, "仅合法覆盖生效：{:?}", a.key_overrides);
+        assert!(a.key_overrides.contains_key(&keymap::IntentId::Quit));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::WindowFocusLeft));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::WindowSplitVertical));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::WindowSplitHorizontal));
+
+        // 设置保存/配置保存入口同样拒绝保留剪贴板快捷键，合法条目保留。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.insert("quit".into(), "z".into());
+        cfg.keybindings.insert("help".into(), "ctrl+shift+c".into());
+        cfg.keybindings.insert("toggle_sidebar".into(), "super+v".into());
+        let mut a = app_with(cfg);
+        a.set_config_path(&path);
+        let err = a.save_config(&path).unwrap_err();
+        assert!(err.contains("help") && err.contains("保留的剪贴板复制"), "{err}");
+        assert!(err.contains("toggle_sidebar") && err.contains("保留的剪贴板粘贴"), "{err}");
+        let status = a.status.clone().expect("保存应返回状态错误");
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(a.key_overrides.contains_key(&keymap::IntentId::Quit));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::Help));
+        assert!(!a.key_overrides.contains_key(&keymap::IntentId::ToggleSidebar));
+        assert!(path.exists(), "配置仍应写出（仅忽略冲突条目）");
+    }
+
+    #[test]
+    fn batch_b_altgr_printable_text_and_ctrl_alt_window_layer_tradeoff() {
+        use alacritty_terminal::term::TermMode;
+
+        let overrides = keymap::KeyOverrides::new();
+        // Ctrl+Alt+@ 不是已注册窗口键，终端模式即使 window_mod_in_terminal=true 也不会被窗口层截获，
+        // 且 encode_key 按 AltGr 文本直接发送 '@'。
+        let altgr_at = KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!(keymap::window_intent_for_key(&altgr_at, keymap::WindowMod::CtrlAlt, &overrides), None);
+        assert_eq!(encode_key(&altgr_at, &TermMode::default()), Some(b"@".to_vec()));
+
+        // 已知架构冲突：Ctrl+Alt+h 已是窗口键（window_mod_in_terminal=true 时被拦截）；
+        // 在直通路径（window_mod_in_terminal=false）中 encode_key 仍按 AltGr 字符发送 'h'。
+        let altgr_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!(
+            keymap::window_intent_for_key(&altgr_h, keymap::WindowMod::CtrlAlt, &overrides),
+            Some(Intent::WindowFocusLeft)
+        );
+        assert_eq!(encode_key(&altgr_h, &TermMode::default()), Some(b"h".to_vec()));
+
+        // Ctrl+Alt+{ / } 带 Shift 的 AltGr 组合直接发送 UTF-8 字符，不叠加 ESC 前缀。
+        let altgr_brace = KeyEvent::new(
+            KeyCode::Char('{'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        );
+        assert_eq!(encode_key(&altgr_brace, &TermMode::default()), Some(b"{".to_vec()));
     }
 
     #[test]
