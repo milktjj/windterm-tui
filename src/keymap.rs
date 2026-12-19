@@ -193,6 +193,8 @@ pub enum Intent {
     WindowClosePane,
     WindowNewTab,
     WindowRenameWorkspace,
+    WindowPrevChild,
+    WindowNextChild,
 }
 
 /// 一条按键绑定。
@@ -317,6 +319,8 @@ pub enum IntentId {
     WindowClosePane,
     WindowNewTab,
     WindowRenameWorkspace,
+    WindowPrevChild,
+    WindowNextChild,
 }
 
 impl IntentId {
@@ -408,6 +412,8 @@ impl IntentId {
         IntentId::WindowClosePane,
         IntentId::WindowNewTab,
         IntentId::WindowRenameWorkspace,
+        IntentId::WindowPrevChild,
+        IntentId::WindowNextChild,
     ];
 
     /// 稳定的英文名（snake_case）。
@@ -499,6 +505,8 @@ impl IntentId {
             IntentId::WindowClosePane => "close_pane",
             IntentId::WindowNewTab => "new_tab",
             IntentId::WindowRenameWorkspace => "rename_workspace",
+            IntentId::WindowPrevChild => "prev_child",
+            IntentId::WindowNextChild => "next_child",
         }
     }
 
@@ -613,6 +621,8 @@ impl Intent {
             Intent::WindowClosePane => IntentId::WindowClosePane,
             Intent::WindowNewTab => IntentId::WindowNewTab,
             Intent::WindowRenameWorkspace => IntentId::WindowRenameWorkspace,
+            Intent::WindowPrevChild => IntentId::WindowPrevChild,
+            Intent::WindowNextChild => IntentId::WindowNextChild,
             _ => return None,
         })
     }
@@ -724,14 +734,83 @@ pub fn effective_window_mod(config_value: &str, super_confirmed: bool) -> Window
     }
 }
 
-/// 能力探测：只有显式确认增强键盘协议（或显式环境标记）时返回 true。
-pub fn detect_super_keyboard_support() -> bool {
-    match std::env::var("WTUI_SUPER_KEYS").ok().as_deref() {
+/// 能力判定（纯函数）：环境变量显式覆盖 > 实际已成功启用的增强键盘协议。
+///
+/// * `WTUI_SUPER_KEYS=1/0` 永远优先；
+/// * `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 是显式能力标记；
+/// * 否则只有调用方确认本次启动已成功启用增强协议时才允许 `auto` 选 Super。
+pub fn resolve_super_keyboard_support(
+    protocol_enabled: bool,
+    env_super: Option<&str>,
+    env_protocol: Option<&str>,
+) -> bool {
+    match env_super.map(str::trim) {
         Some("1") => return true,
         Some("0") => return false,
         _ => {}
     }
-    matches!(std::env::var("WTUI_KEYBOARD_PROTOCOL").ok().as_deref(), Some("kitty") | Some("kitty-enhanced"))
+    match env_protocol.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("kitty") | Some("kitty-enhanced") => true,
+        _ => protocol_enabled,
+    }
+}
+
+/// 当前 Super 能力依据（用于状态/帮助提示）。
+pub fn super_keyboard_support_source(
+    protocol_enabled: bool,
+    env_super: Option<&str>,
+    env_protocol: Option<&str>,
+) -> &'static str {
+    match env_super.map(str::trim) {
+        Some("1") => return "WTUI_SUPER_KEYS=1 环境覆盖",
+        Some("0") => return "WTUI_SUPER_KEYS=0 环境覆盖",
+        _ => {}
+    }
+    match env_protocol.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("kitty") | Some("kitty-enhanced") => return "WTUI_KEYBOARD_PROTOCOL 显式标记",
+        _ => {}
+    }
+    if protocol_enabled {
+        "增强键盘协议已启用"
+    } else {
+        "增强键盘协议未启用/不可用"
+    }
+}
+
+/// 能力探测：保留无参入口（仅 env 显式覆盖）；运行时使用 [`detect_super_keyboard_support_for`]。
+pub fn detect_super_keyboard_support() -> bool {
+    detect_super_keyboard_support_for(false)
+}
+
+/// 结合本次启动实际启用状态与显式环境覆盖，判断是否允许 `auto` 选 Super。
+pub fn detect_super_keyboard_support_for(protocol_enabled: bool) -> bool {
+    let env_super = std::env::var("WTUI_SUPER_KEYS").ok();
+    let env_protocol = std::env::var("WTUI_KEYBOARD_PROTOCOL").ok();
+    resolve_super_keyboard_support(protocol_enabled, env_super.as_deref(), env_protocol.as_deref())
+}
+
+/// 当前 Super 能力依据的运行时版本（读取环境变量后委托纯函数）。
+pub fn detect_super_keyboard_support_source(protocol_enabled: bool) -> &'static str {
+    let env_super = std::env::var("WTUI_SUPER_KEYS").ok();
+    let env_protocol = std::env::var("WTUI_KEYBOARD_PROTOCOL").ok();
+    super_keyboard_support_source(protocol_enabled, env_super.as_deref(), env_protocol.as_deref())
+}
+
+/// 状态栏/帮助中使用的键盘协议与 auto Mod 说明。
+pub fn keyboard_protocol_summary(app: &App) -> String {
+    let source = detect_super_keyboard_support_source(app.keyboard_protocol_enabled);
+    let state = if app.keyboard_protocol_enabled { "已启用" } else { "未启用" };
+    let configured = app.config.general.window_mod_key.trim().to_ascii_lowercase().replace(' ', "");
+    let selection = if configured == "auto" {
+        match app.effective_window_mod {
+            WindowMod::Super => "auto→Super".to_string(),
+            WindowMod::Alt => "auto→Alt".to_string(),
+            other => return format!("键盘协议:{state}（{source}）· 显式 {}", other.label()),
+        }
+    } else {
+        format!("显式 {}", app.effective_window_mod.label())
+    };
+    format!("键盘协议:{state}（{source}）· {selection}")
 }
 
 pub struct WindowBindingDef {
@@ -765,6 +844,8 @@ pub static WINDOW_BINDINGS: &[WindowBindingDef] = &[
     wdef(WC_J, false, None, Intent::WindowFocusDown, "焦点下移", 1),
     wdef(WC_K, false, None, Intent::WindowFocusUp, "焦点上移", 1),
     wdef(WC_L, false, None, Intent::WindowFocusRight, "焦点右移", 1),
+    wdef(KeyCode::Char('['), false, None, Intent::WindowPrevChild, "上一个容器子项", 2),
+    wdef(KeyCode::Char(']'), false, None, Intent::WindowNextChild, "下一个容器子项", 2),
     wdef(KeyCode::Char('1'), false, None, Intent::WindowWorkspace1, "工作区 1", 2),
     wdef(KeyCode::Char('2'), false, None, Intent::WindowWorkspace2, "工作区 2", 2),
     wdef(KeyCode::Char('3'), false, None, Intent::WindowWorkspace3, "工作区 3", 2),
@@ -2001,9 +2082,20 @@ pub fn key_bar_items(app: &App) -> Vec<KeyBarItem> {
     } else {
         "窗口键拦截"
     };
+    let window_refs = window_bindings(app.effective_window_mod, &app.key_overrides);
+    let prev_child = window_refs.iter().find(|b| b.intent == Intent::WindowPrevChild);
+    let next_child = window_refs.iter().find(|b| b.intent == Intent::WindowNextChild);
+    if let (Some(prev), Some(next)) = (prev_child, next_child) {
+        items.push(KeyBarItem {
+            display: format!("{}/{}", prev.display, next.display),
+            label: "容器子项".to_string(),
+            enabled: true,
+            priority: 2,
+        });
+    }
     items.push(KeyBarItem {
         display: format!("Mod:{}", app.effective_window_mod.label()),
-        label: format!("模式:{} · {intercept}", app.mode.label()),
+        label: format!("模式:{} · {} · {intercept}", app.mode.label(), keyboard_protocol_summary(app)),
         enabled: true,
         priority: 3,
     });
@@ -2214,7 +2306,7 @@ fn wrap_text(text: &str, width: usize, indent: &str) -> Vec<String> {
 const MANUAL_LINES: &[&str] = &[
     "默认启动在「命令」模式：按键只操作界面，不发给远端；i 或终端焦点 Enter 进入「终端」模式。",
     "终端模式按键发给远端；Esc 回命令模式；再按一次命令模式 Esc 发送原始 ESC 字节 0x1b。",
-    "Tab / Shift+Tab、h/l、←/→ 切换焦点；[ / ] 循环会话，1-9 切到第 N 条；w 关闭活动会话（活动/连接中先确认）。",
+    "Tab / Shift+Tab、h/l、←/→ 切换焦点；[ / ] 循环会话，1-9 切到第 N 条；窗口 Mod+[ / ] 循环当前/嵌套 Tabbed/Stacked 子项；w 关闭活动会话（活动/连接中先确认）。",
     "回滚：终端模式 PgUp/PgDn/Home 本地回滚（可配置）；终端焦点模式 j/k 按行、g/G 顶/底。",
     "命令模式终端焦点 PgUp/PgDn 原样发给远端；Home/End 本地回滚到顶/底。",
     "过滤：命令模式侧栏/SFTP 焦点按 / 过滤列表；Enter 确认保留结果，Esc 清空退出；终端焦点不支持过滤。",
@@ -2272,6 +2364,7 @@ pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         ),
         style: HelpStyle::Dim,
     });
+    out.push(HelpLine { text: format!("  {}", keyboard_protocol_summary(app)), style: HelpStyle::Dim });
     out.push(HelpLine { text: String::new(), style: HelpStyle::Normal });
 
     let mut current: Vec<ResolvedBinding> = resolve_bindings(help_context(app), &app.key_overrides)
@@ -2377,6 +2470,7 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         ),
         style: HelpStyle::Dim,
     });
+    out.push(HelpLine { text: format!("  {}", keyboard_protocol_summary(app)), style: HelpStyle::Dim });
 
     out.push(HelpLine { text: "说明".to_string(), style: HelpStyle::Header });
     for text in MANUAL_LINES {
@@ -2406,6 +2500,10 @@ mod tests {
     }
 
     fn ev(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn mod_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
     }
 
@@ -2767,6 +2865,135 @@ mod tests {
         assert_eq!(effective_window_mod("ctrl+alt", false), WindowMod::CtrlAlt);
         assert_eq!(effective_window_mod("ctrl+shift", false), WindowMod::CtrlShift);
         assert_eq!(WindowMod::CtrlAlt.modifiers(), KeyModifiers::CONTROL | KeyModifiers::ALT);
+    }
+
+    #[test]
+    fn auto_mod_uses_enabled_protocol_and_env_overrides_with_safe_fallback() {
+        // (a) 无协议、无 env：安全回退 Alt。
+        assert!(!resolve_super_keyboard_support(false, None, None));
+        assert_eq!(
+            effective_window_mod("auto", resolve_super_keyboard_support(false, None, None)),
+            WindowMod::Alt
+        );
+        // (b)/(d) 协议实际启用成功才选 Super；启用失败/不可用仍回退 Alt。
+        assert!(resolve_super_keyboard_support(true, None, None));
+        assert_eq!(
+            effective_window_mod("auto", resolve_super_keyboard_support(true, None, None)),
+            WindowMod::Super
+        );
+        // (c) env 显式覆盖优先于实际协议状态。
+        assert!(resolve_super_keyboard_support(false, Some("1"), None));
+        assert!(!resolve_super_keyboard_support(true, Some("0"), None));
+        assert!(resolve_super_keyboard_support(false, None, Some("kitty")));
+        assert!(resolve_super_keyboard_support(false, None, Some("kitty-enhanced")));
+        assert!(!resolve_super_keyboard_support(false, None, Some("xterm")));
+        assert!(
+            !resolve_super_keyboard_support(false, Some("0"), Some("kitty")),
+            "WTUI_SUPER_KEYS=0 应优先于协议显式标记"
+        );
+        assert_eq!(super_keyboard_support_source(true, None, None), "增强键盘协议已启用");
+        assert_eq!(super_keyboard_support_source(false, None, None), "增强键盘协议未启用/不可用");
+        assert_eq!(super_keyboard_support_source(true, Some("0"), None), "WTUI_SUPER_KEYS=0 环境覆盖");
+    }
+
+    #[test]
+    fn window_shift_digit_bindings_accept_legacy_symbols_for_alt_ctrlalt_and_super() {
+        let empty = KeyOverrides::new();
+        let pairs = [
+            ('!', '1'),
+            ('@', '2'),
+            ('#', '3'),
+            ('$', '4'),
+            ('%', '5'),
+            ('^', '6'),
+            ('&', '7'),
+            ('*', '8'),
+            ('(', '9'),
+        ];
+        for wm in [WindowMod::Alt, WindowMod::CtrlAlt, WindowMod::Super] {
+            let base = wm.modifiers();
+            for (symbol, digit) in pairs {
+                let expected = match digit {
+                    '1' => Intent::WindowMoveToWorkspace1,
+                    '2' => Intent::WindowMoveToWorkspace2,
+                    '3' => Intent::WindowMoveToWorkspace3,
+                    '4' => Intent::WindowMoveToWorkspace4,
+                    '5' => Intent::WindowMoveToWorkspace5,
+                    '6' => Intent::WindowMoveToWorkspace6,
+                    '7' => Intent::WindowMoveToWorkspace7,
+                    '8' => Intent::WindowMoveToWorkspace8,
+                    '9' => Intent::WindowMoveToWorkspace9,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    window_intent_for_key(
+                        &mod_event(KeyCode::Char(digit), base | KeyModifiers::SHIFT),
+                        wm,
+                        &empty
+                    ),
+                    Some(expected),
+                    "{wm:?} CSI-u Shift+{digit}"
+                );
+                assert_eq!(
+                    window_intent_for_key(
+                        &mod_event(KeyCode::Char(symbol), base | KeyModifiers::SHIFT),
+                        wm,
+                        &empty
+                    ),
+                    Some(expected),
+                    "{wm:?} legacy {symbol}+SHIFT"
+                );
+                assert_eq!(
+                    window_intent_for_key(&mod_event(KeyCode::Char(symbol), base), wm, &empty),
+                    None,
+                    "{wm:?} 无 SHIFT 的 {symbol} 不应移动工作区"
+                );
+                assert_eq!(
+                    window_intent_for_key(&mod_event(KeyCode::Char(digit), base), wm, &empty)
+                        .map(|i| i != expected),
+                    Some(true),
+                    "{wm:?} 无 SHIFT 的 {digit} 应保留切换工作区语义"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn child_switch_bindings_are_in_quick_help_full_help_and_key_bar() {
+        let mut a = app();
+        a.effective_window_mod = WindowMod::Alt;
+        a.config.general.window_mod_key = "alt".to_string();
+        let empty = KeyOverrides::new();
+
+        assert_eq!(
+            window_intent_for_key(&mod_event(KeyCode::Char('['), KeyModifiers::ALT), WindowMod::Alt, &empty),
+            Some(Intent::WindowPrevChild)
+        );
+        assert_eq!(
+            window_intent_for_key(&mod_event(KeyCode::Char(']'), KeyModifiers::ALT), WindowMod::Alt, &empty),
+            Some(Intent::WindowNextChild)
+        );
+
+        let quick =
+            quick_help_lines(&a, 120).into_iter().map(|line| line.text).collect::<Vec<_>>().join("\n");
+        assert!(quick.contains("Alt+[ 上一个容器子项"), "quick help 缺少上一个子项：\n{quick}");
+        assert!(quick.contains("Alt+] 下一个容器子项"), "quick help 缺少下一个子项：\n{quick}");
+
+        let help = help_lines(&a, 120).into_iter().map(|line| line.text).collect::<Vec<_>>().join("\n");
+        assert!(help.contains("Alt+[ 上一个容器子项"), "完整帮助缺少上一个子项：\n{help}");
+        assert!(help.contains("Alt+] 下一个容器子项"), "完整帮助缺少下一个子项：\n{help}");
+        assert!(
+            help.contains("窗口 Mod+[ / ] 循环当前/嵌套 Tabbed/Stacked 子项"),
+            "手册说明缺少容器切换：\n{help}"
+        );
+
+        let items = key_bar_items(&a);
+        assert!(
+            items
+                .iter()
+                .any(|item| item.display == "Alt+[/Alt+]" && item.label == "容器子项" && item.enabled),
+            "状态栏键位提示缺少容器子项切换：{items:?}"
+        );
     }
 
     #[test]

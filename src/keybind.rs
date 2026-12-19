@@ -14,7 +14,9 @@
 //! * 修饰键名不区分大小写（`CTRL` / `Ctrl` / `ctrl` 等价）；
 //! * 字母按键**区分大小写**：大写 spec（`R`、`shift+r`，规范化为同一大写 chord）只匹配
 //!   “大写语义事件”（`Char('A'..='Z')` 或小写字母 + SHIFT）；小写 spec 只匹配小写且无 SHIFT；
-//! * 非字母按键（符号、数字、功能键）按最终字符/KeyCode 精确比较并忽略 SHIFT 位；
+//! * 非字母符号/功能键按最终字符/KeyCode 精确比较并忽略 SHIFT 位；
+//! * 数字键区分 Shift：`shift+1` 同时接受 CSI-u/kitty 的 `Char('1')+SHIFT` 与传统终端的
+//!   `Char('!')+SHIFT`（`!@#$%^&*(` 对应 `1..=9`，`)` 对应 `0`），无 SHIFT 的 `!` 不命中；
 //! * 除 Shift 外的修饰键（Ctrl/Alt/Super）必须精确相等。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -57,6 +59,23 @@ fn mask(mods: KeyModifiers) -> KeyModifiers {
 /// 非 Shift 修饰位（匹配字母/非字母时都需要精确相等）。
 fn non_shift(mods: KeyModifiers) -> KeyModifiers {
     mask(mods) & !KeyModifiers::SHIFT
+}
+
+/// 传统终端在 Shift+数字后上报的最终符号 → 原始数字。
+fn shifted_digit_symbol(c: char) -> Option<char> {
+    match c {
+        '!' => Some('1'),
+        '@' => Some('2'),
+        '#' => Some('3'),
+        '$' => Some('4'),
+        '%' => Some('5'),
+        '^' => Some('6'),
+        '&' => Some('7'),
+        '*' => Some('8'),
+        '(' => Some('9'),
+        ')' => Some('0'),
+        _ => None,
+    }
 }
 
 /// 事件是否具有“大写语义”：`Char('A'..='Z')` 或小写字母 + SHIFT。
@@ -152,11 +171,22 @@ impl KeySpec {
                     matches!(event.code, KeyCode::Char(ec) if ec == sc)
                 }
             }
-            // 空格与数字需要区分 Shift（窗口 Mod+Shift+space / Mod+Shift+1 与无 Shift 不同）。
-            KeyCode::Char(' ') | KeyCode::Char('0'..='9') => {
+            // 空格需要区分 Shift（窗口 Mod+Shift+space 与无 Shift 不同）。
+            KeyCode::Char(' ') => {
                 self.code == event.code
                     && self.modifiers.contains(KeyModifiers::SHIFT)
                         == event.modifiers.contains(KeyModifiers::SHIFT)
+            }
+            // 数字同时接受 kitty/CSI-u 的 Shift+数字和传统终端的 Shift 后符号。
+            // 符号形态仍要求事件带 SHIFT，因此无 SHIFT 的字面 `!` 不会误触 `shift+1`。
+            KeyCode::Char(sc @ '0'..='9') => {
+                let spec_shift = self.modifiers.contains(KeyModifiers::SHIFT);
+                let event_shift = event.modifiers.contains(KeyModifiers::SHIFT);
+                match event.code {
+                    KeyCode::Char(ec) if ec == sc => spec_shift == event_shift,
+                    KeyCode::Char(ec) => spec_shift && event_shift && shifted_digit_symbol(ec) == Some(sc),
+                    _ => false,
+                }
             }
             // 其余非字母沿用既有终端语义：最终字符/KeyCode 精确相等，忽略 SHIFT 位。
             _ => self.code == event.code,
@@ -444,6 +474,77 @@ mod tests {
     }
 
     #[test]
+    fn shift_digits_match_csi_u_and_legacy_symbol_forms_without_unshifted_conflict() {
+        let shifted_symbols = [
+            ('!', '1'),
+            ('@', '2'),
+            ('#', '3'),
+            ('$', '4'),
+            ('%', '5'),
+            ('^', '6'),
+            ('&', '7'),
+            ('*', '8'),
+            ('(', '9'),
+            (')', '0'),
+        ];
+        for base in [KeyModifiers::ALT, KeyModifiers::CONTROL | KeyModifiers::ALT, KeyModifiers::SUPER] {
+            let mods = base | KeyModifiers::SHIFT;
+            let wrong_mod =
+                if base.contains(KeyModifiers::SUPER) { KeyModifiers::CONTROL } else { KeyModifiers::SUPER };
+            let prefix = match base {
+                m if m == KeyModifiers::ALT => "alt+",
+                m if m == KeyModifiers::CONTROL | KeyModifiers::ALT => "ctrl+alt+",
+                m if m == KeyModifiers::SUPER => "super+",
+                _ => unreachable!(),
+            };
+            for (symbol, digit) in shifted_symbols {
+                // 与窗口 Mod 层一致：除 Shift 外的修饰键必须精确匹配。
+                let spec = KeySpec::parse(&format!("{prefix}shift+{digit}")).unwrap();
+                assert_eq!(spec.code, KeyCode::Char(digit));
+                assert_eq!(spec.modifiers, mods);
+                assert!(
+                    spec.label().contains("Shift+") && spec.label().ends_with(digit),
+                    "unexpected label {} for {prefix}shift+{digit}",
+                    spec.label()
+                );
+                assert!(spec.matches(&ev(KeyCode::Char(digit), mods)), "{base:?} + shift+{digit}");
+                assert!(spec.matches(&ev(KeyCode::Char(symbol), mods)), "{base:?} + {symbol}+SHIFT");
+                assert!(
+                    !spec.matches(&ev(KeyCode::Char(symbol), base)),
+                    "{base:?} 下无 SHIFT 的字面 {symbol} 不应命中 shift+{digit}"
+                );
+                assert!(
+                    !spec.matches(&ev(KeyCode::Char(symbol), mods | wrong_mod)),
+                    "非 Shift 修饰必须精确相等"
+                );
+            }
+        }
+
+        // `shift+1` 解析为数字 + SHIFT，标签保持 Shift+1 而不是传统符号 `!`。
+        let plain_shift_one = KeySpec::parse("shift+1").unwrap();
+        assert_eq!(plain_shift_one.code, KeyCode::Char('1'));
+        assert_eq!(plain_shift_one.modifiers, KeyModifiers::SHIFT);
+        assert_eq!(plain_shift_one.label(), "Shift+1");
+        assert!(plain_shift_one.matches(&ev(KeyCode::Char('1'), KeyModifiers::SHIFT)));
+        assert!(plain_shift_one.matches(&ev(KeyCode::Char('!'), KeyModifiers::SHIFT)));
+        assert!(!plain_shift_one.matches(&ev(KeyCode::Char('!'), KeyModifiers::NONE)));
+
+        // 无 SHIFT 的数字 spec 不接受 Shift 最终符号或 Shift+数字。
+        let plain_one = KeySpec::parse("1").unwrap();
+        assert!(plain_one.matches(&ev(KeyCode::Char('1'), KeyModifiers::NONE)));
+        assert!(!plain_one.matches(&ev(KeyCode::Char('1'), KeyModifiers::SHIFT)));
+        assert!(!plain_one.matches(&ev(KeyCode::Char('!'), KeyModifiers::NONE)));
+        assert!(!plain_one.matches(&ev(KeyCode::Char('!'), KeyModifiers::SHIFT)));
+
+        // 字面符号 spec 保留既有“忽略 Shift 位”语义，与数字 spec 不同。
+        let bang = KeySpec::parse("!").unwrap();
+        assert_eq!(bang.code, KeyCode::Char('!'));
+        assert_eq!(bang.label(), "!");
+        assert!(bang.matches(&ev(KeyCode::Char('!'), KeyModifiers::NONE)));
+        assert!(bang.matches(&ev(KeyCode::Char('!'), KeyModifiers::SHIFT)));
+    }
+
+    #[test]
     fn key_chords_normalize_and_support_full_modifiers() {
         let r = KeyChord::parse("R").unwrap();
         let shift_r = KeyChord::parse("shift+r").unwrap();
@@ -479,6 +580,8 @@ mod tests {
         assert_eq!(KeySpec::parse("ctrl+space").unwrap().label(), "Ctrl+Space");
         assert_eq!(KeySpec::parse("alt+up").unwrap().label(), "Alt+Up");
         assert_eq!(KeySpec::parse("pgup").unwrap().label(), "PgUp");
+        assert_eq!(KeySpec::parse("shift+1").unwrap().label(), "Shift+1");
+        assert_eq!(KeySpec::parse("!").unwrap().label(), "!");
     }
 
     #[test]

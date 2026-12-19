@@ -15,6 +15,18 @@
 
 **v0.6 自动验收**：`cargo test` **634 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release` 全通过；`python3 scripts/pty_smoke.py --binary target/release/wtui` 连续 3 次全通过（PTY 子进程 kill 后 waitpid 回收并确认 `.lock` 释放）。详细差异与未覆盖项见 `docs/TEST_REPORT.md` §21.3。
 
+## 需求复核批次 A（A1–A5，2026-12-20）
+
+| 项 | 状态 | 关键落点 |
+| --- | --- | --- |
+| A1 增强键盘协议 | ✅ 完成 | `src/main.rs` 在支持的终端环境探测并 `PushKeyboardEnhancementFlags`（`DISAMBIGUATE_ESCAPE_CODES \| REPORT_ALL_KEYS_AS_ESCAPE_CODES`），正常退出/错误/panic 清场均先 `PopKeyboardEnhancementFlags` 再离开 alternate screen；`src/keymap.rs` 纯函数按 `WTUI_SUPER_KEYS` > `WTUI_KEYBOARD_PROTOCOL` > 实际启用成功 > Alt 判定，状态栏/帮助显示协议状态与 `auto` 依据 |
+| A2 Shift+数字 | ✅ 完成 | `src/keybind.rs` 对 `shift+0..9` 同时接受 CSI-u 数字+SHIFT 与传统 Shift 后符号 `!@#$%^&*(`/`)`，要求符号形态带 SHIFT；`WINDOW_BINDINGS` 在 Alt/CtrlAlt/Super 下均覆盖 |
+| A3 认证失败占位页 | ✅ 完成 | `src/ui.rs` 按折行/居中规则生成 `p`/`R` 整行命中区；`src/app.rs` 将鼠标 `p` 复用统一 auth recovery helper、`R` 复用 `Intent::Reconnect`，非认证失败页不触发 |
+| A4 嵌套 Tabbed/Stacked | ✅ 完成 | `Layout.stack_title_items` 记录 Stacked 与嵌套 Tabbed 标题项；左键切换 active/聚焦叶子，右键沿用 Pane 菜单；新增 `WindowPrevChild`/`WindowNextChild`（`Mod+[`/`Mod+]`）并向上查找最近可切换容器；根 Tabbed 与命令模式 `[`/`]` 保持兼容；标题 `✕`/中键关闭未实现 |
+| A5 工作区关闭与标记 | ✅ 完成 | `WorkspaceSet::remove`（至少保留一个区、活动区切相邻现存区、编号不重排/空位复用）、chip 右键与 Ctrl+左键「重命名/关闭工作区」、非空确认与统一会话/SFTP/凭据清理；非活动工作区存在 Connected/Authenticating/Reconnecting 绑定时显示 `● `，未读无事件源暂未定义 |
+
+**批次 A 自动验收**：`cargo test` **651 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release` 与 `python3 scripts/pty_smoke.py --binary target/release/wtui` 通过。详细测试名与遗留见 `docs/TEST_REPORT.md` §24。
+
 ---
 
 ## 实现状态总览（最终）

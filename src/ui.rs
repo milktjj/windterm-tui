@@ -20,7 +20,10 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, Layout, Modal, ModalButton, ModalLayout, SessionChipHit, SftpRuntime};
+use crate::app::{
+    App, Focus, Layout, Modal, ModalButton, ModalLayout, PlaceholderAction, PlaceholderActionHit,
+    SessionChipHit, SftpRuntime,
+};
 use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
 use crate::scrolling::ScrollWindow;
@@ -70,8 +73,7 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
         layout.workspace_bar = Some(bar);
         let mut x = bar.x;
         for id in app.workspaces.workspaces.keys().copied() {
-            let ws = app.workspaces.workspace(id).expect("存在");
-            let label = format!(" {} ", ws.display_name());
+            let Some(label) = workspace_chip_label(app, id) else { continue };
             let w = UnicodeWidthStr::width(label.as_str()) as u16;
             if x + w > bar.x + bar.width {
                 break;
@@ -146,12 +148,14 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
 
     // 工作区可见 Pane 矩形与分割线命中区（最大化时只渲染聚焦 Pane）。
     if app.active_workspace().root.is_some() && !app.active_workspace().panes.is_empty() {
-        let (rects, handles, areas, stacks) = workspace_layout(app, terminal_area);
-        layout.pane_rects = rects;
-        layout.split_handles = handles;
-        layout.split_areas = areas;
-        layout.stack_titles = stacks;
+        let workspace_layout = workspace_layout(app, terminal_area);
+        layout.pane_rects = workspace_layout.rects;
+        layout.split_handles = workspace_layout.handles;
+        layout.split_areas = workspace_layout.areas;
+        layout.stack_titles = workspace_layout.stacks;
+        layout.stack_title_items = workspace_layout.stack_items;
     }
+    compute_placeholder_action_hits(app, &mut layout);
 
     // 主机列表每一项的位置（grouped 模式的组标题占行但不进入 host_rows 命中）。
     if let Some(sb) = sidebar {
@@ -249,48 +253,82 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
     layout
 }
 
-type WorkspaceLayoutParts = (
-    Vec<(crate::workspace::PaneId, Rect)>,
-    Vec<(Rect, crate::workspace::ContainerId, crate::workspace::Orient)>,
-    Vec<(crate::workspace::ContainerId, Rect)>,
-    Vec<(Rect, Vec<String>, usize)>,
-);
+fn compute_placeholder_action_hits(app: &App, layout: &mut Layout) {
+    layout.placeholder_actions.clear();
+    if layout.pane_rects.is_empty() {
+        let Some(idx) = app.active else { return };
+        let Some(rec) = app.sessions.get(idx) else { return };
+        if !rec.term.is_empty() {
+            return;
+        }
+        if let Some(content) = placeholder_content(rec) {
+            layout.placeholder_actions.extend(placeholder_action_hits(layout.terminal, &content, rec.id));
+        }
+        return;
+    }
+
+    let ws = app.active_workspace();
+    let bordered = layout.pane_rects.len() > 1;
+    for (pane, rect) in &layout.pane_rects {
+        let Some(session_id) = ws.panes.get(pane).and_then(|pane| pane.session_id) else { continue };
+        let Some(rec) = app.sessions.iter().find(|r| r.id == session_id) else { continue };
+        if !rec.term.is_empty() {
+            continue;
+        }
+        let Some(content) = placeholder_content(rec) else { continue };
+        if content.actions.is_empty() {
+            continue;
+        }
+        let area = if bordered {
+            if rect.width <= 2 || rect.height <= 2 {
+                continue;
+            }
+            Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
+        } else {
+            *rect
+        };
+        layout.placeholder_actions.extend(placeholder_action_hits(area, &content, session_id));
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceLayoutCollector {
+    rects: Vec<(crate::workspace::PaneId, Rect)>,
+    handles: Vec<(Rect, crate::workspace::ContainerId, crate::workspace::Orient)>,
+    areas: Vec<(crate::workspace::ContainerId, Rect)>,
+    stacks: Vec<(Rect, Vec<String>, usize)>,
+    stack_items: Vec<(Rect, crate::workspace::ContainerId, usize)>,
+}
 
 /// 递归计算工作区可见 Pane 矩形、分割线命中矩形与 Stacked 标题条。
-fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutParts {
+fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutCollector {
     let ws = app.active_workspace();
-    let mut rects = Vec::new();
-    let mut handles = Vec::new();
-    let mut areas = Vec::new();
-    let mut stacks = Vec::new();
+    let mut out = WorkspaceLayoutCollector::default();
     if area.width == 0 || area.height == 0 {
-        return (rects, handles, areas, stacks);
+        return out;
     }
     if let Some(zoom) = app.zoomed_pane {
         if ws.visible_leaf_ids().contains(&zoom) {
-            rects.push((zoom, area));
-            return (rects, handles, areas, stacks);
+            out.rects.push((zoom, area));
+            return out;
         }
     }
     fn walk(
         ws: &crate::workspace::Workspace,
         id: crate::workspace::ContainerId,
         rect: Rect,
-        rects: &mut Vec<(crate::workspace::PaneId, Rect)>,
-        handles: &mut Vec<(Rect, crate::workspace::ContainerId, crate::workspace::Orient)>,
-        areas: &mut Vec<(crate::workspace::ContainerId, Rect)>,
-        stacks: &mut Vec<(Rect, Vec<String>, usize)>,
+        out: &mut WorkspaceLayoutCollector,
     ) {
         let Some(node) = ws.node(id) else { return };
         match &node.container {
-            crate::workspace::Container::Leaf { pane } => rects.push((*pane, rect)),
+            crate::workspace::Container::Leaf { pane } => out.rects.push((*pane, rect)),
             crate::workspace::Container::Split { orient, ratio, first, second } => {
-                areas.push((id, rect));
+                out.areas.push((id, rect));
                 let ratio = crate::workspace::normalize_ratio(*ratio);
                 match orient {
                     crate::workspace::Orient::Horizontal => {
                         if rect.width < 3 {
-                            rects.push((
+                            out.rects.push((
                                 ws.first_leaf_or_pane(*first).unwrap_or(crate::workspace::PaneId(0)),
                                 rect,
                             ));
@@ -299,16 +337,16 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutParts {
                             let first_w =
                                 (((avail as f32) * ratio).round() as u16).clamp(1, avail.saturating_sub(1));
                             let sep = Rect::new(rect.x + first_w, rect.y, 1, rect.height);
-                            handles.push((sep, id, *orient));
+                            out.handles.push((sep, id, *orient));
                             let r1 = Rect::new(rect.x, rect.y, first_w, rect.height);
                             let r2 = Rect::new(rect.x + first_w + 1, rect.y, avail - first_w, rect.height);
-                            walk(ws, *first, r1, rects, handles, areas, stacks);
-                            walk(ws, *second, r2, rects, handles, areas, stacks);
+                            walk(ws, *first, r1, out);
+                            walk(ws, *second, r2, out);
                         }
                     }
                     crate::workspace::Orient::Vertical => {
                         if rect.height < 3 {
-                            rects.push((
+                            out.rects.push((
                                 ws.first_leaf_or_pane(*first).unwrap_or(crate::workspace::PaneId(0)),
                                 rect,
                             ));
@@ -317,11 +355,11 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutParts {
                             let first_h =
                                 (((avail as f32) * ratio).round() as u16).clamp(1, avail.saturating_sub(1));
                             let sep = Rect::new(rect.x, rect.y + first_h, rect.width, 1);
-                            handles.push((sep, id, *orient));
+                            out.handles.push((sep, id, *orient));
                             let r1 = Rect::new(rect.x, rect.y, rect.width, first_h);
                             let r2 = Rect::new(rect.x, rect.y + first_h + 1, rect.width, avail - first_h);
-                            walk(ws, *first, r1, rects, handles, areas, stacks);
-                            walk(ws, *second, r2, rects, handles, areas, stacks);
+                            walk(ws, *first, r1, out);
+                            walk(ws, *second, r2, out);
                         }
                     }
                 }
@@ -338,13 +376,15 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutParts {
                                 .map(|p| p.title.clone())
                                 .unwrap_or_else(|| "?".to_string())
                         })
-                        .collect();
-                    stacks.push((Rect::new(rect.x, rect.y, rect.width, 1), titles, *active));
+                        .collect::<Vec<_>>();
+                    let title_rect = Rect::new(rect.x, rect.y, rect.width, 1);
+                    record_stack_title_items(title_rect, id, &titles, &mut out.stack_items);
+                    out.stacks.push((title_rect, titles, *active));
                 }
                 if let Some(child) = children.get(*active) {
                     let child_rect =
                         Rect::new(rect.x, rect.y + title_h, rect.width, rect.height.saturating_sub(title_h));
-                    walk(ws, *child, child_rect, rects, handles, areas, stacks);
+                    walk(ws, *child, child_rect, out);
                 }
             }
             crate::workspace::Container::Stacked { children, active } => {
@@ -359,21 +399,48 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutParts {
                                 .map(|p| p.title.clone())
                                 .unwrap_or_else(|| "?".to_string())
                         })
-                        .collect();
-                    stacks.push((Rect::new(rect.x, rect.y, rect.width, 1), titles, *active));
+                        .collect::<Vec<_>>();
+                    let title_rect = Rect::new(rect.x, rect.y, rect.width, 1);
+                    record_stack_title_items(title_rect, id, &titles, &mut out.stack_items);
+                    out.stacks.push((title_rect, titles, *active));
                 }
                 if let Some(child) = children.get(*active) {
                     let child_rect =
                         Rect::new(rect.x, rect.y + title_h, rect.width, rect.height.saturating_sub(title_h));
-                    walk(ws, *child, child_rect, rects, handles, areas, stacks);
+                    walk(ws, *child, child_rect, out);
                 }
             }
         }
     }
     if let Some(root) = ws.root {
-        walk(ws, root, area, &mut rects, &mut handles, &mut areas, &mut stacks);
+        walk(ws, root, area, &mut out);
     }
-    (rects, handles, areas, stacks)
+    out
+}
+
+fn stack_title_label(index: usize, title: &str) -> String {
+    format!(" {} {} ", index + 1, title)
+}
+
+fn record_stack_title_items(
+    title_rect: Rect,
+    container: crate::workspace::ContainerId,
+    titles: &[String],
+    out: &mut Vec<(Rect, crate::workspace::ContainerId, usize)>,
+) {
+    let right = title_rect.x.saturating_add(title_rect.width);
+    let mut x = title_rect.x;
+    for (index, title) in titles.iter().enumerate() {
+        if x >= right {
+            break;
+        }
+        let width = UnicodeWidthStr::width(stack_title_label(index, title).as_str()) as u16;
+        let visible = width.min(right.saturating_sub(x));
+        if visible > 0 {
+            out.push((Rect::new(x, title_rect.y, visible, 1), container, index));
+        }
+        x = x.saturating_add(width);
+    }
 }
 
 /// 绘制整个界面。
@@ -602,6 +669,23 @@ fn draw_session_bar(frame: &mut Frame, app: &App, layout: &Layout) {
     }
 }
 
+/// 活动工作区只靠高亮；非活动工作区有活动连接时在名称前加 `●` 标记。
+pub fn workspace_activity_marker(active: bool, has_active_connection: bool) -> &'static str {
+    if !active && has_active_connection {
+        "● "
+    } else {
+        ""
+    }
+}
+
+/// 工作区 chip 的权威文本（布局宽度、命中矩形与实际绘制共用，保证完全一致）。
+pub fn workspace_chip_label(app: &App, id: u8) -> Option<String> {
+    let ws = app.workspaces.workspace(id)?;
+    let marker =
+        workspace_activity_marker(id == app.workspaces.active, app.workspace_has_active_connection(id));
+    Some(format!(" {marker}{} ", ws.display_name()))
+}
+
 /// 绘制工作区栏（菜单条下方一行；活动 chip 高亮，点击切换）。
 fn draw_workspace_bar(frame: &mut Frame, app: &App, bar: Rect, chips: &[(Rect, u8)]) {
     if bar.width == 0 || bar.height == 0 {
@@ -611,14 +695,13 @@ fn draw_workspace_bar(frame: &mut Frame, app: &App, bar: Rect, chips: &[(Rect, u
     frame.render_widget(Paragraph::new("").style(Style::default().bg(th.workspace_bg)), bar);
     let mut x = bar.x;
     for (rect, id) in chips {
-        let Some(ws) = app.workspaces.workspace(*id) else { continue };
         let active = *id == app.workspaces.active;
         let style = if active {
             Style::default().fg(Color::Black).bg(th.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(th.dim).bg(th.workspace_bg)
         };
-        let label = format!(" {} ", ws.display_name());
+        let Some(label) = workspace_chip_label(app, *id) else { continue };
         frame.render_widget(Paragraph::new(Span::styled(label, style)), *rect);
         x = x.max(rect.x + rect.width);
     }
@@ -676,37 +759,54 @@ fn draw_menu_dropdown(frame: &mut Frame, app: &App, layout: &Layout) {
     }
 }
 
+/// 非 Connected 状态的空终端占位内容及可点击动作所在的行。
+struct PlaceholderContent {
+    lines: Vec<Line<'static>>,
+    actions: Vec<(usize, PlaceholderAction)>,
+}
+
 /// 非 Connected 状态的空终端占位文字。
-fn placeholder_lines(rec: &SessionRecord) -> Option<Vec<Line<'static>>> {
+fn placeholder_content(rec: &SessionRecord) -> Option<PlaceholderContent> {
     match rec.state {
         SessionState::Connected => None,
-        SessionState::Pending => Some(vec![
-            Line::from(Span::styled(
-                format!("正在连接 {}…", rec.host_label),
-                Style::default().fg(Color::Cyan),
-            )),
-            Line::from(Span::styled("请稍候", Style::default().fg(Color::DarkGray))),
-        ]),
-        SessionState::Authenticating => {
-            Some(vec![Line::from(Span::styled("等待认证…", Style::default().fg(Color::Yellow)))])
-        }
-        SessionState::Reconnecting => Some(vec![Line::from(Span::styled(
-            format!("重连中…（第 {} 次）", rec.attempt),
-            Style::default().fg(Color::Yellow),
-        ))]),
+        SessionState::Pending => Some(PlaceholderContent {
+            lines: vec![
+                Line::from(Span::styled(
+                    format!("正在连接 {}…", rec.host_label),
+                    Style::default().fg(Color::Cyan),
+                )),
+                Line::from(Span::styled("请稍候", Style::default().fg(Color::DarkGray))),
+            ],
+            actions: Vec::new(),
+        }),
+        SessionState::Authenticating => Some(PlaceholderContent {
+            lines: vec![Line::from(Span::styled("等待认证…", Style::default().fg(Color::Yellow)))],
+            actions: Vec::new(),
+        }),
+        SessionState::Reconnecting => Some(PlaceholderContent {
+            lines: vec![Line::from(Span::styled(
+                format!("重连中…（第 {} 次）", rec.attempt),
+                Style::default().fg(Color::Yellow),
+            ))],
+            actions: Vec::new(),
+        }),
         SessionState::Disconnected => {
             let reason =
                 rec.last_error.as_ref().map(|e| e.to_string()).unwrap_or_else(|| "用户断开".to_string());
-            Some(vec![
-                Line::from(Span::styled("已断开", Style::default().fg(Color::Gray))),
-                Line::from(Span::styled(reason, Style::default().fg(Color::DarkGray))),
-            ])
+            Some(PlaceholderContent {
+                lines: vec![
+                    Line::from(Span::styled("已断开", Style::default().fg(Color::Gray))),
+                    Line::from(Span::styled(reason, Style::default().fg(Color::DarkGray))),
+                ],
+                actions: Vec::new(),
+            })
         }
         SessionState::Failed => {
             let mut lines = vec![Line::from(Span::styled(
                 "连接失败",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ))];
+            let mut actions = Vec::new();
             if let Some(err) = &rec.last_error {
                 lines.push(Line::from(Span::styled(err.to_string(), Style::default().fg(Color::Red))));
             }
@@ -716,6 +816,7 @@ fn placeholder_lines(rec: &SessionRecord) -> Option<Vec<Line<'static>>> {
                     crate::ssh::AuthRejectKind::KeyPassphrase => "按 p 重新输入私钥口令 / 更换凭证",
                     crate::ssh::AuthRejectKind::PublicKey => "按 p 更换凭证（公钥被拒，请检查私钥路径）",
                 };
+                actions.push((lines.len(), PlaceholderAction::AuthRecovery));
                 lines.push(Line::from(Span::styled(recovery, Style::default().fg(Color::Yellow))));
                 if kind == crate::ssh::AuthRejectKind::PublicKey {
                     lines.push(Line::from(Span::styled(
@@ -723,15 +824,66 @@ fn placeholder_lines(rec: &SessionRecord) -> Option<Vec<Line<'static>>> {
                         Style::default().fg(Color::DarkGray),
                     )));
                 }
+                actions.push((lines.len(), PlaceholderAction::Reconnect));
+                lines.push(Line::from(Span::styled("按 R 重试", Style::default().fg(Color::Yellow))));
             }
-            lines.push(Line::from(Span::styled("按 R 重试", Style::default().fg(Color::Yellow))));
-            Some(lines)
+            if rec.auth_failure_kind.is_none() {
+                lines.push(Line::from(Span::styled("按 R 重试", Style::default().fg(Color::Yellow))));
+            }
+            Some(PlaceholderContent { lines, actions })
         }
     }
 }
 
+fn wrapped_line_rows(line: &Line<'_>, width: u16) -> u16 {
+    if width == 0 {
+        return 0;
+    }
+    let width = width as usize;
+    let rows = line.width().max(1).div_ceil(width);
+    rows.min(u16::MAX as usize) as u16
+}
+
+fn placeholder_wrapped_height(lines: &[Line<'_>], width: u16) -> u16 {
+    lines.iter().fold(0u16, |rows, line| rows.saturating_add(wrapped_line_rows(line, width)))
+}
+
+/// 按 `render_placeholder` 的居中/裁剪规则生成动作命中矩形。
+///
+/// 每个动作覆盖其实际渲染行（含换行后的高度）整行；不同动作在纵向上互不重叠。
+fn placeholder_action_hits(
+    area: Rect,
+    content: &PlaceholderContent,
+    session_id: crate::session::SessionId,
+) -> Vec<PlaceholderActionHit> {
+    let height = placeholder_wrapped_height(&content.lines, area.width).min(area.height);
+    if height == 0 || area.width == 0 {
+        return Vec::new();
+    }
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let mut visual_row = 0u16;
+    let mut out = Vec::new();
+    for (line_idx, line) in content.lines.iter().enumerate() {
+        if let Some((_, action)) = content.actions.iter().find(|(idx, _)| *idx == line_idx) {
+            if visual_row < height {
+                let rows = wrapped_line_rows(line, area.width);
+                let hit_height = rows.min(height - visual_row);
+                if hit_height > 0 {
+                    out.push(PlaceholderActionHit {
+                        rect: Rect::new(area.x, y + visual_row, area.width, hit_height),
+                        action: *action,
+                        session_id,
+                    });
+                }
+            }
+        }
+        visual_row = visual_row.saturating_add(wrapped_line_rows(line, area.width));
+    }
+    out
+}
+
 fn render_placeholder(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
-    let height = (lines.len() as u16).min(area.height);
+    let height = placeholder_wrapped_height(&lines, area.width).min(area.height);
     if height == 0 {
         return;
     }
@@ -755,7 +907,7 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         }
         let mut spans = Vec::new();
         for (i, title) in titles.iter().enumerate() {
-            let label = format!(" {} {} ", i + 1, title);
+            let label = stack_title_label(i, title);
             let style = if i == *active {
                 Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else {
@@ -824,8 +976,11 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
             continue;
         };
         let state = app.sessions[idx].state;
-        let placeholder =
-            if app.sessions[idx].term.is_empty() { placeholder_lines(&app.sessions[idx]) } else { None };
+        let placeholder = if app.sessions[idx].term.is_empty() {
+            placeholder_content(&app.sessions[idx]).map(|c| c.lines)
+        } else {
+            None
+        };
         if let Some(lines) = placeholder {
             render_placeholder(frame, inner, lines);
             continue;
@@ -946,7 +1101,7 @@ fn draw_legacy_terminal(frame: &mut Frame, app: &mut App, area: Rect) {
 fn draw_single_session_terminal(frame: &mut Frame, app: &mut App, session_idx: usize, area: Rect) {
     let state = app.sessions[session_idx].state;
     let placeholder = if app.sessions[session_idx].term.is_empty() {
-        placeholder_lines(&app.sessions[session_idx])
+        placeholder_content(&app.sessions[session_idx]).map(|c| c.lines)
     } else {
         None
     };
@@ -3229,4 +3384,145 @@ pub fn split_vertical(area: Rect, constraints: &[Constraint]) -> std::vec::IntoI
         .copied()
         .collect::<Vec<_>>()
         .into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, HostConfig};
+    use crate::session::SessionState;
+    use crate::ssh::SshFailure;
+    use crate::workspace::{LayoutKind, Orient, PaneId, PaneRecord};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn render_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        buffer_to_lines(terminal.backend().buffer())
+    }
+
+    fn compact(line: &str) -> String {
+        line.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn workspace_activity_marker_and_chip_label_share_width_and_hit_rect() {
+        let mut app = App::new(AppConfig::default(), None);
+        app.config.general.workspace_bar = true;
+        app.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        app.sessions[0].state = SessionState::Connected;
+
+        app.workspaces.switch(2);
+        app.create_session_record(HostConfig::new("h2", "beta", "10.0.0.2"));
+        let second_idx = app.record_index_by_id(2).unwrap();
+        app.sessions[second_idx].state = SessionState::Connected;
+        app.workspaces.switch(1);
+
+        assert_eq!(workspace_activity_marker(true, true), "");
+        assert_eq!(workspace_activity_marker(true, false), "");
+        assert_eq!(workspace_activity_marker(false, false), "");
+        assert_eq!(workspace_activity_marker(false, true), "● ");
+
+        let label1 = workspace_chip_label(&app, 1).unwrap();
+        let label2 = workspace_chip_label(&app, 2).unwrap();
+        assert_eq!(label1, " 1 ");
+        assert_eq!(label2, " ● 2 ", "非活动但连接中的工作区应带 ● 标记");
+
+        let layout = compute_layout(Rect::new(0, 0, 100, 24), &app);
+        let rect1 = *layout.workspace_chips.iter().find(|(_, id)| *id == 1).map(|(rect, _)| rect).unwrap();
+        let rect2 = *layout.workspace_chips.iter().find(|(_, id)| *id == 2).map(|(rect, _)| rect).unwrap();
+        assert_eq!(rect1.width, UnicodeWidthStr::width(label1.as_str()) as u16);
+        assert_eq!(rect2.width, UnicodeWidthStr::width(label2.as_str()) as u16);
+
+        let mut app = app;
+        app.layout = layout;
+        assert_eq!(app.hit_test_workspace_chip(rect2.x, rect2.y), Some(2));
+
+        // 活动工作区只靠高亮；切换后原活动区变为非活动并显示连接标记。
+        app.workspaces.switch(2);
+        assert_eq!(workspace_chip_label(&app, 2).unwrap(), " 2 ");
+        assert_eq!(workspace_chip_label(&app, 1).unwrap(), " ● 1 ");
+    }
+
+    #[test]
+    fn placeholder_action_hits_only_auth_failure_and_align_with_rendered_rows() {
+        let mut app = App::new(AppConfig::default(), None);
+        let mut host = HostConfig::new("h1", "web", "10.0.0.1");
+        host.username = "root".into();
+        let id = app.create_session_record(host);
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 root 的密码被 10.0.0.1 拒绝".into()),
+        );
+
+        let lines = render_lines(&mut app, 100, 30);
+        let hits = app.layout.placeholder_actions.clone();
+        assert_eq!(hits.len(), 2, "认证失败占位页应生成 p/R 两个整行命中区：{hits:?}");
+        let p_hit = hits.iter().find(|hit| hit.action == PlaceholderAction::AuthRecovery).unwrap();
+        let r_hit = hits.iter().find(|hit| hit.action == PlaceholderAction::Reconnect).unwrap();
+        assert_eq!(p_hit.session_id, id);
+        assert_eq!(r_hit.session_id, id);
+        assert!(p_hit.rect.y < r_hit.rect.y, "p 命中行应位于 R 重试行上方");
+        assert!(compact(&lines[p_hit.rect.y as usize]).contains("重新输入"), "p 命中行错位：{lines:?}");
+        assert!(compact(&lines[r_hit.rect.y as usize]).contains("按R重试"), "R 命中行错位：{lines:?}");
+
+        // 窄 Pane 中错误行会折行；居中与命中仍按折行后的视觉高度计算，p/R 完整可点。
+        let lines = render_lines(&mut app, 40, 30);
+        let hits = app.layout.placeholder_actions.clone();
+        assert_eq!(hits.len(), 2, "窄 Pane 折行后仍应生成 p/R 命中区：{hits:?}");
+        let p_hit = hits.iter().find(|hit| hit.action == PlaceholderAction::AuthRecovery).unwrap();
+        let r_hit = hits.iter().find(|hit| hit.action == PlaceholderAction::Reconnect).unwrap();
+        assert!(
+            compact(&lines[p_hit.rect.y as usize]).contains("重新输入"),
+            "窄 Pane p 命中行错位：{lines:?}"
+        );
+        assert!(
+            compact(&lines[r_hit.rect.y as usize]).contains("按R重试"),
+            "窄 Pane R 命中行错位：{lines:?}"
+        );
+
+        // 非认证失败仍显示“按 R 重试”，但不生成可点击占位动作（鼠标点击不得触发）。
+        let rec = app.record_by_id_mut(id).unwrap();
+        rec.auth_failure_kind = None;
+        rec.auth_failure_slot = None;
+        rec.mark_failed(SshFailure::ConnectionClosed);
+        let _ = render_lines(&mut app, 100, 30);
+        assert!(app.layout.placeholder_actions.is_empty());
+    }
+
+    #[test]
+    fn nested_tabbed_stack_title_items_match_rendered_title_widths() {
+        let mut app = App::new(AppConfig::default(), None);
+        let nested = {
+            let ws = app.workspaces.active_workspace_mut();
+            let first = ws.insert_tab(PaneRecord::new(PaneId(1), None, "one")).unwrap();
+            let second =
+                ws.split_pane(first, PaneRecord::new(PaneId(2), None, "two"), Orient::Horizontal).unwrap();
+            let split = ws.node(ws.leaf_container(second).unwrap()).unwrap().parent.unwrap();
+            assert!(ws.set_layout(split, LayoutKind::Tabbed));
+            split
+        };
+
+        let _ = render_lines(&mut app, 100, 30);
+        assert_eq!(app.layout.stack_titles.len(), 1, "根 Tabbed 不重复画标题条");
+        let (title_rect, titles, active) = &app.layout.stack_titles[0];
+        assert_eq!((titles.as_slice(), *active), (&["one".to_string(), "two".to_string()][..], 0));
+        let items = app.layout.stack_title_items.clone();
+        assert_eq!(items.len(), 2);
+        for (index, (rect, container, item_index)) in items.iter().enumerate() {
+            assert_eq!(*container, nested);
+            assert_eq!(*item_index, index);
+            assert_eq!(rect.y, title_rect.y);
+            assert_eq!(rect.height, 1);
+            assert_eq!(
+                rect.width,
+                UnicodeWidthStr::width(stack_title_label(index, &titles[index]).as_str()) as u16
+            );
+        }
+        assert_eq!(items[0].0.x, title_rect.x);
+        assert_eq!(items[1].0.x, items[0].0.x + items[0].0.width);
+    }
 }

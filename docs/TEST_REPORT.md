@@ -3,13 +3,13 @@
 | 项目 | 内容 |
 | --- | --- |
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
-| 代码位置 | `/root/windterm-tui` |
+| 代码位置 | `/root/windterm-tui`（需求复核批次 A 在隔离 worktree 验收） |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-18（v0.6 阶段 A–D + F 最终验收；历史阶段记录保留于 §9–§20） |
+| 测试时间 | 2026-12-20（需求复核批次 A，A1–A5；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（634 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；v0.6 最终验收见 §21）**；macOS 真机 Mod 矩阵待做，不阻塞 Linux 自动验收 |
+| 总体结论 | **全部通过（651 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；需求复核批次 A 见 §24）**；macOS/真实 kitty 类终端 Mod 与协议恢复矩阵仍待手工验证，不阻塞 Linux 自动验收 |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 349 个测试
+cargo test                        # 651 个测试（需求复核批次 A 后）
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -1480,3 +1480,60 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 - **完整手册搜索**为单次 `/查询` 跳转首命中、`n` 跳下一处（不回绕到首项、无高亮）；没有扩展为多词/正则搜索。
 - **远端 shell 彩色输出**：PTY 仅传递 TERM/COLORTERM；彩色提示符、`ls` 配色仍取决于远端 shell 配置，无法由 TUI 单方面保证。
 - **历史 R10 限制保留**：WindTerm 真实导出样本仍需主人脱敏样本校准；仅导入主机和组名，不解密凭据/颜色。
+
+---
+
+## 24. 需求复核批次 A（A1–A5：P0 硬缺口）
+
+实现日期：2026-12-20。针对《键盘/多平台按键/鼠标/遗漏需求复核》的批次 A，仅实现 A1–A5，不触碰批次 B/C；不新增联网依赖、不修改版本号/Formula、不改系统 `sshd` 或真实用户配置。自动化测试总数由 634 增至 **651（+17：lib +13、bin +4）**。
+
+### 24.1 改动文件
+
+| 文件 | 改动摘要 |
+| --- | --- |
+| `src/main.rs` | 启动时在支持的终端环境探测并 push crossterm 增强键盘协议；正常退出、错误返回与 panic 清理路径先 pop 再离开 alternate screen；确认关闭工作区时异步停止全部会话并兜底清理 SFTP/cwd；新增键盘协议与工作区关闭测试 |
+| `src/keymap.rs` | `resolve_super_keyboard_support` 纯函数与 env/实际启用优先级；`auto` 状态/帮助提示；新增 `WindowPrevChild`/`WindowNextChild`（`Mod+[`/`Mod+]`）单一绑定源、状态栏提示与帮助/手册；Shift+数字窗口绑定回归测试 |
+| `src/keybind.rs` | `KeySpec::matches` 对数字兼容 CSI-u `数字+SHIFT` 与传统终端 Shift 后符号（`!@#$%^&*(`/`)`），要求符号形态带 SHIFT；`shift+1` 解析和标签保持明确 |
+| `src/ui.rs` | 认证失败占位页按折行/居中规则生成整行 `p`/`R` 命中区；Stacked/嵌套 Tabbed 标题项命中区与标题宽度共用同一标签；工作区 chip 宽度、命中与 `● ` 活动标记共用权威文本；新增纯函数/渲染测试 |
+| `src/app.rs` | `keyboard_protocol_enabled` 状态接入 `auto`；认证失败占位鼠标点击复用键盘 `p`/`R`；标题子项左键切换/右键菜单与窗口子项 intent；工作区右键/Ctrl+左键菜单、关闭确认、清理与活动连接判定；新增 App 级回归测试 |
+| `src/workspace.rs` | `Workspace::cycle_active_child` 向上找最近可切换 Tabbed/Stacked 并循环；`WorkspaceSet::remove` 处理活动区邻接切换、至少保留一区、编号不重排/空位复用 |
+| `src/menu.rs` | 新增 `WorkspaceContext` 菜单与 `RenameWorkspace`/`CloseWorkspace` 项 |
+| `README.md` | 同步增强协议/`auto` 判定、`Mod+[`/`Mod+]`、Shift+数字双形态、嵌套标题点击、工作区右键/Ctrl+左键关闭与 `● ` 标记、认证失败占位页点击、测试计数与已知限制 |
+| `docs/MACOS_TEST_CHECKLIST.md` | §11.1 增加协议实际启用/失败回退/env 覆盖与退出恢复；§11.2 增加嵌套标题/关闭工作区/活动标记/Shift+数字；§11.4 增加认证失败占位点击 |
+| `docs/ROADMAP.md` | 增加批次 A 实现状态与自动验收摘要 |
+| `docs/TEST_REPORT.md` | 更新顶部结论并追加本节 |
+
+### 24.2 实现要点
+
+1. **A1 增强键盘协议真正落地**：`src/main.rs` 使用 `DISAMBIGUATE_ESCAPE_CODES | REPORT_ALL_KEYS_AS_ESCAPE_CODES`；在 kitty/WezTerm/Ghostty/foot 环境标记或显式 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 下探测/尝试 push，普通终端不等待查询超时。输入读取线程移到 push 之后，避免消费探测响应。仅在 push 成功后记录状态并 pop；正常退出、错误返回和 `TerminalCleanupGuard` panic 清理均先 `PopKeyboardEnhancementFlags` 再 `LeaveAlternateScreen`/`DisableMouseCapture`，不启用 bracketed paste/focus。`resolve_super_keyboard_support` 优先级为 `WTUI_SUPER_KEYS=1/0` > `WTUI_KEYBOARD_PROTOCOL` 显式标记 > 本次实际启用成功 > Alt；状态栏键位提示、`?` 速查与 `H` 手册显示协议状态及 `auto` 原因。未实现“按键丢失”伪探测。
+2. **A2 Shift+数字归一化**：数字 `0..=9` 的 `KeySpec::matches` 同时接受 `Char(数字)+SHIFT` 与 `Char(!@#$%^&*()` 或 `)`)+SHIFT；符号形态必须带 SHIFT，所以无 SHIFT 的字面 `!` 不误触 `shift+1`；字面符号 spec 原有语义保持不变。`shift+1` 解析为数字 code + SHIFT，label 为 `Shift+1`。`WINDOW_BINDINGS` 的 `Mod+Shift+1..9` 在 Alt、CtrlAlt、Super 三种 Mod 下均通过双形态测试。
+3. **A3 认证失败占位页鼠标可点击**：`placeholder_content` 标出认证失败恢复行与重试行，`placeholder_action_hits` 依据 `render_placeholder` 的居中/折行/裁剪规则生成整行命中矩形；仅 `Failed + auth_failure_kind` 且终端为空时生成。`handle_mouse_at` 在模态框、菜单、工作区/会话/标题/分割线之后、Pane 终端点击之前处理；点击 `p` 先聚焦对应 Pane/会话再调用统一 `trigger_auth_failure_p`（键盘 `p` 共用），点击 `R` 复用 `dispatch_intent(Intent::Reconnect)`。非认证失败占位页不触发。
+4. **A4 嵌套 Tabbed/Stacked 交互**：`Layout.stack_title_items` 记录 Stacked 与嵌套 Tabbed 每个可见标题项（根 Tabbed 不重复）；左键 `set_active` 并聚焦可见叶子，右键先切换再沿用 Pane 上下文菜单。新增 `Intent::WindowPrevChild`/`WindowNextChild`，默认 `Mod+[`/`Mod+]`，从当前焦点向上找最近 Tabbed/Stacked 循环 active 并分别更新焦点、活动会话、状态栏与 SFTP 重载；根 Tabbed 复用同一逻辑，命令模式裸 `[`/`]` 继续循环会话。帮助/速查/key bar 自动同步。标题 `✕`/中键关闭未实现（任务允许的可选项），已写入文档。
+5. **A5 工作区关闭与活动标记**：`WorkspaceSet::remove` 始终保留至少一区；关闭活动区优先切更大编号现存区，否则回退更小；编号不重排，`switch`/`Mod+数字` 可在关闭槽位按需重建。工作区 chip 右键或 Ctrl+左键打开「重命名工作区 / 关闭工作区」菜单；空区直接关闭，非空区 `Modal::Confirm(ConfirmAction::CloseWorkspace)` 显示 Pane/会话数，取消不变；确认后主循环先异步关闭各会话（停止 Live/转发/SFTP 传输）再清理凭据队列、hostkey、SFTP runtime/cwd、焦点/zoom/search 等并移除工作区，布局由防抖/退出保存。`workspace_has_active_connection` 仅统计绑定到该区 Pane 的 `Connected/Authenticating/Reconnecting`；非活动 chip 显示 `● ` 前缀，宽度/命中/绘制共用 `workspace_chip_label`。未读无事件源，未定义；空且非活动工作区不自动回收。
+
+### 24.3 新增/更新测试明细（+17，合计 651）
+
+* **`src/keybind.rs`（+1）**：`shift_digits_match_csi_u_and_legacy_symbol_forms_without_unshifted_conflict`。
+* **`src/keymap.rs`（+3）**：`auto_mod_uses_enabled_protocol_and_env_overrides_with_safe_fallback`、`window_shift_digit_bindings_accept_legacy_symbols_for_alt_ctrlalt_and_super`、`child_switch_bindings_are_in_quick_help_full_help_and_key_bar`。
+* **`src/workspace.rs`（+2）**：`cycle_active_child_walks_nested_tabbed_stacked_and_root_in_both_directions`、`remove_workspace_picks_neighbor_reuses_closed_slot_and_refuses_last`。
+* **`src/ui.rs`（+3）**：`workspace_activity_marker_and_chip_label_share_width_and_hit_rect`、`placeholder_action_hits_only_auth_failure_and_align_with_rendered_rows`（含 40 列窄 Pane 折行断言）、`nested_tabbed_stack_title_items_match_rendered_title_widths`。
+* **`src/app.rs`（+4）**：`auth_failure_placeholder_mouse_p_and_r_match_keyboard_semantics`、`nested_stack_title_click_and_window_child_keys_cycle_with_root_regression`、`workspace_close_menu_confirmation_empty_active_and_no_auto_reclaim`（含右键/Ctrl+左键、取消/确认、空区/活动区/非活动空区/最后区）、`workspace_active_connection_marker_counts_only_connecting_or_live_states`。
+* **`src/main.rs`（+4）**：`keyboard_protocol_probe_env_and_attempt_logic_are_conservative`（含失败 writer）、`keyboard_protocol_push_and_restore_sequence_use_expected_flags_and_order`、`terminal_cleanup_guard_only_runs_while_armed`、`confirm_close_workspace_stops_sessions_cleans_sftp_and_switches`。
+
+### 24.4 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **651 passed / 0 failed**（438 lib + 27 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 66 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过；"全部通过"） |
+
+### 24.5 遗留 / 风险
+
+* 真实 kitty/WezTerm/Ghostty/foot 与 macOS Terminal.app/iTerm2 的 Super 送达、协议 push/pop 恢复只能在真终端手工验证；Linux 自动测试验证了协议序列、条件分支、状态判定与事件归一化，不覆盖真实终端应答。
+* 为避开普通终端 `supports_keyboard_enhancement()` 的查询等待，探测仅在常见支持终端的环境标记或显式 `WTUI_KEYBOARD_PROTOCOL` 下发起；自定义终端可用显式标记强制尝试。
+* 嵌套 Tabbed/Stacked 标题条未提供 `✕`/中键关闭；现有 `Mod+Shift+q/x`、命令模式 `w` 与 Pane/会话栏关闭路径保持可用。
+* 工作区 `● ` 仅表示绑定 Pane 处于 `Connected/Authenticating/Reconnecting`；未读标记因无事件源尚未定义。
+* 按本次任务约束，未实现批次 B/C 的完整键盘诊断面板、bracketed paste/focus 事件、标题关闭控件或未读事件跟踪。

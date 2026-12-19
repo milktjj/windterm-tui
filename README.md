@@ -13,7 +13,7 @@
 * **WindTerm 导入（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，兼容 WindTerm 带前缀字段（`session.target`/`session.port`/`session.label`/`session.protocol`、`ssh.user`/`ssh.authType`/`ssh.privateKey` 等），仅导入 `protocol` 为 SSH（大小写不敏感）的会话（显式 Shell/非 SSH 跳过并计数），绝不导入/解密密码或口令；`wtui import windterm <dir-or-file> [--dry-run]` 只写主机、按 host+port+user 去重并输出摘要（含「请绑定 wtui 凭证」提示）。
 * **CLI 非交互模式（R9）**：`wtui hosts list / exec / cp / forward / import windterm`，全局选项 `--config / --vault / --no-vault / --verbose / --password-stdin / --proxy <url>` 可置于子命令前后；明确退出码契约与延迟解锁凭据库。
 * **macOS 手工验证清单（R15）**：见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（macOS 真机待验证，不阻塞 Linux 自动验收）。
-* **v0.6 平铺工作区与体验增强**：i3 风格 1–9 工作区、二元 Split/Tabbed/Stacked 树、方向性焦点、鼠标拖分割线、`Mod` 窗口键层（auto 无法确认时安全回退 Alt）、主机分组管理与三态颜色块、6 套主题与设置面板、`?` 一页速查/`H` 长手册、`TERM/COLORTERM/color_mode`、`credential_refs` 多凭证配对与登录解析、主密码复核查看明文、认证失败 `p` 恢复与 `R` 重试、`workspace.json` 直接恢复待连接占位及可选纯文本回滚保存；权威规格见 [`docs/WORKSPACE_REQUIREMENTS.md`](docs/WORKSPACE_REQUIREMENTS.md)。
+* **v0.6 平铺工作区与体验增强**：i3 风格 1–9 工作区、二元 Split/Tabbed/Stacked 树、方向性焦点、鼠标拖分割线、`Mod` 窗口键层（`auto` 在增强键盘协议实际启用成功或显式环境覆盖时选 Super，否则安全回退 Alt）、主机分组管理与三态颜色块、6 套主题与设置面板、`?` 一页速查/`H` 长手册、`TERM/COLORTERM/color_mode`、`credential_refs` 多凭证配对与登录解析、主密码复核查看明文、认证失败 `p` 恢复与 `R` 重试、嵌套 Tabbed/Stacked 标题与认证失败占位页可点击、工作区手动关闭与活动连接 `●` 标记、`workspace.json` 直接恢复待连接占位及可选纯文本回滚保存；权威规格见 [`docs/WORKSPACE_REQUIREMENTS.md`](docs/WORKSPACE_REQUIREMENTS.md)。
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -58,12 +58,13 @@
 | `R` / `X` / `q` | 重连 / 断开 / 退出（有活动会话先确认） |
 | `/`（侧栏/SFTP） | 过滤列表（`group:`、`tag:`、`is:fav` 等前缀可组合） |
 
-**窗口 Mod 层（默认 `window_mod_key = "auto"`；无法确认 Super 时回退 `Alt`）**
+**窗口 Mod 层（默认 `window_mod_key = "auto"`；仅在增强键盘协议实际启用或显式环境覆盖时选 Super，否则回退 `Alt`）**
 
 | 键 | 作用 |
 | --- | --- |
 | `Mod+h/j/k/l` | 按几何方向聚焦可见 Pane/侧栏/SFTP |
-| `Mod+1..9` / `Mod+Shift+1..9` | 切换工作区 / 把当前 Pane 移到目标工作区（空工作区不自动回收） |
+| `Mod+[` / `Mod+]` | 在当前/嵌套 Tabbed/Stacked 容器内循环到上一个 / 下一个子项并聚焦其可见叶子；根 Tabbed 同样适用，无 Mod 的命令模式 `[`/`]` 仍循环会话 |
+| `Mod+1..9` / `Mod+Shift+1..9` | 切换工作区 / 把当前 Pane 移到目标工作区（空工作区不自动回收）；`Shift+数字` 同时兼容 CSI-u 的 `数字+SHIFT` 与传统终端的 `! @ # $ % ^ & * (` + SHIFT（`)` 对应 `0`） |
 | `Mod+v` / `Mod+b` | 左右 / 上下分屏（Super 下与 Cmd+V 冲突时自动让位粘贴，使用 `Mod+Shift+v/b`） |
 | `Mod+e` / `Mod+w` / `Mod+s` / `Mod+Shift+space` | 切换分割方向 / Tabbed / Stacked / 切回 Split |
 | `Mod+f` / `Mod+r` / `Mod+0` / `Mod+a` | 最大化 / resize 模式（5% 步进，10–90%）/ 平衡 / 聚焦父容器 |
@@ -72,6 +73,15 @@
 | `Mod+n` / `Mod+Shift+n` | 新 Tab / 重命名当前工作区 |
 
 优先级固定为：**复制粘贴（`Ctrl+Shift+C/V`、`Cmd+C/V`） > 窗口 Mod > 命令/SFTP/侧栏单键 > 终端输入**。`window_mod_in_terminal` 默认 `false`（终端模式把 Alt/Ctrl 等原样发给远端），可在设置中设为 `true` 拦截；状态栏始终显示当前模式与生效 Mod。
+
+`Mod=auto` 的判定顺序为：`WTUI_SUPER_KEYS=1/0` 显式强制 > `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 显式标记 > 本次启动实际成功启用 crossterm 增强键盘协议 > Alt 回退。程序在 kitty/WezTerm/Ghostty/foot（或显式协议标记）下尝试 `PushKeyboardEnhancementFlags`，失败静默回退、不报错；退出或 panic 清理时若已启用，会先 `PopKeyboardEnhancementFlags` 再离开 alternate screen。状态栏键位提示、`?` 速查和 `H` 完整手册会显示当前协议状态与 `auto` 选择依据。不会通过“按键丢失”猜测能力。
+
+**工作区栏、嵌套容器与手动关闭**
+
+* 工作区栏 chip 保持活动高亮；非活动工作区只要绑定到其 Pane 的会话处于 `Connected / Authenticating / Reconnecting`，chip 名称前显示 `● ` 活动连接标记。`Pending` 表示尚未建立连接、`Disconnected/Failed` 不显示该标记。当前没有“未读消息”事件源，因此未读标记未定义、暂不显示。
+* 空且非活动工作区**不会自动回收**，只有手动关闭才移除；始终至少保留一个工作区。关闭活动工作区后优先切到编号更大的相邻现存区，否则回退到更小现存区；编号不重排，日后 `Mod+数字`/切换请求到已关闭编号时按需重建（空位复用）。
+* 右键工作区 chip（或 Ctrl+左键）打开上下文菜单，提供「重命名工作区」与「关闭工作区」。空工作区直接关闭；非空工作区弹出确认框并显示将关闭的 Pane 数与会话数，取消不变。确认后统一停止会话、清理凭据队列/SFTP/转发/本地状态并保存工作区布局；最后一个工作区不可关闭。
+* 嵌套 Tabbed/Stacked（以及根 Tabbed）的标题条每项显示 ` 1 标题 ` 并可单击切换；右键标题子项会先切换再打开该 Pane 的上下文菜单；`Mod+[`/`Mod+]` 等价地从当前焦点向上找最近的可切换容器并循环。标题条暂不提供 `✕` 关闭标记或中键关闭，关闭仍用 `Mod+Shift+q/x` 或命令模式 `w`。
 
 **分组、颜色与主题**
 
@@ -651,8 +661,9 @@ auto_start = false      # 该主机会话 Connected 时自动启动
 | 区域 | 说明 |
 | --- | --- |
 | 顶部菜单条 | 屏幕顶部 1 行可点击菜单：**会话 / 主机 / 视图 / 帮助 / 转发**。单击展开下拉菜单（覆盖层，不破坏底层内容），支持方向键 + Enter 与 Esc 关闭 |
+| 工作区栏 | 位于菜单条下方（`workspace_bar=true`；总高度过小时让位主体）。每个 chip 为 `编号[:名称]`，活动 chip 高亮；非活动工作区存在活动连接（Connected/Authenticating/Reconnecting）时名称前显示 `● `，未读标记因无事件源暂未定义。单击切换，右键 / Ctrl+左键打开「重命名工作区 / 关闭工作区」菜单；宽度不足时省略后续 chip，命中矩形随帧重算 |
 | 会话栏 | 位于顶部菜单条下方 1 行（`session_bar=true` 且至少 1 条会话记录才显示；总高度 < 8 行时自动隐藏）。每条记录一个 chip `[编号] 名称 状态符号 ✕`，按状态显示不同颜色与符号（Pending `◌` 黄 / Authenticating `…` 蓝 / Connected `●` 绿 / Reconnecting `↻` 品红 / Disconnected `○` 灰 / Failed `!` 红），当前活动 chip 高亮；宽度不足时优先保证活动 chip 可见，其余截断为 `…` 或省略。单击 chip 切换会话，单击 `✕` 或右键“关闭会话”等价于 `w`；命中矩形记录在 `Layout.session_chips`（含 chip 主体与 `✕`），resize 后重算 |
-| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状）。切换记录时显示对应记录的终端内容或状态占位（连接中/等待认证/重连中/已断开/失败）。支持**鼠标拖选文本**（选区高亮） |
+| 主区域 | 当前会话的终端。渲染远端输出（含 16/256/truecolor、粗体/斜体/下划线/反色、宽字符、alt screen、光标形状）。切换记录时显示对应记录的终端内容或状态占位（连接中/等待认证/重连中/已断开/失败）；认证失败且终端为空的占位页中，`p` 恢复行与 `R` 重试行均可鼠标点击，分别等效键盘 `p`（重输/换凭证）与 `R`（重连）。支持**鼠标拖选文本**（选区高亮） |
 | 右侧侧栏 | 主机列表。`●` 表示该主机已有活动会话。命令模式按 `b` 折叠/展开；获得焦点时标题显示 `▶ 主机` 且边框高亮；**右键 / Ctrl+左键**打开上下文菜单；长列表使用滚动窗口并在标题显示 `[位置/总数]`；按 `/` 过滤时标题显示 `过滤: 词 (匹配数/总数)`，无匹配显示“无匹配项” |
 | SFTP 面板 | 位于终端区下方，命令模式按 `s` 开关。**仅当前活动会话处于 Live（Connected）时可用**；切到非 Live 会话时隐藏并禁用（`s` 略暗、焦点收回终端），但**保留各会话独立 runtime** 供切回或重连恢复。与终端**复用同一条 SSH 连接**（另开 `sftp` 子系统通道）；获得焦点时标题显示 `▶ SFTP` 且边框高亮，标题包含 `[位置/总数]` 与过滤计数；列表使用滚动窗口；行上**右键 / Ctrl+左键**打开上下文菜单；顶部消息行显示最近操作/错误，底部进度行显示活动传输进度/队列与 `Esc 取消` |
 | 动态快捷键提示栏（key bar） | 位于状态栏上方 1 行，由单一的 `Line` / `Paragraph` 整行绘制并统一背景色 `Rgb(30,30,38)`（略亮于状态栏的同色系）。内容来自**单一按键绑定表**，随上下文动态变化：命令模式按焦点（终端 / 侧栏 / SFTP）、终端模式（Esc / 回滚键 / 复制粘贴）、过滤输入、菜单、各类模态框；不可用项（如无活动会话时的 `R`/`X`）略暗显示；宽度 ≤80 列只保留高优先级项；81–120 列隐藏 priority 3 的低优先级项（如 g/G）以容纳 f/o/? 等；任意宽度超出时按 Unicode 显示宽度截断并加 `…` |
@@ -915,6 +926,7 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 | **复制 / 粘贴** | `Cmd+C` / `Cmd+V` 都会接到 windterm-tui 的复制 / 粘贴；但**外层终端（Terminal.app、iTerm2 等）可能先截走 `Cmd+C`/`Cmd+V`**（Terminal.app 里 `Cmd+C` 是发 `SIGINT`）。被截走时请改用 `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | **剪贴板依赖** | macOS 用系统的 `pbcopy` / `pbpaste`（macOS 自带，无需安装）。命令不存在时会退回到 **OSC 52**（把转义序列交给外层终端写入剪贴板），粘贴则没有等价方案，会明确提示“剪贴板不可用” |
 | **Option / Alt** | `Option+键` 仍然是 **ESC 前缀**编码（`Option+B` → `ESC b`），和 Linux 的 Alt 一致。注意 macOS 终端可能把 `Option+字母` 直接显示成特殊字符（`Option+e` → `´`），这属于外层终端的行为 |
+| **Shift+数字窗口键** | `Mod+Shift+1..9` 同时接受 kitty/CSI-u 形式的 `1..9`+SHIFT 与传统终端上报的 `! @ # $ % ^ & * (`+SHIFT（`0` 对应 `)`）；符号形态必须带 SHIFT，因此无 Shift 的字面符号不会误触窗口键 |
 | **没有 PgUp / PgDn / Home** | MacBook 键盘没有 `PgUp`/`PgDn`/`Home`：用 `Alt+↑` / `Alt+↓` 按行回滚（默认已启用），或用滚轮；也可以在 `config.toml` 里把 `scroll_line_keys` 改成任意组合 |
 | **Fn 键** | `Fn+↑`/`Fn+↓` 在 macOS 上通常是翻页（Page Up/Down）而不是方向键；本程序按终端上报的键位处理，因此 `Fn+↑` 会走到 `PgUp`（本地回滚）这条路径 |
 | **Command 键** | `Cmd+任意键` 组合**不会**被当作普通输入发给远端（否则 `Cmd+C` 会在远端变成 `Ctrl+C` 甚至乱码）；`Cmd+C`/`Cmd+V` 单独接到复制 / 粘贴 |
@@ -951,15 +963,17 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
   （把 `user@host:port` 复制到剪贴板，复用现有剪贴板后端；失败时在状态栏给出错误提示）。
 * **SFTP 文件列表项右键**（或 Ctrl+左键）：下载、上传（本地文件…）、重命名、删除（确认）、新建目录、刷新、隐藏文件开关。
 * **会话栏 chip 右键**（或 Ctrl+左键）：**关闭会话**（等价于 `w`：活动/连接中先确认，Failed/Disconnected 直接关闭）。单击 chip 主体切换会话，单击 chip 右侧 `✕` 同样等价于关闭该会话。
+* **工作区栏 chip 右键**（或 Ctrl+左键）：**重命名工作区**、**关闭工作区**。关闭空工作区立即生效；非空工作区先确认并显示 Pane/会话数量，取消不变；最后一个工作区不可关闭。嵌套 Tabbed/Stacked 标题子项右键会先切换 active，再打开该 Pane 的上下文菜单。
 * 右键使用 crossterm 的 `MouseButton::Right`；上下文菜单同样是带边框的覆盖层，并记录每项矩形做命中测试。
 * 右键会先选中对应行：主机行更新 `selected_host`，SFTP 行更新面板选中项并把焦点切到 SFTP。
 * **外层终端截走右键时的替代入口**（如 macOS Terminal.app）：
   1. 使用顶部菜单条里的对应命令（主机菜单已覆盖新建/编辑/删除/导入/设置登录密码/设置私钥口令）；
-  2. 或按住 **Ctrl + 鼠标左键** 点击主机行 / SFTP 行，等价于右键打开上下文菜单。
+  2. 或按住 **Ctrl + 鼠标左键** 点击主机行 / SFTP 行 / 会话栏或工作区栏 chip，等价于右键打开上下文菜单。
 
 #### 弹窗内的可点击控件
 
 * **确认框**（删除主机 / 删除文件 / 断开等）：“确定”“取消”按钮可点击，分别等价于 `Enter`/`y` 与 `Esc`/`n`。
+* **认证失败占位页**：终端为空且处于认证失败时，`p` 恢复行与 `R` 重试行整行可点击，分别等效键盘 `p` 与 `R`；非认证失败占位页不生成鼠标命中区。
 * **凭据选择列表**：**单击某一行即选中并确认发送该凭据**（等价于键盘选中后按 `Enter`），
   “手动输入密码…”那一行也可以点击；另有“取消”按钮。仍然**绝不自动发送**，必须由用户显式点击/按键。
 * **主机编辑框**：字段行可点击切换当前选中字段（点击后退出文本编辑状态；按 `Enter` 再进入该字段编辑，文本输入仍走键盘）；
@@ -1117,6 +1131,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] 断开 / 重连 / 多会话切换（命令模式 `[` / `]`、`1`–`9`、会话栏鼠标点击）
 - [x] **可见会话栏**：状态颜色/符号、活动高亮、宽度不足保证活动 chip 可见并截断 `…`、`✕`/右键关闭会话；`Layout.session_chips` 随 resize 重算
 - [x] **会话关闭确认与清理**：`w`/`✕`/菜单对活动会话先确认，移除记录与任务/凭据请求/对应 SFTP runtime（取消传输、清理临时文件）并校正活动会话；退出确认统计 Pending/Authenticating/Connected/Reconnecting
+- [x] **需求复核批次 A**：kitty/增强键盘协议实际 push 并在退出/panic 清理前 pop、`auto` 成功时选 Super 失败回退 Alt、Shift+数字双形态；认证失败占位页 `p`/`R` 鼠标点击；嵌套 Tabbed/Stacked 标题点击与 `Mod+[`/`Mod+]`；工作区右键/Ctrl+左键重命名与关闭、非空确认、活动连接 `●` 标记
 - [x] **跳板机 ProxyJump**：主机编辑器“跳板机”选择器、自引用/缺失/循环/多跳中文校验、`role=Jump` 凭据提示、direct-tcpip 通道、跳板句柄随会话存活与清理、两跳 TOFU 持久化与跳板主机密钥不匹配标识
 - [x] **`~/.ssh/config` 增强导入**：Host 多模式/通配符、HostName/Port/User/IdentityFile/ProxyJump/ProxyCommand、单跳 `user@host[:port]` 与别名解析、自动创建/复用跳板机、不覆盖已有 proxy_jump、跳过并报告多跳/ProxyCommand
 - [x] **SSH 代理（HTTP CONNECT / SOCKS5）**：严格 URL 解析与 userinfo 拒绝、HTTP Basic/407 结构化认证、SOCKS5 无认证与用户名密码子协商、16 KiB 响应头上限、代理凭据引用计数与删除阻止、主机/全局代理优先级、ProxyJump 仅跳板机走代理并警告忽略目标代理、交互式代理认证每个 attempt 最多重试 1 次
@@ -1247,7 +1262,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 列表过滤是不区分大小写的子串匹配（不支持正则 / 模糊匹配）；过滤输入只作用于侧栏主机列表与 SFTP 文件列表，终端焦点按 `/` 只给提示不开启过滤；列表过滤不改变主机 / 文件顺序。
 * 上下文帮助按行滚动，若窗口极窄导致长说明自动折行，滚动位置以折行后的行数计；完整手册支持 `/` 搜索首命中与 `n` 下一处（不循环、无高亮），`?` 速查不启用搜索；当前打开的菜单 / 模态框不参与上下文帮助生成。
 * v0.6 的 `theme`/主机色块/`color_mode` 三者解耦；主机/组自定义 `#RRGGBB` 按外层终端 `COLORTERM`/`TERM` 能力降级，`color_mode` 只控制远端 PTY/输出。`persist_scrollback_lines` 默认 0，开启后回滚纯文本可能含敏感输出，文件权限 0600；`workspace.json` 默认直接恢复占位、不自动连接，`restore_auto_connect` 仅对安全公钥候选自动连接。
-* Mod 键自适应 `auto` 只依据显式能力标记（`WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced`）选择 Super，否则回退 Alt；Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Mod 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工矩阵验证，不阻塞 Linux 自动验收。
+* 增强键盘协议只在 kitty/WezTerm/Ghostty/foot 环境标记或显式 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 时探测/尝试 push，避免普通终端等待探测超时；`WTUI_SUPER_KEYS=1/0` 具有最高优先级。`auto` 仅在协议实际启用成功或显式环境覆盖时选择 Super，探测或 push 失败静默回退 Alt，不通过“丢键”猜测。真实 kitty/WezTerm/Ghostty/foot/Terminal.app/iTerm2 的 Mod 可达性与协议恢复仍按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工矩阵复核，不阻塞 Linux 自动验收。
+* 嵌套 Tabbed/Stacked 标题条支持单击切换与右键/`Mod+[`/`Mod+]` 循环；暂未实现标题 `✕` 或中键关闭（关闭 Pane/Tab 仍用 `Mod+Shift+q/x`、命令模式 `w` 或会话栏 `✕`）。
+* 工作区栏 `● ` 仅表示该工作区绑定 Pane 存在 `Connected / Authenticating / Reconnecting` 会话；`Pending`、`Disconnected`、`Failed` 不显示。未读消息没有事件源，尚未定义/实现。
 * 退出确认统计 `Pending / Authenticating / Connected / Reconnecting` 记录；`Disconnected` / `Failed` 记录不计入。
 * 回滚搜索仅做**单行内**不区分大小写子串匹配（不支持正则、跨行查询或循环历史搜索）；alt screen 中只扫描当前屏幕；匹配基于网格坐标，新输出继续写入时可能使已有行号位移，重新输入查询词即可刷新。
 * URL 识别仅支持 `http://`、`https://`、`ssh://`、`sftp://`、`mailto:` 这几种 scheme（不识别 `ftp://`、裸域名或 OMARC/OSC 超链接），只在单行内匹配；尾部标点/不配对括号会被清理，URL 内配对的括号保留。Ctrl+左键打开仅在命令模式且未拖动时触发，终端模式/模态框/菜单展开时不触发；`o` 仅处理当前视口（不扫描回滚历史），去重后的多个 URL 通过滚动列表选择。opener 以程序名/路径 + 单个 URL 参数直接启动，不经过 shell；`WTUI_OPENER` 仅作为程序路径（不支持附带参数）；等待上限 2 秒（超时会杀掉子进程），失败回退剪贴板复用现有剪贴板后端（无可用剪贴板时同样报错）；`ssh://`/`sftp://`/`mailto:` 的打开效果取决于本机 opener/桌面环境配置。
@@ -1261,9 +1278,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（634 个：lib 425 + bin 23 + 集成 186；doc 0）
-cargo test --lib              # 库单元测试（425 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI/i3 树/持久化/主题/颜色等）
-cargo test --bin wtui         # 主程序单元测试（23 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作/恢复自动连接/占位 Tab 切换）
+cargo test                    # 全部测试（651 个：lib 438 + bin 27 + 集成 186；doc 0）
+cargo test --lib              # 库单元测试（438 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI/i3 树/持久化/主题/颜色/批次 A 等）
+cargo test --bin wtui         # 主程序单元测试（27 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作/恢复自动连接/占位 Tab 切换/键盘协议与工作区关闭）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
 cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
 cargo test --test keepalive_integration   # 真实 sshd 短保活不误断、超时不误杀凭据等待、加密私钥口令、自动重连流转（4 个）

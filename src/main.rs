@@ -7,9 +7,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::cursor::Show;
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
+    LeaveAlternateScreen,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -31,6 +38,112 @@ use windterm_tui::ssh::{
 use windterm_tui::ui;
 use windterm_tui::vault::Vault;
 use zeroize::Zeroizing;
+
+/// kitty 渐进增强协议：消除转义歧义并把所有键上报为 CSI-u，以接收 Super 组合修饰。
+const KEYBOARD_ENHANCEMENT_FLAGS: KeyboardEnhancementFlags =
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
+
+fn explicit_keyboard_protocol_env() -> bool {
+    std::env::var("WTUI_KEYBOARD_PROTOCOL")
+        .ok()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "kitty" | "kitty-enhanced"))
+}
+
+/// 仅在终端环境明确指向支持 kitty 协议的终端时发起探测，避免在普通终端/PTY 上等待查询超时。
+fn terminal_env_suggests_keyboard_protocol(
+    term: Option<&str>,
+    term_program: Option<&str>,
+    marker_present: bool,
+) -> bool {
+    if marker_present {
+        return true;
+    }
+    [term, term_program].into_iter().flatten().any(|value| {
+        let value = value.to_ascii_lowercase();
+        value.contains("kitty")
+            || value.contains("wezterm")
+            || value.contains("ghostty")
+            || value.contains("foot")
+    })
+}
+
+fn current_terminal_env_suggests_keyboard_protocol() -> bool {
+    let markers =
+        ["KITTY_WINDOW_ID", "WEZTERM_EXECUTABLE", "WEZTERM_PANE", "GHOSTTY_RESOURCES_DIR", "FOOT_PID"];
+    let marker_present = markers.iter().any(|key| std::env::var_os(key).is_some());
+    let term = std::env::var("TERM").ok();
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    terminal_env_suggests_keyboard_protocol(term.as_deref(), term_program.as_deref(), marker_present)
+}
+
+fn should_attempt_keyboard_enhancement(probe_confirmed: bool, explicit_protocol: bool) -> bool {
+    probe_confirmed || explicit_protocol
+}
+
+/// 向流写入一次 kitty 键盘协议 push；返回是否成功。测试中可用 `Vec<u8>` 覆盖成功/失败分支。
+fn push_keyboard_enhancement<W: std::io::Write>(out: &mut W) -> bool {
+    execute!(out, PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENT_FLAGS)).is_ok()
+}
+
+/// 终端恢复命令序列：若已启用增强协议，必须先于离开 alternate screen 弹出协议栈。
+fn write_terminal_restore_commands<W: std::io::Write>(
+    out: &mut W,
+    keyboard_protocol_pushed: bool,
+) -> std::io::Result<()> {
+    if keyboard_protocol_pushed {
+        execute!(out, PopKeyboardEnhancementFlags)?;
+    }
+    execute!(out, LeaveAlternateScreen, DisableMouseCapture)
+}
+
+/// 正常退出与 panic 展开时的终端清场保护。
+///
+/// 只有实际 push 成功后才 pop；离开 alternate screen 之前先归还协议栈。
+struct TerminalCleanupGuard {
+    keyboard_protocol_pushed: bool,
+    armed: bool,
+}
+
+impl TerminalCleanupGuard {
+    fn new() -> Self {
+        Self { keyboard_protocol_pushed: false, armed: true }
+    }
+
+    fn mark_keyboard_protocol_pushed(&mut self) {
+        self.keyboard_protocol_pushed = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TerminalCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        best_effort_restore_terminal(self.keyboard_protocol_pushed);
+    }
+}
+
+fn best_effort_restore_terminal(keyboard_protocol_pushed: bool) {
+    let mut stdout = std::io::stdout();
+    let _ = write_terminal_restore_commands(&mut stdout, keyboard_protocol_pushed);
+    let _ = execute!(stdout, Show);
+    let _ = disable_raw_mode();
+}
+
+fn restore_terminal(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    keyboard_protocol_pushed: bool,
+) -> Result<()> {
+    disable_raw_mode()?;
+    write_terminal_restore_commands(terminal.backend_mut(), keyboard_protocol_pushed)?;
+    terminal.show_cursor()?;
+    Ok(())
+}
 
 fn main() -> std::process::ExitCode {
     let mut cli = match Cli::try_parse() {
@@ -171,18 +284,6 @@ async fn run(
         });
     }
 
-    // 读取终端输入的独立线程。
-    {
-        let tx = app_tx.clone();
-        std::thread::spawn(move || {
-            while let Ok(ev) = crossterm::event::read() {
-                if tx.send(AppEvent::Input(ev)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
     // 外部 SIGINT/SIGTERM：投递正常退出事件，确保工作区保存。
     #[cfg(unix)]
     {
@@ -204,9 +305,10 @@ async fn run(
         auto_connect_restored_panes(&mut app, &ssh_tx);
     }
 
-    // 初始化终端。
+    // 初始化终端；键盘协议探测必须在事件读取线程启动前完成，避免消费探测响应。
     let mut stdout = std::io::stdout();
     enable_raw_mode()?;
+    let mut terminal_cleanup = TerminalCleanupGuard::new();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -214,6 +316,29 @@ async fn run(
     // 用真实终端尺寸初始化，避免第一帧尺寸不同步。
     if let Ok((w, h)) = crossterm::terminal::size() {
         app.term_size = (w, h);
+    }
+
+    // 仅在明确支持 kitty 协议的终端环境探测；普通终端不等待查询超时，直接安全回退 Alt。
+    let explicit_protocol = explicit_keyboard_protocol_env();
+    let should_probe = !explicit_protocol && current_terminal_env_suggests_keyboard_protocol();
+    let probe_confirmed = should_probe && matches!(supports_keyboard_enhancement(), Ok(true));
+    let should_push = should_attempt_keyboard_enhancement(probe_confirmed, explicit_protocol);
+    let keyboard_protocol_pushed = should_push && push_keyboard_enhancement(terminal.backend_mut());
+    if keyboard_protocol_pushed {
+        terminal_cleanup.mark_keyboard_protocol_pushed();
+    }
+    app.set_keyboard_protocol_enabled((probe_confirmed || explicit_protocol) && keyboard_protocol_pushed);
+
+    // 协议启用后再启动输入读取线程；crossterm 0.29 才能解析 CSI-u/Super 事件。
+    {
+        let tx = app_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = crossterm::event::read() {
+                if tx.send(AppEvent::Input(ev)).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     let result =
@@ -227,10 +352,12 @@ async fn run(
     // 退出程序：停止全部转发监听并 best-effort 取消远端转发。
     app.stop_all_forwards().await;
 
-    // 恢复终端。
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    terminal.show_cursor()?;
+    // 恢复终端：先归还键盘协议栈，再离开 alternate screen；失败时 guard 仍会补做清理。
+    let restore_result = restore_terminal(&mut terminal, keyboard_protocol_pushed);
+    if restore_result.is_ok() {
+        terminal_cleanup.disarm();
+    }
+    restore_result?;
     result
 }
 
@@ -1025,6 +1152,20 @@ async fn confirm_action(app: &mut App, action: ConfirmAction, app_tx: &mpsc::Unb
         }
         ConfirmAction::CloseTab { panes, sessions } => {
             close_tab_now(app, panes, sessions).await;
+        }
+        ConfirmAction::CloseWorkspace { workspace, panes: _, sessions } => {
+            for session in &sessions {
+                close_session_by_id(app, *session).await;
+            }
+            // close_session_by_id 会保留 SFTP 恢复 cwd，且移除记录后按 workspace 再查已为空；
+            // 这里按原始会话列表完成工作区级兜底清理后再移除工作区。
+            for session in sessions {
+                app.cancel_overwrite_for_session(session);
+                app.drop_credential_requests_for(session);
+                app.sftp_runtimes.remove(&session);
+                app.sftp_resume_cwd.remove(&session);
+            }
+            app.close_workspace_now(workspace);
         }
         ConfirmAction::DeleteGroup(name) => match app.delete_group(&name) {
             Ok(()) => {}
@@ -1862,6 +2003,79 @@ mod tests {
         (app, id)
     }
 
+    #[test]
+    fn keyboard_protocol_probe_env_and_attempt_logic_are_conservative() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "test writer closed"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(!terminal_env_suggests_keyboard_protocol(Some("xterm-256color"), None, false));
+        assert!(!terminal_env_suggests_keyboard_protocol(None, Some("iTerm.app"), false));
+        assert!(terminal_env_suggests_keyboard_protocol(Some("xterm-kitty"), None, false));
+        assert!(terminal_env_suggests_keyboard_protocol(Some("xterm-256color"), Some("WezTerm"), false));
+        assert!(terminal_env_suggests_keyboard_protocol(Some("foot"), None, false));
+        assert!(terminal_env_suggests_keyboard_protocol(None, None, true));
+
+        assert!(!should_attempt_keyboard_enhancement(false, false));
+        assert!(should_attempt_keyboard_enhancement(true, false));
+        assert!(should_attempt_keyboard_enhancement(false, true));
+        assert!(should_attempt_keyboard_enhancement(true, true));
+
+        // 探测失败且未显式标记时不写入任何协议序列，auto 保持 Alt 回退。
+        let mut output = Vec::new();
+        let pushed =
+            should_attempt_keyboard_enhancement(false, false) && push_keyboard_enhancement(&mut output);
+        assert!(!pushed);
+        assert!(output.is_empty());
+        assert!(!push_keyboard_enhancement(&mut FailingWriter), "push 写入失败必须安全返回 false");
+    }
+
+    #[test]
+    fn keyboard_protocol_push_and_restore_sequence_use_expected_flags_and_order() {
+        let expected_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
+        assert_eq!(KEYBOARD_ENHANCEMENT_FLAGS, expected_flags);
+
+        let mut expected_push = Vec::new();
+        execute!(&mut expected_push, PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENT_FLAGS)).unwrap();
+        let mut actual_push = Vec::new();
+        assert!(push_keyboard_enhancement(&mut actual_push));
+        assert_eq!(actual_push, expected_push);
+
+        let mut expected_pop = Vec::new();
+        execute!(&mut expected_pop, PopKeyboardEnhancementFlags).unwrap();
+        let mut expected_leave = Vec::new();
+        execute!(&mut expected_leave, LeaveAlternateScreen, DisableMouseCapture).unwrap();
+        let mut expected_with_pop = expected_pop.clone();
+        expected_with_pop.extend_from_slice(&expected_leave);
+
+        let mut actual_with_pop = Vec::new();
+        write_terminal_restore_commands(&mut actual_with_pop, true).unwrap();
+        assert_eq!(actual_with_pop, expected_with_pop, "先 Pop 键盘协议再离开 alternate screen");
+
+        let mut actual_without_pop = Vec::new();
+        write_terminal_restore_commands(&mut actual_without_pop, false).unwrap();
+        assert_eq!(actual_without_pop, expected_leave, "未 push 时不得发 Pop");
+    }
+
+    #[test]
+    fn terminal_cleanup_guard_only_runs_while_armed() {
+        let mut guard = TerminalCleanupGuard::new();
+        assert!(guard.armed);
+        assert!(!guard.keyboard_protocol_pushed);
+        guard.mark_keyboard_protocol_pushed();
+        assert!(guard.keyboard_protocol_pushed);
+        guard.disarm();
+        drop(guard);
+    }
+
     #[tokio::test]
     async fn close_session_removes_pending_record_and_cleans_up() {
         let (mut app, id) = app_with_pending();
@@ -1872,6 +2086,35 @@ mod tests {
         assert!(app.sessions.is_empty());
         assert_eq!(app.active, None);
         assert!(app.status.as_ref().is_some_and(|s| s.text.contains("会话已关闭")));
+    }
+
+    #[tokio::test]
+    async fn confirm_close_workspace_stops_sessions_cleans_sftp_and_switches() {
+        let mut app = App::new(AppConfig::default(), None);
+        let id1 = app.create_session_record(HostConfig::new("h1", "alpha", "10.0.0.1"));
+        let p1 = app.pane_for_session(id1).unwrap();
+
+        app.workspaces.switch(2);
+        let id2 = app.create_session_record(HostConfig::new("h2", "beta", "10.0.0.2"));
+        let p2 = app.pane_for_session(id2).unwrap();
+        app.sftp_runtimes
+            .insert(id2, windterm_tui::app::SftpRuntime::for_test(id2, "/home/user", Vec::new()));
+
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        confirm_action(
+            &mut app,
+            ConfirmAction::CloseWorkspace { workspace: 2, panes: vec![p2], sessions: vec![id2] },
+            &tx,
+        )
+        .await;
+
+        assert!(app.workspaces.workspace(2).is_none());
+        assert_eq!(app.workspaces.active, 1);
+        assert_eq!(app.focused_pane, Some(p1));
+        assert_eq!(app.active_session().map(|rec| rec.id), Some(id1));
+        assert!(app.record_by_id(id2).is_none());
+        assert!(!app.sftp_runtimes.contains_key(&id2));
+        assert!(!app.sftp_resume_cwd.contains_key(&id2));
     }
 
     #[tokio::test]

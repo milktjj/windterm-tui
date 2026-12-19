@@ -394,6 +394,43 @@ impl Workspace {
         }
     }
 
+    /// 从当前焦点（Pane 或容器）向上查找最近的 Tabbed/Stacked 容器，并循环切换其 active 子项。
+    ///
+    /// 返回 `(容器 id, 新 active 下标, 新 active 子项内的可见叶子 Pane)`；找不到多子 Tabbed/Stacked
+    /// 时返回 `None`。根 Tabbed 同样适用，因此 `Mod+[`/`Mod+]` 可统一处理根与嵌套容器。
+    pub fn cycle_active_child(
+        &mut self,
+        pane: Option<PaneId>,
+        delta: isize,
+    ) -> Option<(ContainerId, usize, PaneId)> {
+        let mut current = match self.focus {
+            Some(FocusTarget::Container(cid)) if self.node(cid).is_some() => cid,
+            Some(FocusTarget::Container(_)) => pane.and_then(|p| self.leaf_container(p))?,
+            Some(FocusTarget::Pane(p)) => self.leaf_container(p)?,
+            None => pane.and_then(|p| self.leaf_container(p))?,
+        };
+        loop {
+            match self.container(current) {
+                Some(Container::Tabbed { children, active })
+                | Some(Container::Stacked { children, active }) => {
+                    if children.len() <= 1 {
+                        current = self.node(current)?.parent?;
+                        continue;
+                    }
+                    let next = (*active as isize + delta).rem_euclid(children.len() as isize) as usize;
+                    self.set_active(current, next);
+                    let leaf = self.first_leaf_in(current)?;
+                    self.focus = Some(FocusTarget::Pane(leaf));
+                    return Some((current, next, leaf));
+                }
+                Some(_) => {
+                    current = self.node(current)?.parent?;
+                }
+                None => return None,
+            }
+        }
+    }
+
     /// 删除窗格，并自动折叠单子容器/清理空容器；返回被删除的记录。
     pub fn remove_pane(&mut self, pane: PaneId) -> Option<PaneRecord> {
         let leaf = self.leaf_container(pane)?;
@@ -838,6 +875,34 @@ impl WorkspaceSet {
         self.workspaces.get_mut(&id)
     }
 
+    /// 手动关闭一个工作区；空且非活动工作区不会自动回收，只有这里会移除。
+    ///
+    /// * 若关闭的是当前活动工作区，优先切到编号更大的相邻现存工作区，否则切到更小的；
+    /// * 编号不重排，已关闭的编号在下次 [`Self::switch`] 时按需重新创建（空位复用）；
+    /// * 始终至少保留一个工作区，尝试关闭最后一个时返回错误。
+    pub fn remove(&mut self, id: u8) -> Result<Option<Workspace>, String> {
+        if !(1..=9).contains(&id) {
+            return Err("工作区编号必须在 1..9 之间".into());
+        }
+        if !self.workspaces.contains_key(&id) {
+            return Ok(None);
+        }
+        if self.workspaces.len() <= 1 {
+            return Err("至少保留一个工作区".into());
+        }
+        let removed = self.workspaces.remove(&id);
+        if self.active == id {
+            self.active = self
+                .workspaces
+                .keys()
+                .copied()
+                .find(|candidate| *candidate > id)
+                .or_else(|| self.workspaces.keys().copied().rev().find(|candidate| *candidate < id))
+                .expect("移除后仍至少保留一个工作区");
+        }
+        Ok(removed)
+    }
+
     /// 将某个窗格移动到另一工作区（作为新 Tab）；目标不回收空工作区。
     pub fn move_pane(&mut self, from: u8, to: u8, pane: PaneId) -> Result<Option<PaneRecord>, String> {
         if !(1..=9).contains(&from) || !(1..=9).contains(&to) {
@@ -1068,5 +1133,75 @@ mod tests {
         assert_eq!(directional_focus(PaneId(1), Direction::Down, &rects), Some(PaneId(3)));
         assert_eq!(directional_focus(PaneId(1), Direction::Left, &rects), None);
         assert_eq!(directional_focus(PaneId(2), Direction::Up, &rects), None);
+    }
+
+    #[test]
+    fn cycle_active_child_walks_nested_tabbed_stacked_and_root_in_both_directions() {
+        for kind in [LayoutKind::Tabbed, LayoutKind::Stacked] {
+            let mut w = Workspace::new(1);
+            w.insert_tab(pane(1)).unwrap();
+            w.split_pane(PaneId(1), pane(2), Orient::Horizontal).unwrap();
+            let nested = w.node(w.leaf_container(PaneId(2)).unwrap()).unwrap().parent.unwrap();
+            assert!(w.set_layout(nested, kind));
+            w.focus = Some(FocusTarget::Pane(PaneId(1)));
+
+            assert_eq!(w.cycle_active_child(Some(PaneId(1)), 1), Some((nested, 1, PaneId(2))));
+            assert_eq!(w.focused_pane(), Some(PaneId(2)));
+            assert!(matches!(
+                w.container(nested),
+                Some(Container::Tabbed { active: 1, .. }) | Some(Container::Stacked { active: 1, .. })
+            ));
+
+            // 正向越过末尾循环回第一个子项；反向从第一个回到最后一个。
+            assert_eq!(w.cycle_active_child(Some(PaneId(2)), 1), Some((nested, 0, PaneId(1))));
+            assert_eq!(w.cycle_active_child(Some(PaneId(1)), -1), Some((nested, 1, PaneId(2))));
+            w.validate_invariants().unwrap();
+        }
+
+        // 根 Tabbed 复用同一套循环逻辑，并保持 active Tab 与焦点一致。
+        let mut w = Workspace::new(1);
+        w.insert_tab(pane(1)).unwrap();
+        w.insert_tab(pane(2)).unwrap();
+        let root = w.root.unwrap();
+        w.focus = Some(FocusTarget::Pane(PaneId(1)));
+        assert!(w.set_root_active_tab(0));
+        assert_eq!(w.cycle_active_child(Some(PaneId(1)), 1), Some((root, 1, PaneId(2))));
+        assert_eq!(w.root_active_tab(), Some(1));
+        assert_eq!(w.cycle_active_child(Some(PaneId(2)), 1), Some((root, 0, PaneId(1))));
+        assert_eq!(w.root_active_tab(), Some(0));
+    }
+
+    #[test]
+    fn remove_workspace_picks_neighbor_reuses_closed_slot_and_refuses_last() {
+        let mut set = WorkspaceSet::default();
+        set.switch(2);
+        set.switch(4);
+        set.switch(2);
+        assert_eq!(set.workspaces.len(), 3);
+
+        let removed = set.remove(2).unwrap().expect("工作区 2 应存在");
+        assert_eq!(removed.id, 2);
+        assert_eq!(set.active, 4, "关闭活动工作区优先切到编号更大的相邻现存区");
+        assert!(set.workspace(2).is_none());
+
+        // 非活动工作区关闭不改变 active。
+        set.switch(1);
+        set.remove(4).unwrap();
+        assert_eq!(set.active, 1);
+
+        // 没有更大现存区时回退到编号更小的现存区。
+        set.switch(5);
+        set.remove(5).unwrap();
+        assert_eq!(set.active, 1);
+
+        assert_eq!(set.remove(1).unwrap_err(), "至少保留一个工作区");
+        assert!(set.workspace(1).is_some());
+
+        // 编号不重排；切换时按请求编号重建被关闭的空位。
+        set.switch(5);
+        assert_eq!(set.active, 5);
+        assert!(set.workspace(5).is_some());
+        assert!(set.workspace(1).is_some());
+        assert!(set.workspace(2).is_none());
     }
 }

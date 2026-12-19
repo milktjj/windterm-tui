@@ -178,13 +178,15 @@ export XDG_CONFIG_HOME="$TMPDIR_WTUI/xdg"
 ## 11. v0.6 真终端 Mod 键、i3 工作区与持久化手工矩阵
 
 > 自动验收不阻塞于本节；请在 macOS 真机对 **Terminal.app / iTerm2 / kitty / WezTerm / Ghostty** 逐列记录。
-> `window_mod_key = "auto"` 只在明确确认外层终端支持 Super 时使用 Super；无法确认时必须回退 Alt，**不得依赖“按键丢失后自动切换”**。
+> `window_mod_key = "auto"` 只在增强键盘协议实际启用成功或显式环境标记确认 Super 时使用 Super；探测/启用失败必须静默回退 Alt，**不得依赖“按键丢失后自动切换”**。
 
 ### 11.1 外层终端与 Mod 能力矩阵
 
 | # | 环境 / 配置 | 操作 | 预期结果 | Terminal.app | iTerm2 | kitty | WezTerm | Ghostty |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 11.1.1 | `window_mod_key = "auto"`，未确认 kitty/显式能力 | 启动后看状态栏与 `?` 速查 | 显示 `Mod:Alt`/`Alt`，不声称 Super 可用 | [ ] | [ ] | [ ] | [ ] | [ ] |
+| 11.1.1b | `window_mod_key = "auto"`，kitty/WezTerm/Ghostty/foot 等支持终端 | 启动后看状态栏/`?`，再按 `Super+h/j/k/l`、`Super+[`/`]`（foot 另验） | 支持列显示“键盘协议:已启用”“auto→Super”；增强协议 push 成功，Super 组合与容器循环可送达；不支持列为不适用 | [ ] | [ ] | [ ] | [ ] | [ ] |
+| 11.1.1c | `WTUI_SUPER_KEYS=0` / `=1`（分别覆盖），以及 `WTUI_KEYBOARD_PROTOCOL=kitty` | 启动后看状态栏/`?` 与生效 Mod | `WTUI_SUPER_KEYS=0` 优先强制 Alt；`=1` 或显式协议标记优先显示 Super；状态/帮助注明来源 | [ ] | [ ] | [ ] | [ ] | [ ] |
 | 11.1.2 | `window_mod_key = "alt"`，系统设置 Option as Meta | `Alt+h/j/k/l`、`Alt+1..9`、`Alt+n` | 方向焦点/工作区/Tab 选择器生效；命令模式不向远端发字符 | [ ] | [ ] | [ ] | [ ] | [ ] |
 | 11.1.3 | 显式 `window_mod_key = "super"`，终端支持 Super 上报 | `Super+h/j/k/l`、`Super+1..9`、`Super+n` | 键位生效；提示栏/帮助显示 Super | [ ] | [ ] | [ ] | [ ] | [ ] |
 | 11.1.4 | `window_mod_key = "ctrl+alt"` / `"ctrl+shift"` | 重复 11.1.2 | 对应组合生效，无其它单键误触 | [ ] | [ ] | [ ] | [ ] | [ ] |
@@ -192,6 +194,7 @@ export XDG_CONFIG_HOME="$TMPDIR_WTUI/xdg"
 | 11.1.6 | `Super` 模式 | 按 `Super+v` 与 `Super+Shift+v` | 前者粘贴/被终端处理；后者左右分屏（`b` 同理） | [ ] | [ ] | [ ] | [ ] | [ ] |
 | 11.1.7 | `window_mod_in_terminal = false`（默认） | 终端模式按 `Alt+b`、`Alt+f`、`Ctrl+Alt+x` | 原样发给远端（用 `cat`/readline 验证），不触发窗口动作 | [ ] | [ ] | [ ] | [ ] | [ ] |
 | 11.1.8 | `window_mod_in_terminal = true` | 终端模式按窗口 Mod 键 | 窗口动作拦截，状态栏提示“拦截”；远端不收到该字符 | [ ] | [ ] | [ ] | [ ] | [ ] |
+| 11.1.9 | 增强协议启用后正常退出、退出确认退出、触发 panic 清理，再在 shell 运行 `stty -a` / 按键测试 | 终端状态恢复 | 退出前先 `PopKeyboardEnhancementFlags` 再离开 alternate screen；raw mode/鼠标捕获已恢复，不残留 kitty 键盘栈状态 | [ ] | [ ] | [ ] | [ ] | [ ] |
 
 ### 11.2 i3 工作区、分屏与鼠标
 
@@ -211,6 +214,10 @@ export XDG_CONFIG_HOME="$TMPDIR_WTUI/xdg"
 | 11.2.12 | 鼠标拖分割线 / 双击分割线 | 实时调整比例/重排 window-change；双击恢复 1:1 | [ ] | [ ] | [ ] |
 | 11.2.13 | 右键 Pane / Tab / 主机 | 上下文菜单含分屏、布局、移动/交换、最大化、平衡、关闭项 | [ ] | [ ] | [ ] |
 | 11.2.14 | SFTP 随焦点 Pane 切换 | 每会话独立 cwd/过滤/传输；非 Live 显示禁用占位 | [ ] | [ ] | [ ] |
+| 11.2.15 | 创建嵌套 Tabbed 与 Stacked（多子项），单击标题项、右键标题项、按 `Mod+[`/`Mod+]` | 单击切换 active 并聚焦可见叶子；右键先切换再打开对应 Pane 菜单；键盘循环回绕，根 Tabbed 与命令模式裸 `[`/`]` 不回归 | [ ] | [ ] | [ ] |
+| 11.2.16 | 工作区 chip 右键 / Ctrl+左键 → 关闭空区、关闭非空区、取消确认，再尝试关闭最后一个工作区 | 空区直接移除并切相邻区；非空区确认显示 Pane/会话数，取消不变；至少保留一个区；编号不重排、关闭槽位可在切换时复用；空且非活动区不自动回收 | [ ] | [ ] | [ ] |
+| 11.2.17 | 一个非活动工作区分别处于 Connected / Authenticating / Reconnecting 与 Pending / Disconnected / Failed | 看工作区 chip 文本与命中宽度 | 前三态显示 `● ` 前缀且宽度/点击正常；后三态不显示；活动区始终只靠高亮（未读标记未定义） | [ ] | [ ] | [ ] |
+| 11.2.18 | `Mod+Shift+1..9`（Alt/CtrlAlt/Super）；kitty 与 Terminal.app/iTerm2 对比 | 按 `Mod+Shift+数字` 移动 Pane 到目标工作区 | CSI-u 的 `数字+SHIFT` 与传统的 `! @ # $ % ^ & * (`+SHIFT 均命中；无 Shift 的字面符号不触发移动 | [ ] | [ ] | [ ] |
 
 ### 11.3 分组、颜色、主题、帮助与设置
 
@@ -237,6 +244,7 @@ export XDG_CONFIG_HOME="$TMPDIR_WTUI/xdg"
 | 11.4.4 | 明文 60 秒无输入 / 关闭 / 锁定 / 退出 | 立即掩码并强制重绘；再次查看重新验证；明文不进日志/状态/配置/剪贴板 | [ ] |
 | 11.4.5 | 输错密码失败后 `p` / `R` | 自动切 Command；`p` 可重输或换凭证；旧内存秘密清空；`R` 按 0/1/多配对规则重新解析；公钥被拒无纯重输项 | [ ] |
 | 11.4.6 | 重输密码来自库 | 明确询问是否同时更新凭据库（y/N，默认 N，手动密码不写库）；跳板与目标按槽位独立 | [ ] |
+| 11.4.7 | 认证失败且终端为空的占位页，鼠标点击 `p` 行、`R` 行；再对比非认证失败占位页点击 | `p` 行打开与键盘 `p` 相同的恢复弹窗；`R` 行产生与键盘 `R` 相同的重连；窄 Pane 折行后命中仍对齐；非认证失败占位页点击无动作 | [ ] |
 
 ### 11.5 工作区持久化与回滚
 

@@ -23,6 +23,8 @@ pub enum MenuKind {
     SftpContext,
     /// 会话栏 chip 的右键上下文菜单。
     SessionContext,
+    /// 工作区栏 chip 的右键上下文菜单。
+    WorkspaceContext,
 }
 
 /// 菜单项命令。
@@ -46,6 +48,8 @@ pub enum MenuCommand {
     MoveRight,
     MoveUp,
     MoveDown,
+    RenameWorkspace,
+    CloseWorkspace,
     Quit,
     ManageSnippets,
     // 主机
@@ -122,6 +126,11 @@ const SESSION_CONTEXT_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "关闭 Tab", command: MenuCommand::CloseTab },
 ];
 
+const WORKSPACE_CONTEXT_ITEMS: &[MenuItemDef] = &[
+    MenuItemDef { label: "重命名工作区", command: MenuCommand::RenameWorkspace },
+    MenuItemDef { label: "关闭工作区", command: MenuCommand::CloseWorkspace },
+];
+
 const HOST_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { label: "新建", command: MenuCommand::NewHost },
     MenuItemDef { label: "编辑", command: MenuCommand::EditHost },
@@ -185,6 +194,7 @@ pub fn menu_label(kind: MenuKind) -> &'static str {
         MenuKind::HostContext => "主机",
         MenuKind::SftpContext => "SFTP",
         MenuKind::SessionContext => "会话",
+        MenuKind::WorkspaceContext => "工作区",
     }
 }
 
@@ -199,6 +209,7 @@ pub fn menu_items(kind: MenuKind) -> &'static [MenuItemDef] {
         MenuKind::Forward => FORWARD_ITEMS,
         MenuKind::SftpContext => SFTP_CONTEXT_ITEMS,
         MenuKind::SessionContext => SESSION_CONTEXT_ITEMS,
+        MenuKind::WorkspaceContext => WORKSPACE_CONTEXT_ITEMS,
     }
 }
 
@@ -222,6 +233,7 @@ mod tests {
             MenuKind::HostContext,
             MenuKind::SftpContext,
             MenuKind::SessionContext,
+            MenuKind::WorkspaceContext,
         ] {
             assert!(!menu_items(kind).is_empty(), "{kind:?} 不应为空");
         }
@@ -263,5 +275,7 @@ mod tests {
         assert!(menu_item_index(MenuKind::SftpContext, MenuCommand::SftpRefresh).is_some());
         assert!(menu_item_index(MenuKind::SftpContext, MenuCommand::SftpToggleHidden).is_some());
         assert!(menu_item_index(MenuKind::SessionContext, MenuCommand::CloseSession).is_some());
+        assert!(menu_item_index(MenuKind::WorkspaceContext, MenuCommand::CloseWorkspace).is_some());
+        assert!(menu_item_index(MenuKind::WorkspaceContext, MenuCommand::RenameWorkspace).is_some());
     }
 }

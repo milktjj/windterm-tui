@@ -103,6 +103,23 @@ pub struct SessionChipHit {
     pub close_rect: Rect,
 }
 
+/// 认证失败占位页上的可点击动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderAction {
+    /// 等价于按 `p`：打开认证恢复弹窗。
+    AuthRecovery,
+    /// 等价于按 `R`：重试连接。
+    Reconnect,
+}
+
+/// 认证失败占位页动作命中矩形（每帧计算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaceholderActionHit {
+    pub rect: Rect,
+    pub action: PlaceholderAction,
+    pub session_id: SessionId,
+}
+
 /// 界面布局（每帧计算，供命中测试使用）。
 #[derive(Debug, Clone, Default)]
 pub struct Layout {
@@ -146,6 +163,10 @@ pub struct Layout {
     pub split_areas: Vec<(ContainerId, Rect)>,
     /// Stacked 容器的标题条（区域、子标题列表、active 下标）。
     pub stack_titles: Vec<(Rect, Vec<String>, usize)>,
+    /// Stacked 与嵌套 Tabbed 标题条中每个子项的可点击矩形：`(rect, 容器 id, 子项下标)`。
+    pub stack_title_items: Vec<(Rect, ContainerId, usize)>,
+    /// 认证失败占位页上 `p` / `R` 行的可点击矩形。
+    pub placeholder_actions: Vec<PlaceholderActionHit>,
 }
 
 /// 当前展开的菜单。
@@ -1419,6 +1440,12 @@ pub enum ConfirmAction {
         panes: Vec<PaneId>,
         sessions: Vec<SessionId>,
     },
+    /// 关闭整个工作区（非空工作区先确认，包含其中全部 Pane 与会话）。
+    CloseWorkspace {
+        workspace: u8,
+        panes: Vec<PaneId>,
+        sessions: Vec<SessionId>,
+    },
     /// 删除分组（受影响主机置未分组）。
     DeleteGroup(String),
     /// 恢复默认设置（只作用于当前项或当前分类）。
@@ -2272,6 +2299,8 @@ pub struct App {
     pub menu_target_session: Option<SessionId>,
     /// 右键菜单目标 Pane（恢复占位无 SessionId 时用于关闭/布局等动作）。
     pub menu_target_pane: Option<PaneId>,
+    /// 工作区 chip 右键菜单目标工作区。
+    pub menu_target_workspace: Option<u8>,
     pub status: Option<Status>,
     /// 密码提示匹配正则。
     pub prompt_re: Regex,
@@ -2279,6 +2308,8 @@ pub struct App {
     pub last_prompt: Option<String>,
     /// 当前生效的窗口 Mod 键层（auto 无法确认时回退 Alt）。
     pub effective_window_mod: keymap::WindowMod,
+    /// 本次启动是否已实际成功启用终端增强键盘协议（供 auto 选择 Super 与 UI 提示）。
+    pub keyboard_protocol_enabled: bool,
     /// 上一次鼠标单击（用于双击判定）。
     pub last_click: Option<(usize, Instant)>,
     /// 双击判定窗口。
@@ -2488,7 +2519,7 @@ impl App {
         let last_activity = clock.now();
         let effective_window_mod = keymap::effective_window_mod(
             &config.general.window_mod_key,
-            keymap::detect_super_keyboard_support(),
+            keymap::detect_super_keyboard_support_for(false),
         );
         let sftp_visible = config.general.sftp_visible;
         let mut app = Self {
@@ -2507,10 +2538,12 @@ impl App {
             menu: None,
             menu_target_session: None,
             menu_target_pane: None,
+            menu_target_workspace: None,
             status: None,
             prompt_re,
             last_prompt: None,
             effective_window_mod,
+            keyboard_protocol_enabled: false,
             last_click: None,
             double_click_window: Duration::from_millis(500),
             next_session_id: 1,
@@ -2582,6 +2615,18 @@ impl App {
             app.set_status(errors.join("；"), StatusKind::Error);
         }
         app
+    }
+
+    /// 记录启动时增强键盘协议的实际启用结果，并重新计算 `window_mod_key=auto`。
+    ///
+    /// 环境显式覆盖（`WTUI_SUPER_KEYS` / `WTUI_KEYBOARD_PROTOCOL`）仍由 keymap 优先处理。
+    pub fn set_keyboard_protocol_enabled(&mut self, enabled: bool) {
+        self.keyboard_protocol_enabled = enabled;
+        self.effective_window_mod = keymap::effective_window_mod(
+            &self.config.general.window_mod_key,
+            keymap::detect_super_keyboard_support_for(enabled),
+        );
+        self.force_redraw = true;
     }
 
     // ---- R7 空闲自动锁定 ----------------------------------------------------
@@ -3209,13 +3254,42 @@ impl App {
             }
             Intent::WindowRenameWorkspace => {
                 let ws = self.workspaces.active;
-                self.modal = Some(Modal::TextInput(TextInputModal {
-                    title: format!("重命名工作区 {ws}"),
-                    hint: "输入新名称（留空清除名称）".to_string(),
-                    input: self.workspaces.workspace(ws).and_then(|w| w.name.clone()).unwrap_or_default(),
-                    target: TextTarget::RenameWorkspace { workspace: ws },
-                    error: None,
-                }));
+                self.open_rename_workspace_modal(ws);
+                None
+            }
+            Intent::WindowPrevChild | Intent::WindowNextChild => {
+                let delta = if intent == Intent::WindowPrevChild { -1 } else { 1 };
+                let pane = self.focused_pane;
+                let active_ws = self.workspaces.active;
+                let cycled = self
+                    .workspaces
+                    .workspaces
+                    .get_mut(&active_ws)
+                    .and_then(|ws| ws.cycle_active_child(pane, delta));
+                match cycled {
+                    Some((cid, next, leaf)) => {
+                        let child_count = match self.active_workspace().container(cid) {
+                            Some(Container::Tabbed { children, .. })
+                            | Some(Container::Stacked { children, .. }) => children.len(),
+                            _ => 0,
+                        };
+                        let before = self.active_session().map(|r| r.id);
+                        self.focus_pane(leaf, false);
+                        self.set_status(
+                            format!("已切换容器子项 {}/{}", next + 1, child_count.max(next + 1)),
+                            StatusKind::Info,
+                        );
+                        if self.sftp_visible
+                            && self.active_session().is_some_and(|r| Some(r.id) != before && r.is_connected())
+                            && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id))
+                        {
+                            actions.push(Action::ReloadSftpForActive);
+                        }
+                    }
+                    None => {
+                        self.set_status("当前没有可切换的 Tabbed/Stacked 子项", StatusKind::Info);
+                    }
+                }
                 self.force_redraw = true;
                 None
             }
@@ -3559,6 +3633,32 @@ impl App {
         true
     }
 
+    /// 激活当前工作区内某个 Tabbed/Stacked 容器的指定子项，并把焦点切到其可见叶子 Pane。
+    pub fn select_stack_title_item(&mut self, container: ContainerId, index: usize) -> bool {
+        let Some(ws) = self.workspaces.workspaces.get_mut(&self.workspaces.active) else { return false };
+        if !ws.set_active(container, index) {
+            return false;
+        }
+        let Some(leaf) = ws.first_leaf_or_pane(container) else { return false };
+        self.focus_pane(leaf, false)
+    }
+
+    /// 把活动会话/焦点同步到占位页所属会话，供鼠标点击 `p`/`R` 复用现有键盘语义。
+    fn focus_session_for_placeholder_action(&mut self, session_id: SessionId) -> bool {
+        if let Some(pane) = self.pane_for_session(session_id) {
+            if !self.focus_pane(pane, true) {
+                return false;
+            }
+            self.focus = Focus::Terminal;
+            return true;
+        }
+        let Some(idx) = self.record_index_by_id(session_id) else { return false };
+        self.active = Some(idx);
+        self.focus = Focus::Terminal;
+        self.force_redraw = true;
+        true
+    }
+
     /// 创建 Pending 会话记录（默认在当前工作区根 Tabbed 新开 Tab）。
     pub fn create_session_record(&mut self, host: HostConfig) -> SessionId {
         self.create_session_record_with_placement(host, None)
@@ -3791,6 +3891,135 @@ impl App {
             self.set_status(format!("工作区 {label} 已重命名"), StatusKind::Success);
         }
         self.force_redraw = true;
+    }
+
+    /// 打开指定工作区的重命名输入框（窗口键与工作区右键菜单共用）。
+    pub fn open_rename_workspace_modal(&mut self, id: u8) {
+        if self.workspaces.workspace(id).is_none() {
+            self.set_status(format!("工作区 {id} 不存在"), StatusKind::Info);
+            return;
+        }
+        self.modal = Some(Modal::TextInput(TextInputModal {
+            title: format!("重命名工作区 {id}"),
+            hint: "输入新名称（留空清除名称）".to_string(),
+            input: self.workspaces.workspace(id).and_then(|w| w.name.clone()).unwrap_or_default(),
+            target: TextTarget::RenameWorkspace { workspace: id },
+            error: None,
+        }));
+        self.force_redraw = true;
+    }
+
+    /// 工作区 chip 的活动连接标记依据：仅统计绑定到该工作区 Pane 的
+    /// `Connected / Authenticating / Reconnecting` 会话；Disconnected/Failed 不算。
+    pub fn workspace_has_active_connection(&self, id: u8) -> bool {
+        self.workspaces.workspace(id).is_some_and(|ws| {
+            ws.panes.values().filter_map(|pane| pane.session_id).any(|session_id| {
+                self.record_by_id(session_id).is_some_and(|rec| {
+                    matches!(
+                        rec.state,
+                        SessionState::Connected | SessionState::Authenticating | SessionState::Reconnecting
+                    )
+                })
+            })
+        })
+    }
+
+    /// 请求关闭工作区：空工作区直接移除；非空工作区显示包含 Pane 数的确认框。
+    pub fn request_close_workspace(&mut self, id: u8) -> Vec<Action> {
+        let Some(ws) = self.workspaces.workspace(id) else {
+            self.set_status(format!("工作区 {id} 不存在"), StatusKind::Info);
+            return Vec::new();
+        };
+        if self.workspaces.workspaces.len() <= 1 {
+            self.set_status("至少保留一个工作区；可关闭其窗格但不要删除最后一个工作区", StatusKind::Info);
+            return Vec::new();
+        }
+        let panes: Vec<PaneId> = ws.panes.keys().copied().collect();
+        let sessions: Vec<SessionId> = ws.panes.values().filter_map(|pane| pane.session_id).collect();
+        if panes.is_empty() {
+            self.close_workspace_now(id);
+            return Vec::new();
+        }
+        let label = ws.display_name();
+        let session_note =
+            if sessions.is_empty() { String::new() } else { format!("、{} 个会话", sessions.len()) };
+        self.modal = Some(Modal::Confirm(ConfirmModal {
+            message: format!(
+                "确定关闭工作区 “{label}” 吗？将关闭其中 {} 个 Pane{session_note}。",
+                panes.len()
+            ),
+            action: ConfirmAction::CloseWorkspace { workspace: id, panes, sessions },
+        }));
+        self.force_redraw = true;
+        Vec::new()
+    }
+
+    /// 执行工作区关闭并清理全部关联状态（确认后或空工作区直接关闭时调用）。
+    ///
+    /// 主循环的确认路径会先用统一异步 `close_session_by_id` 停止 Live/SFTP/转发，再调用这里
+    /// 移除工作区并兜底清理仍残留的会话记录、占位 Pane、凭据队列与焦点状态。
+    pub fn close_workspace_now(&mut self, id: u8) -> bool {
+        let Some(ws) = self.workspaces.workspace(id) else {
+            self.set_status(format!("工作区 {id} 不存在"), StatusKind::Info);
+            return false;
+        };
+        let label = ws.display_name();
+        let session_ids: Vec<SessionId> = ws.panes.values().filter_map(|pane| pane.session_id).collect();
+        let was_active = self.workspaces.active == id;
+        let active_was_in_closed = self.active_session().is_some_and(|rec| session_ids.contains(&rec.id));
+        if let Err(e) = self.workspaces.remove(id) {
+            self.set_status(e, StatusKind::Error);
+            return false;
+        }
+
+        for session_id in &session_ids {
+            self.cancel_overwrite_for_session(*session_id);
+            if self.record_by_id(*session_id).is_some() {
+                self.remove_session_record(*session_id);
+            }
+            self.drop_credential_requests_for(*session_id);
+            self.sftp_runtimes.remove(session_id);
+            self.sftp_resume_cwd.remove(session_id);
+        }
+        self.hostkey_queue.retain(|confirm| !session_ids.contains(&confirm.session_id));
+        let modal_closed_session = match &self.modal {
+            Some(Modal::AuthRecovery(modal)) => Some(modal.session_id),
+            Some(Modal::HostKeyConfirm(modal)) => Some(modal.session_id),
+            _ => None,
+        };
+        if modal_closed_session.is_some_and(|session_id| session_ids.contains(&session_id)) {
+            self.modal = None;
+        }
+
+        let focus_left_workspace =
+            self.focused_pane.is_some_and(|pane| self.workspace_id_for_pane(pane).is_none());
+        if was_active || active_was_in_closed || focus_left_workspace {
+            self.zoomed_pane = None;
+            self.resize_mode = false;
+            self.split_drag = None;
+            self.mouse_anchor = None;
+            self.url_press = None;
+            self.last_click = None;
+            self.last_pane_click = None;
+            self.last_split_click = None;
+            self.last_prompt = None;
+            self.search.close();
+            self.focus = Focus::Terminal;
+            let next_pane = self.active_workspace().focused_pane();
+            if let Some(pane) = next_pane {
+                self.focus_pane(pane, false);
+            } else {
+                self.focused_pane = None;
+                self.active = None;
+            }
+        }
+        // 即使旧 Pane 已由确认路径关闭，也保证 active 不悬空。
+        if self.active.is_some_and(|idx| idx >= self.sessions.len()) {
+            self.active = self.sessions.len().checked_sub(1);
+        }
+        self.force_redraw = true;
+        self.set_status(format!("工作区 {label} 已关闭"), StatusKind::Success);
+        true
     }
 
     /// 移动当前焦点 Pane 到目标工作区（作为目标工作区新 Tab）。
@@ -4252,6 +4481,22 @@ impl App {
         self.layout.pane_rects.iter().find(|(_, r)| r.contains(pos)).map(|(p, _)| *p)
     }
 
+    /// 命中测试：Stacked/嵌套 Tabbed 标题条中的子项。
+    pub fn hit_test_stack_title_item(&self, col: u16, row: u16) -> Option<(ContainerId, usize)> {
+        let pos = Position::new(col, row);
+        self.layout
+            .stack_title_items
+            .iter()
+            .find(|(rect, _, _)| rect.contains(pos))
+            .map(|(_, cid, index)| (*cid, *index))
+    }
+
+    /// 命中测试：认证失败占位页的 `p` / `R` 动作行。
+    pub fn hit_test_placeholder_action(&self, col: u16, row: u16) -> Option<PlaceholderActionHit> {
+        let pos = Position::new(col, row);
+        self.layout.placeholder_actions.iter().find(|hit| hit.rect.contains(pos)).copied()
+    }
+
     /// 命中测试：鼠标位置落在哪个会话 chip 上（包含 chip 主体与关闭 ✕）。
     pub fn hit_test_session_chip(&self, col: u16, row: u16) -> Option<SessionChipHit> {
         let pos = Position::new(col, row);
@@ -4273,6 +4518,7 @@ impl App {
         self.deactivate_filter_input();
         self.menu_target_session = None;
         self.menu_target_pane = None;
+        self.menu_target_workspace = None;
         self.menu = Some(OpenMenu { kind, selected: 0, anchor: None, session_target: None });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -4284,6 +4530,7 @@ impl App {
         self.deactivate_filter_input();
         self.menu_target_session = None;
         self.menu_target_pane = None;
+        self.menu_target_workspace = None;
         self.menu = Some(OpenMenu { kind, selected: 0, anchor: Some((col, row)), session_target: None });
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -4307,6 +4554,7 @@ impl App {
         self.focus_pane(pane, false);
         self.menu_target_session = session_id;
         self.menu_target_pane = Some(pane);
+        self.menu_target_workspace = None;
         self.menu = Some(OpenMenu {
             kind: MenuKind::SessionContext,
             selected: 0,
@@ -4323,6 +4571,7 @@ impl App {
         self.deactivate_filter_input();
         self.menu_target_session = Some(session_id);
         self.menu_target_pane = None;
+        self.menu_target_workspace = None;
         self.menu = Some(OpenMenu {
             kind: MenuKind::SessionContext,
             selected: 0,
@@ -4334,10 +4583,28 @@ impl App {
         self.force_redraw = true;
     }
 
+    /// 在工作区 chip 上打开工作区右键菜单（重命名 / 关闭）。
+    fn open_workspace_context_menu(&mut self, workspace: u8, col: u16, row: u16) {
+        self.deactivate_filter_input();
+        self.menu_target_session = None;
+        self.menu_target_pane = None;
+        self.menu_target_workspace = Some(workspace);
+        self.menu = Some(OpenMenu {
+            kind: MenuKind::WorkspaceContext,
+            selected: 0,
+            anchor: Some((col, row)),
+            session_target: None,
+        });
+        self.layout.menu_popup = None;
+        self.layout.menu_items.clear();
+        self.force_redraw = true;
+    }
+
     /// 关闭当前菜单并清空菜单命中区域。
     pub fn close_menu(&mut self) {
         self.menu_target_session = None;
         self.menu_target_pane = None;
+        self.menu_target_workspace = None;
         self.menu = None;
         self.layout.menu_popup = None;
         self.layout.menu_items.clear();
@@ -5242,8 +5509,10 @@ impl App {
             "window_mod_key" => {
                 self.config.general.window_mod_key = crate::config::validate_window_mod_key(value)?;
                 let key_value = self.config.general.window_mod_key.clone();
-                self.effective_window_mod =
-                    keymap::effective_window_mod(&key_value, keymap::detect_super_keyboard_support());
+                self.effective_window_mod = keymap::effective_window_mod(
+                    &key_value,
+                    keymap::detect_super_keyboard_support_for(self.keyboard_protocol_enabled),
+                );
             }
             "window_mod_in_terminal" => {
                 self.config.general.window_mod_in_terminal =
@@ -7348,6 +7617,14 @@ impl App {
                     actions.extend(self.request_close_current_tab());
                 }
             }
+            MenuCommand::RenameWorkspace => {
+                let workspace = self.menu_target_workspace.take().unwrap_or(self.workspaces.active);
+                self.open_rename_workspace_modal(workspace);
+            }
+            MenuCommand::CloseWorkspace => {
+                let workspace = self.menu_target_workspace.take().unwrap_or(self.workspaces.active);
+                actions.extend(self.request_close_workspace(workspace));
+            }
             MenuCommand::SplitVertical => {
                 self.focus_menu_target_pane();
                 actions.extend(self.dispatch_window_intent(Intent::WindowSplitVertical));
@@ -7586,7 +7863,17 @@ impl App {
         let mut actions = Vec::new();
         match m.kind {
             MouseEventKind::Down(MouseButton::Right) => {
-                if let Some(hit) = self.hit_test_session_chip(m.column, m.row) {
+                if let Some(ws_id) = self.hit_test_workspace_chip(m.column, m.row) {
+                    self.open_workspace_context_menu(ws_id, m.column, m.row);
+                } else if let Some((cid, index)) = self.hit_test_stack_title_item(m.column, m.row) {
+                    if self.select_stack_title_item(cid, index) {
+                        if let Some(pane) = self.focused_pane {
+                            let session_id =
+                                self.active_workspace().panes.get(&pane).and_then(|p| p.session_id);
+                            self.open_pane_context_menu(pane, session_id, m.column, m.row);
+                        }
+                    }
+                } else if let Some(hit) = self.hit_test_session_chip(m.column, m.row) {
                     self.open_session_context_menu(hit.session_id, m.column, m.row);
                 } else if let Some(idx) = self.hit_test_host(m.column, m.row) {
                     self.open_host_context_menu(idx, m.column, m.row);
@@ -7615,6 +7902,10 @@ impl App {
                     return actions;
                 }
                 if let Some(ws_id) = self.hit_test_workspace_chip(m.column, m.row) {
+                    if m.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.open_workspace_context_menu(ws_id, m.column, m.row);
+                        return actions;
+                    }
                     self.switch_workspace(ws_id);
                     if self.sftp_visible
                         && self.active_session().is_some_and(|r| r.is_connected())
@@ -7655,6 +7946,18 @@ impl App {
                     }
                     return actions;
                 }
+                // Stacked/嵌套 Tabbed 标题子项：切换 active 并聚焦到该子项的可见叶子。
+                if let Some((cid, index)) = self.hit_test_stack_title_item(m.column, m.row) {
+                    let before = self.active_session().map(|r| r.id);
+                    if self.select_stack_title_item(cid, index)
+                        && self.sftp_visible
+                        && self.active_session().is_some_and(|r| Some(r.id) != before && r.is_connected())
+                        && self.active_session().is_some_and(|r| !self.sftp_runtimes.contains_key(&r.id))
+                    {
+                        actions.push(Action::ReloadSftpForActive);
+                    }
+                    return actions;
+                }
                 // 分割线：拖拽实时调整，双击 1:1。
                 if let Some((cid, orient)) = self.hit_test_split_handle(m.column, m.row) {
                     let double = matches!(
@@ -7686,6 +7989,25 @@ impl App {
                                 origin: if orient == Orient::Horizontal { m.column } else { m.row },
                                 original_ratio: *ratio,
                             });
+                        }
+                    }
+                    return actions;
+                }
+                // 认证失败占位页：点击 p/R 行复用键盘 p/R 语义；非认证失败页不产生命中区。
+                if let Some(hit) = self.hit_test_placeholder_action(m.column, m.row) {
+                    let still_auth_failure = self.record_by_id(hit.session_id).is_some_and(|rec| {
+                        rec.state == SessionState::Failed
+                            && rec.auth_failure_kind.is_some()
+                            && rec.term.is_empty()
+                    });
+                    if still_auth_failure && self.focus_session_for_placeholder_action(hit.session_id) {
+                        match hit.action {
+                            PlaceholderAction::AuthRecovery => {
+                                let _ = self.trigger_auth_failure_p();
+                            }
+                            PlaceholderAction::Reconnect => {
+                                actions.extend(self.dispatch_intent(Intent::Reconnect));
+                            }
                         }
                     }
                     return actions;
@@ -9259,7 +9581,7 @@ impl App {
             && key.code == KeyCode::Char('p')
             && key.modifiers.is_empty()
             && self.active_auth_failure().is_some()
-            && self.open_auth_recovery_modal()
+            && self.trigger_auth_failure_p()
         {
             return Vec::new();
         }
@@ -12290,6 +12612,11 @@ impl App {
         self.modal = Some(Modal::AuthRecovery(AuthRecoveryModal { session_id, slot, kind, selected: 0 }));
         self.force_redraw = true;
         true
+    }
+
+    /// 认证失败占位页 `p` 的统一入口（键盘 `p` 与鼠标点击共用）。
+    pub fn trigger_auth_failure_p(&mut self) -> bool {
+        self.open_auth_recovery_modal()
     }
 
     /// 根据槽位找到目标/跳板机配置（优先当前内存配置，回退会话快照）。
@@ -21375,5 +21702,276 @@ mod tests {
         assert_eq!(s.category, 1);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modal.is_none());
+    }
+
+    // ---- 批次 A：认证失败鼠标、嵌套容器交互、工作区关闭与活动标记 ----
+
+    #[test]
+    fn auth_failure_placeholder_mouse_p_and_r_match_keyboard_semantics() {
+        let mut app = App::new(AppConfig::default(), None);
+        let mut host = HostConfig::new("h1", "web", "10.0.0.1");
+        host.username = "root".into();
+        let id = app.create_session_record(host);
+        app.on_ssh_disconnected(
+            id,
+            1,
+            SshFailure::Auth("目标主机密码被拒：用户 root 的密码被 10.0.0.1 拒绝".into()),
+        );
+        let _ = render_lines_for_test(&mut app, 100, 30);
+        let hits = app.layout.placeholder_actions.clone();
+        assert_eq!(hits.len(), 2);
+        let p_hit = hits.iter().find(|h| h.action == PlaceholderAction::AuthRecovery).unwrap();
+        let r_hit = hits.iter().find(|h| h.action == PlaceholderAction::Reconnect).unwrap();
+
+        // 点击 p 行：与命令模式 p 打开同一个 AuthRecovery 弹窗。
+        let actions = app.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), p_hit.rect.x + 2, p_hit.rect.y),
+            Instant::now(),
+        );
+        assert!(actions.is_empty());
+        let mouse_modal = match app.modal.as_ref() {
+            Some(Modal::AuthRecovery(modal)) => Some((modal.session_id, modal.kind)),
+            other => panic!("点击 p 应打开认证恢复弹窗：{other:?}"),
+        };
+        app.modal = None;
+        let _ = app.handle_key(ch('p'));
+        let keyboard_modal = match app.modal.as_ref() {
+            Some(Modal::AuthRecovery(modal)) => Some((modal.session_id, modal.kind)),
+            other => panic!("键盘 p 应打开认证恢复弹窗：{other:?}"),
+        };
+        assert_eq!(mouse_modal, keyboard_modal);
+        app.modal = None;
+
+        // 点击 R 行：与键盘 R 返回同一个 Reconnect 动作。
+        let mouse_actions = app.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), r_hit.rect.x + 2, r_hit.rect.y),
+            Instant::now(),
+        );
+        assert!(matches!(mouse_actions.as_slice(), [Action::Reconnect]), "{mouse_actions:?}");
+        let key_actions = app.handle_key(ch('R'));
+        assert!(matches!(key_actions.as_slice(), [Action::Reconnect]), "{key_actions:?}");
+
+        // 非认证失败页即使显示“按 R 重试”也不生成鼠标占位动作。
+        let mut plain = App::new(AppConfig::default(), None);
+        let plain_id = plain.create_session_record(HostConfig::new("h2", "plain", "10.0.0.2"));
+        plain.record_by_id_mut(plain_id).unwrap().mark_failed(SshFailure::ConnectionClosed);
+        let lines = render_lines_for_test(&mut plain, 100, 30);
+        assert!(plain.layout.placeholder_actions.is_empty());
+        let retry_row = lines
+            .iter()
+            .position(|line| {
+                line.chars().filter(|c| !c.is_whitespace()).collect::<String>().contains("按R重试")
+            })
+            .unwrap() as u16;
+        let actions = plain.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 40, retry_row),
+            Instant::now(),
+        );
+        assert!(actions.is_empty());
+        assert!(plain.modal.is_none());
+    }
+
+    #[test]
+    fn nested_stack_title_click_and_window_child_keys_cycle_with_root_regression() {
+        let mut app = App::new(AppConfig::default(), None);
+        let (p1, p2, nested) = {
+            let ws = app.workspaces.active_workspace_mut();
+            let first = ws.insert_tab(PaneRecord::new(PaneId(1), None, "one")).unwrap();
+            let second =
+                ws.split_pane(first, PaneRecord::new(PaneId(2), None, "two"), Orient::Horizontal).unwrap();
+            let nested = ws.node(ws.leaf_container(second).unwrap()).unwrap().parent.unwrap();
+            assert!(ws.set_layout(nested, LayoutKind::Tabbed));
+            ws.focus = Some(FocusTarget::Pane(first));
+            (first, second, nested)
+        };
+        app.focused_pane = Some(p1);
+        app.focus = Focus::Terminal;
+
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let items = app.layout.stack_title_items.clone();
+        assert_eq!(items.len(), 2);
+        let second_item = items.iter().find(|(_, cid, idx)| *cid == nested && *idx == 1).unwrap().0;
+        let actions = app.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), second_item.x + 1, second_item.y),
+            Instant::now(),
+        );
+        assert!(actions.is_empty());
+        assert_eq!(app.focused_pane, Some(p2));
+        assert!(matches!(
+            app.active_workspace().container(nested),
+            Some(Container::Tabbed { active: 1, .. })
+        ));
+
+        // 右键标题子项先切 active，再围绕该 Pane 打开现有 SessionContext 菜单。
+        let first_item = items.iter().find(|(_, cid, idx)| *cid == nested && *idx == 0).unwrap().0;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: first_item.x + 1,
+            row: first_item.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.focused_pane, Some(p1));
+        assert!(matches!(app.menu.as_ref(), Some(OpenMenu { kind: MenuKind::SessionContext, .. })));
+        assert_eq!(app.menu_target_pane, Some(p1));
+        app.close_menu();
+
+        // 新窗口 intent：嵌套 Tabbed 正/反向循环，始终更新 active 与焦点。
+        let actions = app.handle_key(alt_key(']'));
+        assert!(actions.is_empty());
+        assert_eq!(app.focused_pane, Some(p2));
+        assert!(matches!(
+            app.active_workspace().container(nested),
+            Some(Container::Tabbed { active: 1, .. })
+        ));
+        let _ = app.handle_key(alt_key('['));
+        assert_eq!(app.focused_pane, Some(p1));
+        assert!(matches!(
+            app.active_workspace().container(nested),
+            Some(Container::Tabbed { active: 0, .. })
+        ));
+        let _ = app.handle_key(alt_key('['));
+        assert_eq!(app.focused_pane, Some(p2), "反向应回绕到最后一个子项");
+
+        // 根 Tabbed 复用同一 intent；命令模式裸 [ / ] 仍走 NextSession/PrevSession。
+        let mut root_app = workspace_app_two_hosts();
+        let id1 = root_app.create_session_record(root_app.hosts[0].clone());
+        let rp1 = root_app.pane_for_session(id1).unwrap();
+        let id2 = root_app.create_session_record(root_app.hosts[1].clone());
+        let rp2 = root_app.pane_for_session(id2).unwrap();
+        root_app.focus_pane(rp1, false);
+        assert_eq!(root_app.active_workspace().root_active_tab(), Some(0));
+        let _ = root_app.handle_key(alt_key(']'));
+        assert_eq!(root_app.active_workspace().root_active_tab(), Some(1));
+        assert_eq!(root_app.focused_pane, Some(rp2));
+        assert_eq!(root_app.active_session().map(|rec| rec.id), Some(id2));
+        let actions = root_app.handle_key(ch(']'));
+        assert!(matches!(actions.as_slice(), [Action::NextSession]), "{actions:?}");
+    }
+
+    #[test]
+    fn workspace_close_menu_confirmation_empty_active_and_no_auto_reclaim() {
+        let mut app = workspace_app_two_hosts();
+        let id1 = app.create_session_record(app.hosts[0].clone());
+        let p1 = app.pane_for_session(id1).unwrap();
+        app.switch_workspace(2);
+        let id2 = app.create_session_record(app.hosts[1].clone());
+        let p2 = app.pane_for_session(id2).unwrap();
+        app.switch_workspace(1);
+
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let chip2 = app.layout.workspace_chips.iter().find(|(_, id)| *id == 2).unwrap().0;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: chip2.x + 1,
+            row: chip2.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.menu.as_ref(), Some(OpenMenu { kind: MenuKind::WorkspaceContext, .. })));
+        assert_eq!(app.menu_target_workspace, Some(2));
+        let _ = render_lines_for_test(&mut app, 120, 30);
+        let close_item = app.layout.menu_items.iter().find(|(_, idx)| *idx == 1).unwrap().0;
+        let actions = app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            close_item.x + 1,
+            close_item.y,
+        ));
+        assert!(actions.is_empty());
+        assert!(app.workspaces.workspace(2).is_some());
+        match app.modal.as_ref() {
+            Some(Modal::Confirm(confirm)) => match &confirm.action {
+                ConfirmAction::CloseWorkspace { workspace, panes, sessions } => {
+                    assert_eq!(*workspace, 2);
+                    assert_eq!(panes, &vec![p2]);
+                    assert_eq!(sessions, &vec![id2]);
+                    assert!(confirm.message.contains("1 个 Pane") && confirm.message.contains("1 个会话"));
+                }
+                other => panic!("工作区关闭确认动作不符：{other:?}"),
+            },
+            other => panic!("关闭非空工作区应先确认：{other:?}"),
+        }
+
+        // 取消不变。
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.workspaces.workspace(2).is_some());
+        assert_eq!(app.workspaces.workspace(2).unwrap().panes.len(), 1);
+
+        // Ctrl+左键是外层终端截走右键时的等价入口。
+        let actions = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: chip2.x + 1,
+                row: chip2.y,
+                modifiers: KeyModifiers::CONTROL,
+            },
+            Instant::now(),
+        );
+        assert!(actions.is_empty());
+        assert!(matches!(app.menu.as_ref(), Some(OpenMenu { kind: MenuKind::WorkspaceContext, .. })));
+        assert_eq!(app.menu_target_workspace, Some(2));
+        app.close_menu();
+
+        // 再次请求并确认：返回 ConfirmAction，主循环统一清理路径或同步兜底后移除。
+        assert!(app.request_close_workspace(2).is_empty());
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        let confirmed = match actions.as_slice() {
+            [Action::ConfirmAction(ConfirmAction::CloseWorkspace { workspace, panes, sessions })] => {
+                assert_eq!(*workspace, 2);
+                assert_eq!(panes, &vec![p2]);
+                assert_eq!(sessions, &vec![id2]);
+                true
+            }
+            _ => false,
+        };
+        assert!(confirmed, "确认应返回 CloseWorkspace 动作：{actions:?}");
+        assert!(app.modal.is_none());
+
+        app.sftp_runtimes.insert(id2, SftpRuntime::for_test(id2, "/home/user", Vec::new()));
+        assert!(app.close_workspace_now(2));
+        assert!(app.workspaces.workspace(2).is_none());
+        assert_eq!(app.workspaces.active, 1);
+        assert_eq!(app.focused_pane, Some(p1));
+        assert_eq!(app.active_session().map(|rec| rec.id), Some(id1));
+        assert!(app.record_by_id(id2).is_none());
+        assert!(!app.sftp_runtimes.contains_key(&id2));
+        assert!(!app.sftp_resume_cwd.contains_key(&id2));
+        assert!(app.status.as_ref().is_some_and(|status| status.text.contains("已关闭")));
+
+        // 空的活动工作区直接关闭并切到相邻现存区；空且非活动工作区不自动回收。
+        let mut empty = workspace_app_two_hosts();
+        let _ = empty.create_session_record(empty.hosts[0].clone());
+        empty.switch_workspace(2);
+        assert!(empty.active_workspace().is_empty());
+        assert!(empty.request_close_workspace(2).is_empty());
+        assert!(empty.modal.is_none(), "空工作区不应弹确认");
+        assert!(empty.workspaces.workspace(2).is_none());
+        assert_eq!(empty.workspaces.active, 1);
+
+        empty.switch_workspace(3);
+        empty.switch_workspace(1);
+        assert!(empty.workspaces.workspace(3).is_some(), "空且非活动工作区不得自动回收");
+        assert!(empty.request_close_workspace(3).is_empty());
+        assert!(empty.workspaces.workspace(3).is_none());
+        assert_eq!(empty.workspaces.active, 1);
+        assert!(empty.request_close_workspace(1).is_empty());
+        assert!(empty.workspaces.workspace(1).is_some(), "至少保留最后一个工作区");
+    }
+
+    #[test]
+    fn workspace_active_connection_marker_counts_only_connecting_or_live_states() {
+        let mut app = workspace_app_two_hosts();
+        app.switch_workspace(2);
+        let id = app.create_session_record(app.hosts[1].clone());
+        for state in [SessionState::Connected, SessionState::Authenticating, SessionState::Reconnecting] {
+            app.record_by_id_mut(id).unwrap().state = state;
+            assert!(app.workspace_has_active_connection(2), "{state:?} 应显示活动连接标记");
+        }
+        for state in [SessionState::Pending, SessionState::Disconnected, SessionState::Failed] {
+            app.record_by_id_mut(id).unwrap().state = state;
+            assert!(!app.workspace_has_active_connection(2), "{state:?} 不应显示活动连接标记");
+        }
+        app.switch_workspace(1);
+        assert!(!app.workspace_has_active_connection(1));
     }
 }
