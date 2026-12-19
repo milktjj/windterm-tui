@@ -13,6 +13,7 @@
 * **WindTerm 导入（R10）**：`src/windterm.rs` 容错解析并只提取主机字段，兼容 WindTerm 带前缀字段（`session.target`/`session.port`/`session.label`/`session.protocol`、`ssh.user`/`ssh.authType`/`ssh.privateKey` 等），仅导入 `protocol` 为 SSH（大小写不敏感）的会话（显式 Shell/非 SSH 跳过并计数），绝不导入/解密密码或口令；`wtui import windterm <dir-or-file> [--dry-run]` 只写主机、按 host+port+user 去重并输出摘要（含「请绑定 wtui 凭证」提示）。
 * **CLI 非交互模式（R9）**：`wtui hosts list / exec / cp / forward / import windterm`，全局选项 `--config / --vault / --no-vault / --verbose / --password-stdin / --proxy <url>` 可置于子命令前后；明确退出码契约与延迟解锁凭据库。
 * **macOS 手工验证清单（R15）**：见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（macOS 真机待验证，不阻塞 Linux 自动验收）。
+* **平台边界（v0.6）**：本版本仅支持/发行 **Linux x86_64** 与 **macOS arm64（Apple Silicon）**；**Windows 未支持，不在 v0.6 发行范围**（Unix 文件锁/0600 权限、剪贴板后端、终端输入协议等未移植）。代码仅保留可编译的键名标签抽象（Windows 显示 `Win`），不提供未验证的 Windows 运行时；详见 §1 与 §4.7.1。
 * **v0.6 平铺工作区与体验增强**：i3 风格 1–9 工作区、二元 Split/Tabbed/Stacked 树、方向性焦点、鼠标拖分割线、`Mod` 窗口键层（auto 无法确认时安全回退 Alt）、主机分组管理与三态颜色块、6 套主题与设置面板、`?` 一页速查/`H` 长手册、`TERM/COLORTERM/color_mode`、`credential_refs` 多凭证配对与登录解析、主密码复核查看明文、认证失败 `p` 恢复与 `R` 重试、`workspace.json` 直接恢复待连接占位及可选纯文本回滚保存；权威规格见 [`docs/WORKSPACE_REQUIREMENTS.md`](docs/WORKSPACE_REQUIREMENTS.md)。
 
 ```
@@ -64,14 +65,14 @@
 | --- | --- |
 | `Mod+h/j/k/l` | 按几何方向聚焦可见 Pane/侧栏/SFTP |
 | `Mod+1..9` / `Mod+Shift+1..9` | 切换工作区 / 把当前 Pane 移到目标工作区（空工作区不自动回收） |
-| `Mod+v` / `Mod+b` | 左右 / 上下分屏（Super 下与 Cmd+V 冲突时自动让位粘贴，使用 `Mod+Shift+v/b`） |
+| `Mod+v` / `Mod+b` | 左右 / 上下分屏；`Mod=Super` 时统一使用 `Mod+Shift+v/b`（避免 `Super+v` 与粘贴冲突），`Mod=Ctrl+Shift` 时使用 `Ctrl+Alt+Shift+v/b`（避免 `Ctrl+Shift+v` 与粘贴冲突） |
 | `Mod+e` / `Mod+w` / `Mod+s` / `Mod+Shift+space` | 切换分割方向 / Tabbed / Stacked / 切回 Split |
 | `Mod+f` / `Mod+r` / `Mod+0` / `Mod+a` | 最大化 / resize 模式（5% 步进，10–90%）/ 平衡 / 聚焦父容器 |
 | `Mod+Shift+h/j/k/l` | 移动/交换 Pane |
 | `Mod+Shift+q` 或 `Mod+Shift+x` | 关闭当前 Pane（多 Pane 容器先确认；不用 `Mod+c`） |
 | `Mod+n` / `Mod+Shift+n` | 新 Tab / 重命名当前工作区 |
 
-优先级固定为：**复制粘贴（`Ctrl+Shift+C/V`、`Cmd+C/V`） > 窗口 Mod > 命令/SFTP/侧栏单键 > 终端输入**。`window_mod_in_terminal` 默认 `false`（终端模式把 Alt/Ctrl 等原样发给远端），可在设置中设为 `true` 拦截；状态栏始终显示当前模式与生效 Mod。
+优先级固定为：**复制粘贴（`Ctrl+Shift+C/V`、平台 Super 键组合即 macOS `Cmd+C/V` / Linux `Super+C/V`） > 窗口 Mod > 命令/SFTP/侧栏单键 > 终端输入**。`window_mod_in_terminal` 默认 `false`（终端模式把 Alt/Ctrl 等原样发给远端），可在设置中设为 `true` 拦截；状态栏、键位提示栏、帮助与报错统一用当前平台标签显示生效 Mod（macOS `Cmd`、Linux `Super`；Windows 仅标签 `Win`，未支持）。终端类型、实际 Mod、`auto` 原因与适配建议可在命令模式按 `?`（速查）或 `H`（完整手册）查看，详见 §4.7.1。
 
 **分组、颜色与主题**
 
@@ -113,6 +114,12 @@ sidebar_group_mode = "grouped"    # grouped|flat
 
 GitHub Release 提供的预编译产物仅支持 **Linux x86_64** 与 **macOS arm64（仅 Apple Silicon）**。
 自 v0.2.3 起不再提供 macOS Intel（x86_64）预编译版本；仍在 Intel Mac 上的用户可自行源码构建（见下文“构建”）。
+
+**Windows 未支持，不在 v0.6 发行范围**：`src/fsutil.rs` 的跨进程写锁与 0600 私有权限、`src/clipboard.rs` 的
+`pbcopy/pbpaste`/`wl-copy/xclip/xsel` 后端、信号处理与终端输入/按键协议均按 Unix/macOS 实现或依赖；
+本版本不提供未验证的 Windows 运行时（非 Linux/macOS 的剪贴板操作会明确返回“当前平台暂不支持”错误）。
+`src/platform.rs` 仅提供可编译、可单测的键名标签抽象（`macOS → Cmd`、`Linux → Super`、`Windows → Win`），
+不构成 Windows 发行支持；跨平台键名细节与终端适配见 §4.7.1。
 
 ### 通过 Homebrew 安装（Linux / macOS Apple Silicon）
 
@@ -336,7 +343,8 @@ favorite = true
 color = "red"
 
 # 自定义命令模式按键（R8）：稳定英文 intent 名 = 键名；省略使用默认绑定。
-# 仅可覆盖命令模式 IntentId（完整列表见 4.9），非法/未知/冲突条目会被忽略并在状态栏提示中文错误。
+# 仅可覆盖命令模式/窗口 Mod 的 IntentId（完整列表见 4.9）；非法、未知、冲突、保留剪贴板快捷键
+# （Ctrl+Shift+C/V、平台 Super+C/V）以及窗口层 Esc 绑定会被忽略并在启动/保存时于状态栏提示中文错误。
 [keybindings]
 quit = "z"
 start_filter = "/"
@@ -696,7 +704,7 @@ SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡�
 | `Esc` | 向当前会话发送原始 ESC 字节 `0x1b` |
 | `Tab` / `Shift+Tab`、`h` / `l`、`←` / `→` | 在所有可见面板间切换焦点（隐藏面板跳过） |
 | `i` / `Enter` | 进入终端模式（`Enter` 的含义随焦点而定，见 4.2） |
-| `Ctrl+Shift+C/V`、`Cmd+C/V` | 复制 / 粘贴（命令模式与终端模式都可用） |
+| `Ctrl+Shift+C/V`、平台 Super 键 `Super+C/V`（macOS `Cmd+C/V`、Linux `Super+C/V`） | 复制 / 粘贴（命令模式与终端模式都可用） |
 
 **侧栏焦点单键（命令模式，焦点在侧栏）**
 
@@ -772,15 +780,15 @@ SFTP 在主体内占下方约 1/3，因此不会被提示栏或状态栏遮挡�
 
 | 按键 | 功能 |
 | --- | --- |
-| 普通字符 / `Ctrl+字母` / `Alt+键` / 方向键 / 功能键 | 按 VT 规则编码发送（方向键遵循远端 application cursor mode）；数字 `1`–`9`、`w`、`[`/`]` 等也作为普通输入发给远端，不触发命令模式 |
+| 普通字符 / `Ctrl+字母` / `Alt+键` / 方向键 / 功能键 | 按 VT 规则编码发送（方向键遵循远端 application cursor mode；特殊键的 Shift/Ctrl/Alt 用 xterm 修饰序列，AltGr 可打印字符原样发送，见 4.7.1）；数字 `1`–`9`、`w`、`[`/`]` 等也作为普通输入发给远端，不触发命令模式 |
 | `Enter` `Tab` `Backspace` `End` `Insert` `Delete` `F1`–`F12` | 编码后发送给远端（**`Tab` 是真实 Tab**，用于 shell 补全等） |
 | `Ctrl+O` | 就是普通的 `Ctrl+O`（`0x0f`），原样发给远端（不再是 leader 前缀） |
 | `Esc` | **只退出回命令模式，不发给远端** |
 | `PgUp` / `PgDn` | **本地回滚查看**（10 行 / 页），默认不发给远端（键组可配置，见 4.6） |
 | `Home` | 回滚到最早（100000 行），默认不发给远端 |
 | `Alt+↑` / `Alt+↓` | **按行回滚**（MacBook 没有 `PgUp`/`PgDn` 时用），键组可配置 |
-| `Ctrl+Shift+C` / `Cmd+C` | 复制选区文本到剪贴板 |
-| `Ctrl+Shift+V` / `Cmd+V` | 从剪贴板粘贴（远端开了 bracketed paste 时带标记） |
+| `Ctrl+Shift+C` / 平台 Super+C（macOS `Cmd+C`、Linux `Super+C`） | 复制选区文本到剪贴板 |
+| `Ctrl+Shift+V` / 平台 Super+V（macOS `Cmd+V`、Linux `Super+V`） | 从剪贴板粘贴（远端开了 bracketed paste 时带标记） |
 | 鼠标 | 左键点击终端区域只更新焦点，**不切换模式**；拖选文本、滚轮回滚照常；双击主机或侧栏 `Enter` 连接后进入终端模式 |
 
 > **如何给远端发真正的 ESC？** 终端模式下按 `Esc` 会先退回命令模式（不发送）；再按一次 `Esc`
@@ -907,6 +915,7 @@ send_scrollback_to_remote = false
 
 ### 4.7 macOS 说明
 
+macOS 下平台 Super 标签显示为 `Cmd`（Linux 显示 `Super`）；终端类型探测、`auto` 原因与适配建议见 §4.7.1。
 macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 
 | 主题 | 说明 |
@@ -917,11 +926,56 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 | **Option / Alt** | `Option+键` 仍然是 **ESC 前缀**编码（`Option+B` → `ESC b`），和 Linux 的 Alt 一致。注意 macOS 终端可能把 `Option+字母` 直接显示成特殊字符（`Option+e` → `´`），这属于外层终端的行为 |
 | **没有 PgUp / PgDn / Home** | MacBook 键盘没有 `PgUp`/`PgDn`/`Home`：用 `Alt+↑` / `Alt+↓` 按行回滚（默认已启用），或用滚轮；也可以在 `config.toml` 里把 `scroll_line_keys` 改成任意组合 |
 | **Fn 键** | `Fn+↑`/`Fn+↓` 在 macOS 上通常是翻页（Page Up/Down）而不是方向键；本程序按终端上报的键位处理，因此 `Fn+↑` 会走到 `PgUp`（本地回滚）这条路径 |
-| **Command 键** | `Cmd+任意键` 组合**不会**被当作普通输入发给远端（否则 `Cmd+C` 会在远端变成 `Ctrl+C` 甚至乱码）；`Cmd+C`/`Cmd+V` 单独接到复制 / 粘贴 |
+| **Command 键** | macOS 下 `Cmd+任意键` 组合**不会**被当作普通输入发给远端（否则 `Cmd+C` 会在远端变成 `Ctrl+C` 甚至乱码）；`Cmd+C`/`Cmd+V` 单独接到复制 / 粘贴（Linux 对应 `Super+C/V`，标签与终端适配见 §4.7.1） |
 | **Ctrl+空格** | 在装了中文输入法的 macOS 上 `Ctrl+空格` 通常被系统拿去**切换输入法**；本程序不再把它当作特殊前缀键，命令模式忽略组合键，终端模式下由外层终端决定是否转发 |
 | **鼠标拖选** | 终端区域按住左键拖动即可选中文字（选区高亮），然后 `Cmd+C` 或 `Ctrl+Shift+C` 复制 |
 | **鼠标右键** | Terminal.app 等可能截走右键事件：此时用顶部菜单条里的对应命令，或 **Ctrl+左键**打开上下文菜单（见 4.8） |
 | **手工验证清单** | macOS 真机逐项验证步骤与预期结果见 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md)（Homebrew 安装、剪贴板、右键/Ctrl+左键、拖选、resize、中文输入、快捷键覆盖、SFTP/转发/代理/CLI 冒烟、`brew test wtui`） |
+
+### 4.7.1 终端与按键适配
+
+windterm-tui 不自动启用外层终端的增强键盘协议；它读取启动时的环境变量并按保守规则选择窗口 `Mod`，
+把分类、原因与建议显示在 `?` 速查和 `H` 完整手册的「终端与按键适配」章节（只读，且只显示分类结果，不回显原始环境值或任何秘密）。
+
+#### 终端分类与建议
+
+| 分类 | 识别依据（`TERM_PROGRAM` / `TERM`） | `auto` 与适配建议 |
+| --- | --- | --- |
+| Apple Terminal | `TERM_PROGRAM=Apple_Terminal` | Cmd 常被终端占用，`auto` 回退 `Alt` 属预期；需要 Super 时显式设 `window_mod_key = "super"` 并在终端设置中调整映射；Alt 组合请在 Terminal.app 开启“将 Option 作为 Meta 发送” |
+| iTerm2 | `TERM_PROGRAM=iTerm.app` / `iterm2` | 同上；Cmd 易被终端菜单占用，Alt 需确认 iTerm2 的 Option as Meta 映射，或在设置中显式选 `window_mod_key` |
+| kitty | `TERM_PROGRAM=kitty` 或 `TERM` 含 `xterm-kitty` | 确认键盘协议/增强按键上报已启用；确认后可在启动前设 `WTUI_SUPER_KEYS=1` 让 `auto` 选择 `Super` |
+| WezTerm | `TERM_PROGRAM=WezTerm` 或 `TERM` 含 `wezterm` | 确认键盘协议与修饰键透传；确认后设 `WTUI_SUPER_KEYS=1` |
+| Ghostty | `TERM_PROGRAM=ghostty` 或 `TERM` 含 `ghostty` | 确认键盘协议与修饰键透传；确认后设 `WTUI_SUPER_KEYS=1` |
+| tmux（外层包装） | `TERM_PROGRAM=tmux` 或 `TERM` 含 `tmux` | 复用器可能拦截/改写修饰键，且优先于内层终端分类；需确认 tmux 与外层终端都支持并透传扩展键（较新 tmux 可了解 `set -g extended-keys on`）；`WTUI_*` 不会修改 tmux 配置 |
+| screen（外层包装） | `TERM_PROGRAM=screen` 或 `TERM` 含 `screen` | 复用器可能限制扩展修饰键；确认版本能力，或尽量在外层终端直接运行 |
+| generic / unknown | 未命中以上规则 / 两个变量都为空 | 未能确认键盘协议时 `auto` 回退 `Alt`；检查终端键盘设置或显式设置 `window_mod_key` / `WTUI_SUPER_KEYS` |
+
+> 说明：以上分类与建议为通用提示，不代表对所有终端版本的能力断言；实际 Super/修饰键可达性仍受外层终端、复用器和桌面环境影响。
+
+#### `window_mod_key` 与 `WTUI_*`
+
+| 配置 / 环境变量 | 含义 |
+| --- | --- |
+| `window_mod_key = "auto"`（默认） | 仅当显式确认（`WTUI_SUPER_KEYS=1`，或 `WTUI_KEYBOARD_PROTOCOL` 为 `kitty`/`kitty-enhanced`）时选择 `Super`；否则安全回退 `Alt`。不靠“按键事件丢失”猜测。 |
+| `window_mod_key` 显式值：`super` / `alt` / `ctrl+alt` / `ctrl+shift` | 显式指定窗口 Mod 层；状态栏/提示栏/帮助/报错统一按平台显示（macOS `Cmd`、Linux `Super`；Windows `Win` 仅标签抽象，未支持）。 |
+| `WTUI_SUPER_KEYS=1` / `0` | 显式确认 / 否定 Super 键可达；设为 `0` 时即使存在协议标记也不选 `Super`。 |
+| `WTUI_KEYBOARD_PROTOCOL=kitty` / `kitty-enhanced` | 仅用于确认探测；程序不会在运行时自动向终端推送增强协议序列。 |
+| `window_mod_in_terminal = false`（默认） | 终端模式下 Alt/Ctrl/Super 组合按终端输入语义透传；`true` 时窗口 Mod 绑定在终端模式也优先拦截（状态栏标注 `拦截`）。 |
+
+#### 平台标签、分屏别名与冲突规则
+
+* **统一标签**：`Super` 修饰在 macOS 显示 `Cmd`、Linux 显示 `Super`、Windows（未支持）标签为 `Win`；`KeySpec::label()`、`WindowMod::label()`、状态栏、键位提示栏、帮助/QuickHelp 与冲突报错使用同一平台标签，不混用 `Cmd` 与 `Super`。
+* **分屏别名按 Mod 区分**：`Alt` / `Ctrl+Alt` 使用 `Mod+v/b`；`Mod=Super` 统一使用 `Mod+Shift+v/b`（`Super+v` 让位给粘贴）；`Mod=Ctrl+Shift` 使用 `Ctrl+Alt+Shift+v/b`（`Ctrl+Shift+v/b` 被保留的粘贴快捷键抢占，不能声称可用）；`Mod+Shift+space` 切回 Split 布局不受影响。
+* **保留快捷键**：`Ctrl+Shift+C/V` 与平台 Super 键 `Super+C/V`（macOS `Cmd+C/V`，不含 Shift；`Cmd+Shift+V` 保留给 `Super` 模式分屏别名）由剪贴板层最高优先级处理。`[keybindings]` 若把命令模式或窗口 intent 绑到这些键，或把窗口 intent 绑到 `Esc`（终端模式 `Esc` 固定切回命令模式），该覆盖会被忽略并在启动/保存时于状态栏报中文冲突错误；合法条目继续生效。默认绑定本身不含这类冲突。
+* **AltGr / 欧洲键位**：现代终端通常把 AltGr 上报为 `CONTROL|ALT`。对可打印字符（alpha/digit/symbol/space，例如 `@`、`€`、`{}`），程序直接发送字符本身（UTF-8，不加 `ESC`、不转 C0 控制码），且 `SUPER` 仍不转发。终端无法仅凭 modifier 区分 AltGr 与真实 `Ctrl+Alt`，因此该组合优先保证文本输入正确；但 `window_mod_key = "ctrl+alt"` 且 `window_mod_in_terminal = true` 时，已注册窗口键（如 `Ctrl+Alt+h/j/k/l`）仍会优先拦截，字母冲突不可避免，欧洲键位建议优先选 `Alt` 或 `Super`。
+
+#### 特殊键 xterm 修饰编码
+
+终端模式（`encode_key`）对方向键、Home/End、Insert/Delete/PgUp/PgDn、F1–F12 等特殊键采用标准 xterm 修饰序列：
+`CSI 1;{mod}{final}`（方向键/Home/End/F1–F4）或 `CSI {n};{mod}~`（Insert/Delete/PgUp/PgDn/F5–F12），
+其中 `mod = 1 + Shift(1) + Alt(2) + Ctrl(4)`（例如 `Ctrl+Up = \x1b[1;5A`、`Alt+Shift+Right = \x1b[1;4C`）。
+无修饰时保持原有序列：方向键在应用光标模式（DECCKM）下为 `ESC O A/B/C/D`，Home/End 在应用键盘模式（APP_KEYPAD）下为 `ESC O H/F`，F1–F4 为 `ESC O P/Q/R/S`，F5–F12 为 `ESC [15~/17~/18~/19~/20~/21~/23~/24~`；
+带修饰时即使处于应用模式也改用上述 CSI 序列。`Shift+Tab` 使用 `ESC [Z`，`Ctrl+Tab` 保持保守的 `\t`（不发明无标准序列），`Enter`/`Space` 不新增非标准组合序列；`Cmd`/`Super` 组合永不发送给远端（本地复制/粘贴除外）。
 
 ### 4.8 鼠标菜单、右键上下文菜单与弹窗点击
 
@@ -1000,7 +1054,7 @@ macOS 上有几个和 Linux 明显不同的地方，这里逐条说明：
 每条绑定包含 `display`（显示键名）、`keys`（匹配按键，可含多个别名如 `j/↓`）、`intent`（动作标识）、`label`（中文提示）、
 `shown` / `enabled`（按 `App` 状态决定是否显示、是否可用）、`priority`（窄终端优先级）与 `hidden`。
 命令模式 / 焦点按键由该表统一解析并派发；提示栏与帮助弹窗也由同一张表生成。字母按键区分大小写
-（`p` 与 `P`、`a` 与 `A` 不同），SFTP 焦点下 `h` 覆盖为隐藏文件开关；命令模式忽略 `Ctrl`/`Alt`/`Cmd` 组合；
+（`p` 与 `P`、`a` 与 `A` 不同），SFTP 焦点下 `h` 覆盖为隐藏文件开关；命令模式忽略 `Ctrl`/`Alt`/平台 Super（macOS `Cmd`）组合；
 既有键位行为（含大小写区分、焦点例外、终端模式除 Esc / 回滚键 / 复制粘贴外全部发给远端）保持完全兼容。
 绑定表内置；阶段 0 已实现统一匹配器、稳定英文 `IntentId`、`KeyOverrides` 覆盖解析与冲突检测；R8 起已接通 `config.toml` 的 `[keybindings]`（intent 名 → 键名），覆盖在命令模式解析时生效，提示栏/帮助同步显示覆盖后的键名；回滚键组仍可在 `config.toml` 配置。
 
@@ -1037,7 +1091,7 @@ sftp_parent
 #### 上下文帮助（`?`）
 
 * 命令模式 `?` 打开帮助弹窗；内容按当前焦点 / 模式由绑定表生成，分节显示通用快捷键、当前上下文键位、其他面板 / 模式键位与手册式说明
-  （Vim 模式、Esc 双击语义、回滚键、鼠标操作、凭证管理、macOS 说明等）；
+  （Vim 模式、Esc 双击语义、回滚键、鼠标操作、凭证管理、macOS 说明，以及只读的「终端与按键适配」诊断：终端分类、生效 Mod、`auto` 原因/建议、`WTUI_*` 与 AltGr 说明；不输出原始环境值）；
 * 可上下滚动：`j`/`k`/`↑`/`↓` 按行，`PgUp`/`PgDn` 翻页，`g`/`G`（或 `Home`/`End`）到顶 / 底；标题显示 `帮助 [起始-结束/总行数]`；
 * `Esc`/`Enter`/`q` 或点击「关闭」按钮关闭；终端模式下 `?` 仍作为普通字符发给远端。
 
@@ -1135,10 +1189,10 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] 终端每帧整屏渲染当前可见区（不再按 `Term::damage()` 脏行裁剪；ratatui 每帧缓冲区全新清空，只画脏行会丢失历史内容），滚动历史 10000 行
 - [x] 本地回滚查看（滚轮 / `PgUp` / `PgDn` / `Home`），**回滚键组可配置**（页级 + 行级）
 - [x] 窗口尺寸变化时 `term.resize` + 向远端发送 `window-change`
-- [x] 独立可单测的按键编码器（遵循 `TermMode` 的 application cursor / keypad 模式）
+- [x] 独立可单测的按键编码器（遵循 `TermMode` 的 application cursor / keypad 模式；特殊键标准 xterm 修饰序列、AltGr 可打印字符原样发送、SUPER 不转发）
 - [x] **去掉 leader，改为命令模式单键**：`?` 帮助、`q` 退出、`b` 侧栏、`s` SFTP、`R` 重连、`X` 断开、`I` 导入；侧栏 `a/e/d/p/P`；真实 Tab/PgUp/PgDn 分别见 4.1–4.2；旧配置里的 `leader` 字段被忽略
 - [x] **鼠标拖选文本**（alacritty_terminal 的 selection 机制，选区高亮绘制）
-- [x] **真正的复制 / 粘贴**：`Ctrl+Shift+C/V` 与 macOS 的 `Cmd+C/V`；剪贴板后端可替换（trait），macOS 用 `pbcopy`/`pbpaste`，Linux 用 `wl-copy`/`xclip`/`xsel`，失败退到 OSC 52
+- [x] **真正的复制 / 粘贴**：`Ctrl+Shift+C/V` 与平台 Super 键组合（macOS `Cmd+C/V`、Linux `Super+C/V`）；剪贴板后端可替换（trait），macOS 用 `pbcopy`/`pbpaste`，Linux 用 `wl-copy`/`xclip`/`xsel`，失败退到 OSC 52；Windows 不在 v0.6 发行范围（显式不支持）
 - [x] bracketed paste（远端开了 `DECSET 2004` 才加标记，否则发送原始文本）
 - [x] macOS 适配：Command（SUPER）键不误触发终端输入编码，Option/Alt 的 ESC 前缀保留
 - [x] SFTP 浏览器：列目录（含隐藏文件开关）、进入/返回目录、上传（本地文件浏览器/递归目录）、下载（文件/递归目录，覆盖确认）、新建目录、重命名（覆盖确认）、删除（带确认）、刷新、进度/队列显示、Esc 取消与重建
@@ -1149,7 +1203,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] 菜单 / 按钮 / 列表行命中矩形随布局每帧记录，终端 resize 后位置自动更新
 - [x] **单一按键绑定表（`src/keymap.rs`）**：命令模式 / 焦点按键由绑定表统一解析，提示栏与帮助由同一张表生成
 - [x] **底部动态快捷键提示栏**：状态栏上方 1 行、统一背景、随上下文变化、不可用略暗、≤80 列高优先级、Unicode 宽度截断加 `…`
-- [x] **上下文帮助（`?`）**：按焦点 / 模式由绑定表生成，可滚动并显示位置，保留手册式说明；终端模式 `?` 仍发给远端
+- [x] **上下文帮助（`?`）**：按焦点 / 模式由绑定表生成，可滚动并显示位置，保留手册式说明；包含只读的终端与按键适配诊断（终端类型、生效 Mod、`auto` 原因与建议、`WTUI_*`、AltGr）；终端模式 `?` 仍发给远端
 - [x] **列表过滤（`/`）**：主机 / SFTP 不区分大小写子串过滤，标题显示计数，无匹配提示，选中与鼠标映射、目录/刷新清空
 - [x] **退出确认**：有活动 / 连接中 / 待认证会话时 `q` / 菜单退出先确认，`Enter`/`y` 确认，`Esc`/`n`/取消留在界面
 - [x] **终端回滚搜索（R6）**：命令模式终端焦点 `f` 或菜单「视图→搜索回滚」打开底部 `搜索: ` 栏；单行不区分大小写子串增量搜索全部历史 + 当前屏幕（alt screen 仅当前屏幕），自动定位最靠底部（最新）匹配并滚动到视口；`Enter` 进入导航态、`n`/`N` 循环下/上一个、`Esc` 退出清除高亮并保留滚动位置；支持 Backspace/左右/Home/End/Ctrl+U；匹配黄色背景高亮、当前匹配额外反色加粗，状态栏/搜索栏显示 `第 k/n 个匹配` 或 `无匹配`；查询/清除/退出走整屏重绘刷新高亮；SFTP 焦点 `f` 仍为刷新、终端模式 `f` 照常发远端
@@ -1157,7 +1211,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] **响铃（R12）**：`term.rs` 本地 `BellListener { flag: Arc<AtomicBool> } implements EventListener`，`Term<BellListener>` 每会话独立标志；`TerminalState::take_bell` 消费清除；App 每帧/tick 消费后状态栏 Info 显示 `🔔 响铃`（1 秒节流合并），`bell_enabled=false` 时只消费不显示；不发声
 - [x] **终端 URL 识别与打开（R11）**：`src/url.rs` 识别 `http/https/ssh/sftp/mailto`，去 ANSI/控制字符、清理尾部标点与不配对括号、按行返回列范围并去重；命令模式 `o`（任意焦点）打开当前视口 URL（1 个直接打开 / 多个弹滚动列表选择）；终端区域命令模式 Ctrl+左键单击 URL 打开、拖动仍拖选（模态/菜单/终端模式不触发）；opener 按平台 `open`/`xdg-open` 或 `WTUI_OPENER` 注入，参数数组不经 shell、异步有界等待 ≤2s；失败/非零退出复制 URL 到现有剪贴板并提示 `已复制（无法打开：<原因>）`，状态/错误文本清理控制字符
 - [x] **主机分组、标签、收藏、排序与过滤增强（R13）**：主机编辑器新增分组/标签/收藏字段（共 14 字段）；侧栏显示 `★`、`[分组]`、`#标签` 并安全截断；`host_sort = manual/name/recent`（收藏始终置顶、稳定排序、非法值状态栏报错回退 manual）；过滤支持 `group:`/`tag:`/`is:fav` 前缀 AND 与旧整串子串；`last_connected_at` 连接成功更新并保存；删除主机同时删除引用它的转发规则（确认框显示数量）
-- [x] **自定义按键绑定（R8）**：`[keybindings]` 解析稳定 IntentId（含别名）为 `KeyOverrides`，非法/未知/冲突忽略并中文报错；提示栏/帮助同步；`S`/`send_snippet` 打开快捷片段
+- [x] **自定义按键绑定（R8）**：`[keybindings]` 解析稳定 IntentId（含别名）为 `KeyOverrides`，非法/未知/冲突/保留剪贴板快捷键/窗口层 Esc 冲突忽略并中文报错；提示栏/帮助同步；`S`/`send_snippet` 打开快捷片段
 - [x] **快捷命令片段（R8）**：`[[snippets]]` 名称/内容/send_newline，校验非空唯一与无 NUL；`src/snippet.rs` bracketed paste 编码（payload 包裹后单独 `\r`）；列表/编辑模态框（新建/编辑/删除/发送、滚动窗口、鼠标点击、持久化回滚）；无活动会话提示「请先连接到一个主机」
 - [x] **主机密钥变更确认（R7）**：不匹配时显示旧/新指纹确认框（目标/跳板角色与名称、队列）；信任时校验 known_hosts 仍为旧值、保存新指纹（失败回滚）并重连一次；取消保持失败；二次不匹配不再弹框
 - [x] **修改主密码（R7）**：旧/新/确认三字段掩码，校验后 Argon2id 新 salt 重加密、0600 临时文件 + `.bak` + 原子 rename、失败清理、内存旧密钥清零
@@ -1165,6 +1219,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 - [x] **加密导出 / 导入（R7）**：`src/export.rs` WTEX1（Argon2id + ChaCha20-Poly1305，16 MiB / 参数上限）；凭据明文仅在 AEAD 内；导出覆盖确认与 0600 原子写；导入需解锁 vault（含凭据包）、合并计划确认（凭据改名/主机覆盖/转发跳过/known_hosts/悬空引用清理/general 安全字段报告/keybindings/snippets 替换）；多文件原子提交与失败回滚
 - [x] **WindTerm 会话导入（R10）**：`src/windterm.rs` `parse_windterm_sessions` / `parse_windterm_file` / `import_into_config`；容错解析 `profiles/*/terminal/user.sessions` 等结构，缺失/类型异常/未知字段中文警告，16 MiB 上限，按 host+port+user 去重，新 id 不覆盖已有主机；**绝不导入或解密密码/口令/加密字段**（计数并提示「请绑定 wtui 凭证」）；`wtui import windterm <dir-or-file> [--dry-run]` CLI 子命令接入（仅导入主机、dry-run 不写盘、原子保存配置）
 - [x] **CLI 非交互模式（R9）**：`hosts list`（不解锁 vault）、`exec`（stdout/stderr 分流、退出码/信号/超时契约、`--request-pty`、`--identity`、`--timeout`）、`cp`（SFTP 原子临时文件、目录递归、`--force`、进度 stderr）、`forward`（Local/Dynamic/Remote 前台运行、Ctrl+C 清理）、`import windterm`；全局选项可前后置；延迟解锁、主密码/代理认证来源优先级、`--proxy` userinfo 拒绝与优先级、不引入 `--ask-pass`；README 单列退出码契约
+- [x] **跨平台按键适配与输入语义（v0.6 批次 B）**：`src/platform.rs` 终端分类（Apple Terminal / iTerm2 / kitty / WezTerm / Ghostty / tmux / screen / generic / unknown）与 `WTUI_*` 探测；`?`/`H` 只读诊断（不回显原始环境值）；`Cmd`/`Super`/`Win` 平台标签统一用于状态栏、提示栏、帮助与报错；特殊键 xterm 修饰编码与 AltGr 直通；保留剪贴板快捷键（`Ctrl+Shift+C/V`、平台 Super+C/V）与窗口 `Esc` 冲突校验；`Super` 模式下分屏使用 `Mod+Shift+v/b`，`Ctrl+Shift` 模式下改用 `Ctrl+Alt+Shift+v/b`；Windows 未支持（仅标签抽象，不在 v0.6 发行范围）
 - [x] **macOS 真机验证清单（R15）**：`docs/MACOS_TEST_CHECKLIST.md` 覆盖 Homebrew 安装/默认路径、Cmd+C/V 与 Ctrl+Shift+C/V、pbcopy/pbpaste、Terminal.app/iTerm2 右键与 Ctrl+左键、拖选、resize、菜单/会话栏点击、中文输入、快捷键覆盖、SFTP/转发/代理/CLI 冒烟与 `brew test wtui`；macOS 真机待验证，不阻塞 Linux 自动验收
 
 ---
@@ -1206,6 +1261,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 ## 9. 已知限制
 
 * 只支持 SSH-2（本项目未实现 SSH-1）。
+* **Windows 未支持（不在 v0.6 发行范围）**：仅支持 Linux x86_64 与 macOS arm64；Unix 文件锁/0600 私有权限、剪贴板后端、信号与终端输入协议未移植，Windows 仅保留可编译的键名标签抽象（`Win`），不提供未验证运行时；非 Linux/macOS 剪贴板操作返回明确不支持错误。
 * **macOS 真机待验证**：Linux 自动化验收已完成，macOS 真机上的 Homebrew 安装、`Cmd+C/V`、右键/Ctrl+左键、中文输入、窗口 resize、SFTP/转发/代理/CLI 冒烟与 `brew test wtui` 需按 [`docs/MACOS_TEST_CHECKLIST.md`](docs/MACOS_TEST_CHECKLIST.md) 手工确认（不阻塞 Linux 自动验收）。
 * **R10 样本待复核**：WindTerm 导入基于公开已知 JSON 结构与合成夹具，已支持 macOS WindTerm 的 `session.*`/`ssh.*` 前缀字段与仅导入 SSH 协议会话；真实 macOS `user.sessions` 文件仍待用 `wtui import windterm --dry-run` 复核（只导入主机，不支持凭据解密）。
 * **CLI 限制**：`wtui exec` 不转发 stdin、不提供 `--ask-pass`，参数按单空格拼接（引号请作为单参数传入）；`exec/cp/forward` 首次 TOFU 接受指纹但不写回 `config.toml`（仅使用 `[known_hosts]` 已有记录拒绝对不匹配指纹，`import windterm` 才保存配置）；`forward` 仅前台运行，Dynamic SOCKS5 仅无认证；`cp` 无断点续传/并行。
@@ -1227,7 +1283,7 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 窗口尺寸变化后需要一帧才同步到远端（最多 60 ms）。
 * 状态栏临时消息会自动过期（Info/Success 约 4 秒、Error 约 8 秒），过期后只保留固定字段与快捷键提示，不保留消息历史；需要复查的长错误请留意或重新触发。
 * `PgUp`/`PgDn`/`Home` 在终端模式下默认被本地回滚占用（见 4.2、4.6）；命令模式终端焦点下 `PgUp`/`PgDn` 会直接发给远端，也可用配置改键或让它们同时发给远端。
-* 自定义按键绑定通过 `config.toml` 的 `[keybindings]` 配置（设置面板不提供按键文本编辑器），可覆盖命令模式 `IntentId::ALL` 列出的 intent 与窗口 Mod intent（模态/菜单/终端模式单键不可覆盖）；非法、未知或冲突条目忽略并在状态栏报错，冲突按配置顺序保留先写入者；回滚键组仍独立配置。
+* 自定义按键绑定通过 `config.toml` 的 `[keybindings]` 配置（设置面板不提供按键文本编辑器），可覆盖命令模式 `IntentId::ALL` 列出的 intent 与窗口 Mod intent（模态/菜单/终端模式单键不可覆盖）；非法、未知或冲突条目忽略并在启动/保存时于状态栏报错，冲突按配置顺序保留先写入者；保留剪贴板快捷键（`Ctrl+Shift+C/V`、平台 Super+C/V）及窗口层 `Esc` 绑定会被拒绝并提示冲突；回滚键组仍独立配置。
 * 快捷片段仅支持纯文本（编辑器为单行输入，不通过界面插入换行；配置文件中可含换行但不得含 NUL），不经过 shell/变量展开；发送只针对当前活动且 Connected 的会话，无会话时仅提示；片段保存在 `config.toml`，批量导入/导出随配置包整体替换。
 * 主机侧栏排序支持 `manual` / `name` / `recent`，可通过设置面板或 `config.toml` 的 `general.host_sort` 修改；收藏始终置顶，分组侧栏按组名不区分大小写排序（未分组最后），组内保持收藏置顶与 host_sort，不实现折叠；标签按逗号分隔、精确去重（区分大小写）；过滤前缀为精确匹配（`group:`/`tag:`）或仅 `is:fav`，非前缀整串子串匹配使用有效用户名（绑定凭证用户名优先，否则 `host.username`）与名称/地址/备注/分组/标签。
 * 空闲自动锁定按主循环 tick 检查（约 60ms 粒度），只在本地清空凭据库内存与 `SessionCreds`，不主动断开已建立的 SSH 会话；锁定模态框不可用 `Esc` 绕过；`--no-vault` 或未启用凭据库时不启用自动锁定；配置值超范围启动报错并回退 0。
@@ -1247,7 +1303,9 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 * 列表过滤是不区分大小写的子串匹配（不支持正则 / 模糊匹配）；过滤输入只作用于侧栏主机列表与 SFTP 文件列表，终端焦点按 `/` 只给提示不开启过滤；列表过滤不改变主机 / 文件顺序。
 * 上下文帮助按行滚动，若窗口极窄导致长说明自动折行，滚动位置以折行后的行数计；完整手册支持 `/` 搜索首命中与 `n` 下一处（不循环、无高亮），`?` 速查不启用搜索；当前打开的菜单 / 模态框不参与上下文帮助生成。
 * v0.6 的 `theme`/主机色块/`color_mode` 三者解耦；主机/组自定义 `#RRGGBB` 按外层终端 `COLORTERM`/`TERM` 能力降级，`color_mode` 只控制远端 PTY/输出。`persist_scrollback_lines` 默认 0，开启后回滚纯文本可能含敏感输出，文件权限 0600；`workspace.json` 默认直接恢复占位、不自动连接，`restore_auto_connect` 仅对安全公钥候选自动连接。
-* Mod 键自适应 `auto` 只依据显式能力标记（`WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced`）选择 Super，否则回退 Alt；Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Mod 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工矩阵验证，不阻塞 Linux 自动验收。
+* Mod 键自适应 `auto` 只依据显式能力标记（`WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced`）选择 Super，否则回退 Alt；程序不自动推送 kitty 键盘协议序列；`WTUI_SUPER_KEYS=0` 可显式否定；终端分类、生效 Mod、原因与建议在 `?` 速查和 `H` 手册的「终端与按键适配」章节只读显示（不回显原始环境值），Terminal.app/iTerm2/kitty/WezTerm/Ghostty/tmux 的真实 Mod 可达性仍按 `docs/MACOS_TEST_CHECKLIST.md` §11 手工矩阵验证，不阻塞 Linux 自动验收。
+* **AltGr 与 Ctrl+Alt 窗口 Mod 的取舍**：现代终端无法仅凭 modifier 区分 AltGr 与真实 Ctrl+Alt；`encode_key` 优先把 `CONTROL|ALT` + 可打印字符按字符本身（UTF-8、无 ESC、非 C0）发送，但 `window_mod_key = "ctrl+alt"` 且 `window_mod_in_terminal = true` 时已注册的 `Ctrl+Alt+h/j/k/l` 等窗口键仍会优先拦截，欧洲键位建议选 `Alt` 或 `Super`。
+* `Mod=Super` 时 `Mod+v/b` 统一改为 `Mod+Shift+v/b` 别名；`Mod=Ctrl+Shift` 时 `Ctrl+Shift+v/b` 被保留的粘贴快捷键抢占，分屏改用 `Ctrl+Alt+Shift+v/b`，`Mod+Shift+space` 不受影响。
 * 退出确认统计 `Pending / Authenticating / Connected / Reconnecting` 记录；`Disconnected` / `Failed` 记录不计入。
 * 回滚搜索仅做**单行内**不区分大小写子串匹配（不支持正则、跨行查询或循环历史搜索）；alt screen 中只扫描当前屏幕；匹配基于网格坐标，新输出继续写入时可能使已有行号位移，重新输入查询词即可刷新。
 * URL 识别仅支持 `http://`、`https://`、`ssh://`、`sftp://`、`mailto:` 这几种 scheme（不识别 `ftp://`、裸域名或 OMARC/OSC 超链接），只在单行内匹配；尾部标点/不配对括号会被清理，URL 内配对的括号保留。Ctrl+左键打开仅在命令模式且未拖动时触发，终端模式/模态框/菜单展开时不触发；`o` 仅处理当前视口（不扫描回滚历史），去重后的多个 URL 通过滚动列表选择。opener 以程序名/路径 + 单个 URL 参数直接启动，不经过 shell；`WTUI_OPENER` 仅作为程序路径（不支持附带参数）；等待上限 2 秒（超时会杀掉子进程），失败回退剪贴板复用现有剪贴板后端（无可用剪贴板时同样报错）；`ssh://`/`sftp://`/`mailto:` 的打开效果取决于本机 opener/桌面环境配置。
@@ -1261,8 +1319,8 @@ windterm-tui 在两种情况下会弹出**已保存凭据列表**：
 常用命令：
 
 ```bash
-cargo test                    # 全部测试（634 个：lib 425 + bin 23 + 集成 186；doc 0）
-cargo test --lib              # 库单元测试（425 个：配置/会话/代理/保活/会话栏/凭据/keymap/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI/i3 树/持久化/主题/颜色等）
+cargo test                    # 全部测试（654 个：lib 443 + bin 23 + 集成 188；doc 0）
+cargo test --lib              # 库单元测试（443 个：配置/会话/代理/保活/会话栏/凭据/keymap/keys/平台终端探测/转发/SFTP/滚动/搜索/滚轮/响铃/URL/导出导入/WindTerm/CLI/i3 树/持久化/主题/颜色等）
 cargo test --bin wtui         # 主程序单元测试（23 个：关闭/断开/重连/定时器/导入/凭据/跳板/代理/SFTP 动作/恢复自动连接/占位 Tab 切换）
 cargo test --test jump_integration        # 跳板机双 sshd、双 TOFU、Jump 角色密码提示、跳板指纹不匹配（3 个）
 cargo test --test proxy_integration       # 模拟 HTTP/SOCKS5 代理、407/认证重试/大响应头/超时、ProxyJump+代理（6 个）
@@ -1275,7 +1333,7 @@ cargo test --test sftp_workflow       # R5 App 级真实 sshd 工作流：上传
 cargo test --test forward_integration # R4 端口转发 Local/Dynamic/Remote/生命周期集成（6 个）
 cargo test --test forward_ui          # R4 端口转发菜单/管理/编辑/主机选择界面（8 个）
 cargo test --test password_prompt     # 密码认证 + 凭据请求 + 命名凭证/旧 host_id 凭据认证（6 个）
-cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助搜索/过滤/退出确认 + 搜索/响铃/URL + v0.6 分组色块/设置/主题/占位恢复回归（66 个）
+cargo test --test ui_tests            # TestBackend 界面断言 + 占位/只读 + 凭证 + 会话栏/切换/关闭 + key bar/帮助搜索/过滤/退出确认 + 搜索/响铃/URL + v0.6 分组色块/设置/主题/占位恢复 + 终端诊断/平台标签回归（68 个）
 cargo test --test mouse_menu          # 菜单条 / 上下文菜单 / 弹窗点击 + 凭证 + 过滤后鼠标映射/退出确认 + 片段/主机密钥/导出导入点击（40 个）
 cargo test --test r7_integration      # R7 真实 sshd：主机密钥变更确认→信任→known_hosts→重连成功；自动锁定保持活 SSH 会话（2 个）
 cargo test --test cli_integration      # R9 真实二进制 + 临时 sshd：hosts list/import windterm（含真实 WindTerm 前缀字段 52→45 与 52→39 重复去重夹具）/exec/cp/forward 与退出码契约（8 个）
@@ -1304,10 +1362,10 @@ src/
   lib.rs         模块导出
   app.rs         应用状态机、事件 → 动作、菜单与鼠标命中测试
   ui.rs          ratatui 绘制（终端 / 侧栏 / SFTP / 动态快捷键提示栏 / 状态栏 / 菜单覆盖层 / 模态框）
-  keymap.rs      单一按键绑定表（上下文 / 显示键 / 匹配 / 动作 / 中文提示 / 显示与可用谓词）
+  keymap.rs      单一按键绑定表（上下文 / 显示键 / 匹配 / 动作 / 中文提示 / 显示与可用谓词；窗口 Mod 分屏别名、冲突校验、终端诊断与帮助生成）
   menu.rs        顶部菜单条与右键上下文菜单的菜单定义（命令 / 文案）
   config.rs      配置（TOML）、凭据配对迁移、分组/颜色、PTY TERM/color_mode
-  fsutil.rs      0600 原子写、0700 目录、配置目录 .lock 单实例写锁
+  fsutil.rs      0600 原子写、0700 目录、配置目录 .lock 单实例写锁（Unix/macOS；Windows 未移植）
   workspace.rs   i3 风格工作区树（arena/ContainerId/binary Split/Tabbed/Stacked/PaneId）
   persist.rs     workspace.json 恢复、损坏备份、纯文本 scrollback、防抖保存
   theme.rs       6 套 TUI chrome 主题常量
@@ -1328,9 +1386,10 @@ src/
   search.rs      终端回滚搜索（网格扫描、宽字符列映射、负行坐标、状态机与高亮查询）
   input.rs       滚轮手势合并 WheelReducer（静默窗口 / 方向翻转 / 打断 / 单批上限）
   url.rs         URL 识别/清理/去重/列范围、opener 构造与异步有界打开
-  keys.rs        按键 → 远端字节序列编码器（含 bracketed paste）
-  keybind.rs     按键解析与唯一匹配器（大小写语义 / KeyChord / 回滚键组）
-  clipboard.rs   剪贴板后端抽象（trait）+ pbcopy / wl-copy / xclip / OSC 52
+  platform.rs    平台/终端能力探测与键名标签（macOS Cmd / Linux Super / Windows Win 标签抽象；TERM_PROGRAM/TERM 分类与 WTUI_* 探测）
+  keys.rs        按键 → 远端字节序列编码器（xterm 特殊键修饰序列、AltGr 可打印直通、SUPER 不转发、bracketed paste）
+  keybind.rs     按键解析与唯一匹配器（大小写语义 / KeyChord / 回滚键组 / 平台标签显示）
+  clipboard.rs   剪贴板后端抽象（trait）+ macOS pbcopy / Linux wl-copy·xclip·xsel / OSC 52；非 Linux/macOS 明确不支持
   ssh_config.rs  ~/.ssh/config 解析与增强导入（多模式/通配符/跳板机创建复用/跳过报告）
   prompt.rs      终端外的主密码输入（不回显）
 docs/
