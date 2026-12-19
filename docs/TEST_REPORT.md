@@ -3,13 +3,13 @@
 | 项目 | 内容 |
 | --- | --- |
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
-| 代码位置 | `/root/windterm-tui`（需求复核批次 A 在隔离 worktree 验收） |
+| 代码位置 | `windterm-tui`（需求复核批次 A/B/C 在隔离 worktree 验收） |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-20（需求复核批次 A+B 合并验收；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
+| 测试时间 | 2026-12-20（需求复核批次 A+B+C 验收；批次 C 见 §27，合并 A+B 见 §26；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（671 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；批次 A 见 §24，批次 B 见 §25，合并验收见 §26）**；macOS 真机 Mod 矩阵与真实终端适配待人工验证，不阻塞 Linux 自动验收 |
+| 总体结论 | **全部通过（693 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；批次 A 见 §24，批次 B 见 §25，合并验收见 §26，批次 C 见 §27）**；macOS 真机 Mod 矩阵与真实终端适配待人工验证，不阻塞 Linux 自动验收 |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 671 个测试（需求复核批次 A+B 合并后）
+cargo test                        # 693 个测试（需求复核批次 A+B+C 后）
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -497,7 +497,7 @@ $ cargo fmt --check
 | 7.9 | macOS 剪贴板后端未在真机验证 | 本次改动在 Linux 上完成与验证；macOS 分支（`pbcopy`/`pbpaste`）通过 `cfg(target_os = "macos")` 编译期选择，**未在 macOS 真机上跑过测试** |
 | 7.10 | macOS Terminal.app 可能截走右键 | 外层终端可能先处理右键/双指事件；此时请用顶部菜单条对应命令或 **Ctrl+左键** 打开上下文菜单（README §4.8 已说明，测试中 Ctrl+左键等价路径已覆盖） |
 | 7.11 | 鼠标捕获接管外层终端原生拖选 | `EnableMouseCapture` 生效时，外层终端原生拖选/右键菜单被本程序接管；复制请用内置拖选 + `Ctrl+Shift+C`/`Cmd+C`，需要原生选择时多数终端可按住 `Shift` 拖选（取决于外层终端） |
-| 7.12 | 弹窗文本输入仍依赖键盘 | 鼠标只负责字段切换、列表选择与按钮点击；主机编辑 / 文本输入框里的文字仍通过键盘输入 |
+| 7.12 | 弹窗字段的字符输入仍依赖键盘 | 不提供系统输入法/文本框控件；批次 C 已让 `TextInput`/`MasterPassword` 支持 `←`/`→`/`Home`/`End` 字符光标、光标处插入/退格、点击输入行定位与掩码 `▏` 标记；主机/凭据等表单字段文字仍通过键盘输入（详见 §27） |
 | 7.13 | 模式与鼠标的既定取舍 | 鼠标左键单击终端只把焦点移到终端，**不强制切换**到终端模式（保持原行为）；双击主机或侧栏 `Enter` 连接后才进入终端模式；命令模式下 SFTP 焦点保留 `h` 作为隐藏文件开关，因此从 SFTP 离开请用 `l`/`→`/`Tab`/`Shift+Tab` |
 | 7.14 | 凭证删除策略 | 被主机引用（`credential_ref` 或旧式 `key_passphrase_ref`）的凭证**阻止删除**并提示引用台数，需要先解除主机绑定；未引用凭证删除带确认 |
 | 7.15 | 凭证名称/用户名约束 | 名称非空且要求唯一；用户名非空（旧格式条目读取时 `username` 为空，连接回退 `host.username`，编辑保存前需补填用户名）；密码/口令仍为可选项以支持仅密钥主机 |
@@ -1477,7 +1477,7 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 
 - **Mod 自适应的能力探测**：`auto` 仅在显式环境标记 `WTUI_SUPER_KEYS=1` 或 `WTUI_KEYBOARD_PROTOCOL=kitty|kitty-enhanced` 时选择 Super；未确认时一律回退 Alt（不做事件丢失猜测）。合并后（批次 A）仅在 kitty/WezTerm/Ghostty/foot 环境标记或显式 `WTUI_KEYBOARD_PROTOCOL` 下探测并 push 增强键盘协议，失败/普通终端静默回退 Alt；Terminal.app/iTerm2/kitty/WezTerm/Ghostty 的真实 Super 可达性按 `docs/MACOS_TEST_CHECKLIST.md` §11 在 macOS 真机手工验证。
 - **`restore_auto_connect = true` 的安全范围**：自动连接仅针对“公钥认证 + 有私钥路径 + 无 `key_passphrase_ref` + 无 `credential_refs`”的安全候选；密码类和带绑定凭据的主机保持待连接占位，由用户按 Enter/R/双击触发 §11.3 解析，避免静默使用密码。
-- **完整手册搜索**为单次 `/查询` 跳转首命中、`n` 跳下一处（不回绕到首项、无高亮）；没有扩展为多词/正则搜索。
+- **完整手册搜索**（v0.6 阶段验收时）为单次 `/查询` 跳转首命中、`n` 跳下一处；批次 C 已增强为 Enter/`n` 正向循环回绕、`N` 反向循环、显示 `匹配 k/n`、无匹配提示且不移动（仍无高亮/多词/正则），见 §27。
 - **远端 shell 彩色输出**：PTY 仅传递 TERM/COLORTERM；彩色提示符、`ls` 配色仍取决于远端 shell 配置，无法由 TUI 单方面保证。
 - **历史 R10 限制保留**：WindTerm 真实导出样本仍需主人脱敏样本校准；仅导入主机和组名，不解密凭据/颜色。
 
@@ -1652,4 +1652,93 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 ### 26.2 合并后已知差异
 
 * 增强键盘协议探测/push 由批次 A 负责（仅 kitty/WezTerm/Ghostty/foot 环境标记或显式 `WTUI_KEYBOARD_PROTOCOL`）；`auto` 判定优先级为 `WTUI_SUPER_KEYS=1/0` > `WTUI_KEYBOARD_PROTOCOL` 显式标记 > 本次实际启用成功，否则回退 Alt。批次 B 的终端诊断/建议保留并在 `?`/`H` 展示；`WTUI_*` 只影响探测/显式覆盖，不代替协议启用。
-* 批次 C（弹窗鼠标/选区增强/zoom 与容器焦点可见性/帮助文档）尚未实施。
+* 批次 C（弹窗鼠标/选区增强/zoom 与容器焦点可见性/帮助文档）在后续分支 `milktjj/wtui-req-audit-c` 实施并验收，见 §27。
+
+
+---
+
+## 27. 批次 C：弹窗鼠标、选区增强、最大化/容器焦点与帮助文档（2026-12-20）
+
+实现分支 `milktjj/wtui-req-audit-c`，基线为批次 A+B 合并提交 `b626e63`（671 passed）。本批次不新增联网依赖，不修改版本号/Formula，不改系统 `sshd` 或真实 `~/.config/windterm-tui`，不向 master 合并；库单元测试净增 **22**（456 → 478），全量测试 671 → **693**。
+
+### 27.1 改动文件
+
+| 文件 | 改动摘要 |
+| --- | --- |
+| `src/app.rs` | C1：`modal_click_outside_closes` 配置接线、弹窗右键严格复用 Esc、框外左键/受保护表单策略、`TextInput`/`MasterPassword` 光标编辑与点击定位、字段样式设置行二次点击、`apply_modal_wheel` 全覆盖、`HostKeyConfirm.selected`；C2：拖选边缘自动滚动、Esc 取消拖选/分割拖动、2 秒 Up 丢失与 `FocusLost` 兜底、中键 `Action::PastePrimary`、已连接会话同格双击选词；C4：ZOOM 状态/方向键退出/失效清理、容器焦点 STATUS 路径；C5：帮助搜索循环/计数/无匹配、QuickHelp 截断提示与 22 个新测试。 |
+| `src/clipboard.rs` | `ClipboardBackend::paste_primary()` 默认回退 `paste()`；Linux 实现按 `wl-paste --primary` → `xclip -selection primary -o` → `xsel --primary --output`，空/失败回退普通剪贴板；macOS/其他平台委托 `paste()`（macOS `pbpaste`、Windows 不支持）；`MemoryClipboard` 支持主选区测试。 |
+| `src/config.rs` | `GeneralConfig.modal_click_outside_closes: bool`，默认 `false`，`#[serde(default, skip_serializing_if = "is_false")]`。 |
+| `src/keymap.rs` | `MANUAL_LINES` 同步鼠标条目；完整手册新增「鼠标操作」「帮助与冲突诊断」「按键冲突诊断」；QuickHelp 增加鼠标要点与任一绑定表截断提示；新增内部 caps 注入器供截断测试；章节顺序保持既有帮助首屏测试不回归。 |
+| `src/main.rs` | 主事件循环每 tick 调用 `app.poll_drag_autoscroll(now)`；`TextInputModal` 构造补 `cursor`；新增 `Action::PastePrimary` 走同一 bracketed paste/发送/状态栏流程。 |
+| `src/term.rs` | `TerminalState::word_selection_at` / `select_word_at`：单行连续 Unicode 字母数字/中文与 `_ . / : - ~ @` 选词、空白与其它标点分隔；宽字符按显示列命中；非词点击清除旧选区。 |
+| `src/ui.rs` | `render_input_with_cursor` 掩码 `▏` 光标渲染；TextInput/MasterPassword 文本行命中区；Escape 后状态栏 ` ZOOM `（计入 `fixed_used`）、单 Pane 右上角 ` ZOOM ` 徽标、多 Pane `[ZOOM]` 标题；容器焦点状态栏 `终端(容器)`、Split 粗线/focus 色、Tabbed/Stacked 标题 focus 色/下划线。 |
+| `tests/mouse_menu.rs` | 既有 `TextInputModal` 字面量补 `cursor: 0`，不新增/删除集成测试。 |
+| `README.md` | 新增《鼠标操作》表格；同步弹窗右键/点外配置/光标、终端拖选/选词/中键、ZOOM/容器焦点、帮助搜索循环/截断/冲突诊断、远端鼠标不支持及配置示例/已知限制/测试总数。 |
+| `docs/WORKSPACE_REQUIREMENTS.md` | §2.3 澄清 `Mod+f` ZOOM/方向键与 `Mod+a` Pane ↔ active 叶子往返；§5 补全弹窗/选区/滚轮/中键/失焦兜底/远端鼠标不支持；§7.1 增加点外关闭配置；§8 增加《鼠标操作》、搜索循环/计数/无匹配、QuickHelp 截断与冲突诊断。 |
+| `docs/MACOS_TEST_CHECKLIST.md` | §4 增加弹窗右键、点外开关、中键 `pbpaste`、双击选词、边缘自动滚动/Esc/FocusLost、分割取消、弹窗滚轮、帮助搜索循环手工项；§11.2/§11.3 增加 ZOOM/方向键退出、容器焦点与帮助诊断/光标/设置点击项。 |
+| `docs/ROADMAP.md` | 顶部增加 A/B/C 批次状态与验收数；新增批次 C 小节（C1–C5 落点与 693 测试结论）。 |
+| `docs/TEST_REPORT.md` | 顶部总数同步为 693；新增本节 §27，记录 C1–C5 实现、22 个测试名、逐目标计数、质量门槛与已知限制。 |
+
+### 27.2 C1–C5 实现要点与测试名
+
+#### C1 弹窗鼠标完善（8 个新增 lib 测试）
+
+* **右键关闭/取消**：模态打开时仅在 `ModalLayout.rect` 内处理右键，复用 `handle_modal_key(Esc)` 语义，绝不执行确认/删除/写库。`Confirm` 取消；`UpdateVaultPassword` 取消时复用 Cancel 分支触发 `RetrySessionNow` 且不写凭据库；`MasterPassword` 右键/Esc 均忽略并保留内容；编辑态表单先结束编辑并保留已填内容。框外右键不穿透也不触发动作。
+* **点外策略**：`GeneralConfig.modal_click_outside_closes` 默认 `false`，设置面板“行为→点击弹窗外关闭”可即时切换并原子写回。`true` 时左键点击模态框外且未命中按钮/行按 Esc 语义取消非破坏性弹窗；`Confirm` 点外仅取消；`MasterPassword`/`Locked`/`PlaintextVerify`/`HostKeyConfirm`/改主密码/导出导入/代理认证/各文本编辑器/分组编辑器/秘密 `TextInput` 等受保护表单忽略点外；模态内空白或默认 `false` 不关闭也不穿透。
+* **输入光标**：`TextInputModal` 与 `MasterPasswordModal` 增 `cursor`（按 Unicode 字符计）；`Left/Right/Home/End` 移动、`Backspace` 删除光标前字符、`Char` 插入光标处；鼠标点击输入行按显示宽度映射光标（掩码每位 1 列 `*`），点击其它行不改内容/不确认；`render_input_with_cursor` 渲染可见 `▏`，掩码绝不渲染明文；MasterPassword 二阶段确认流程保持。
+* **Settings 行点击**：未选中行首次点击只选中；再次点击已选中行复用 `activate_setting_item`（Bool 切换、Choice 循环、Text/Integer 进入编辑）；编辑中点击另一行先提交当前输入成功后再选中目标行，失败保留编辑与错误；分类行仍只切换分类。
+* **模态滚轮**：覆盖 HostPicker、Credentials、LoginCredentialChooser、AuthRecovery、HostEditor、CredentialManager、CredentialEditor、CredentialChooser、CredentialEditChooser、CredentialPair、GroupManager、GroupNameEditor、GroupChooser、GroupAssign、ColorPicker、Settings（编辑中不动）、JumpChooser、ProxyAuth、PortForward、PortForwardEditor、ForwardHostChooser、LocalBrowser、UrlChooser、Snippets、SnippetEditor、HostKeyConfirm（0/1）、ChangeMasterPassword、ExportConfig、ImportConfig、Help/QuickHelp；边界钳制、不改字段内容，无列表弹窗吞掉滚轮不穿透终端。
+* 测试：`input_cursor_editing_handles_utf8_masking_and_master_password_two_stage`、`modal_wheel_coverage_matrix_moves_lists_fields_and_help_without_terminal_scroll`、`modal_mouse_right_click_uses_esc_for_lists_forms_and_never_confirms`、`modal_outside_click_default_blocks_enabled_closes_and_protected_forms_stay`、`modal_text_input_mouse_click_maps_cursor_widths_and_masks_secrets`、`settings_row_clicks_select_toggle_cycle_commit_edit_and_switch_category`、`modal_mouse_buttons_and_rows_coverage_table`、`modal_click_outside_config_defaults_false_and_roundtrips`。
+
+#### C2 终端选区增强（9 个新增 lib 测试）
+
+* **拖选边缘自动滚动**：聚焦终端内容区上下边缘外每约 60ms tick 滚动 `DRAG_AUTOSCROLL_LINES = 2` 行并重算选区终点到边缘行；拖回区域停止；左右越界忽略/钳制；松开返回或失焦后停止。
+* **Esc 取消**：`handle_key` 在模态/菜单处理之后、剪贴板/窗口 Mod 之前优先检测 `split_drag`/`mouse_anchor`；分割拖动结束并恢复 `original_ratio`（状态“已取消调整大小”），拖选 `clear_selection`（状态“已取消拖选”），消费按键，不退终端模式、不发远端。
+* **Up 丢失兜底**：`MOUSE_DRAG_FALLBACK_TIMEOUT = 2s`，`poll_drag_autoscroll` 检测无新拖动事件超时，`finish_interrupted_drag(false)` 收尾；`Event::FocusLost` 立即同路径收尾。统一策略：拖选保留选区文本（调用 `end_selection`），分割拖动恢复拖动前比例。
+* **中键粘贴**：`handle_mouse_at` 的 `Down(Middle)` 只在终端区域（模态/菜单已拦截，不穿透）聚焦终端并发出 `Action::PastePrimary`；`App::paste_from_primary` 读取 primary 并用 `encode_paste_for_mode` 包装，主循环复用发送与状态栏流程；空剪贴板/无活动会话给出错误状态。
+* **双击选词**：`TerminalState::word_selection_at`/`select_word_at` 选择单行连续 Unicode 字母数字（含中文）与 `_ . / : - ~ @`；空白/其它标点分隔；宽字符列映射正确；行尾空白不选；非词点击清空旧选区。终端同格双击间隔 ≤ `double_click_window` 时，占位页仍优先触发连接；已连接会话（`SessionState::Connected`）选词且不产生连接动作；不实现三击选行。
+* 测试：`clipboard::tests::primary_paste_defaults_to_regular_clipboard`、`clipboard::tests::linux_primary_command_order_prefers_wl_then_x11`、`term::tests::word_selection_handles_ascii_paths_cjk_whitespace_and_line_end`、`term::tests::word_selection_includes_path_url_symbols_and_underscore`、`app::tests::esc_cancels_drag_selection_and_split_drag_without_remote_actions`、`app::tests::drag_edge_autoscroll_extends_selection_and_stops_inside`、`app::tests::lost_up_timeout_and_focus_lost_finish_selection_and_split_drags`、`app::tests::middle_click_emits_primary_paste_and_respects_modal_menu_boundaries`、`app::tests::connected_terminal_double_click_selects_word_without_connect_action`。
+
+#### C3 远端鼠标转发（文档确认，无新增测试）
+
+* 检索确认当前代码不存在 `\x1b[?1000h`/`?1002h`/`?1003h`/`?1006h` 等远端鼠标协议转发逻辑；本批次不实现远端鼠标协议，不改 PTY 输入路径。
+* README §9、需求 §5 已明确 v0.6 鼠标始终用于本地选择/滚动/界面操作，`Shift` 临时本地区域仅列为未来可选；保留 C2 本地选区增强。
+
+#### C4 最大化与容器焦点可见性（2 个新增 lib 测试）
+
+* **ZOOM 标记**：`app.visible_zoom_pane()` 校验当前活跃工作区可见叶子；状态栏在模式字段后追加黄底粗体 ` ZOOM ` 并计入 `fixed_used`，窄屏仍优先保证状态文本/提示不重叠；单 Pane 右上角绘制 ` ZOOM ` 徽标（宽 ≥ 6），多 Pane 被最大化标题加 `[ZOOM]`。`Mod+f` 仍切换，最大化时 `WindowFocusLeft/Right/Up/Down` 只退出 ZOOM、保留当前焦点并提示“已退出最大化”；其他窗口键保持原语义且不清空已有错误状态；切换工作区、关闭 Pane 或目标失效时 `zoomed_pane` 自动清理。
+* **容器焦点高亮**：`Layout.visible_containers`/`stack_title_containers` 记录可见容器；当 `Workspace.focus = FocusTarget::Container(cid)` 且可见时，状态栏焦点显示 `终端(容器)`；Split 所属分割线改 `┃`/`━` + 主题 focus 色 + 粗体；Tabbed/Stacked 标题条 active 项 focus 底/粗体、非 active 项 focus 色/下划线；返回 active 叶子或 `focus_pane` 后清除高亮/状态标记。
+* **Mod+a 语义**：保持现有 `focus_parent` 行为并文档化：Pane → 父容器 → 同父容器 active 叶子往返；不实现逐级祖先循环；方向键/点击仍进入其它子窗格。
+* 测试：`app::tests::zoom_badge_status_direction_exit_and_stale_target_cleanup`、`app::tests::container_focus_highlights_split_and_stacked_title_and_clears_on_leaf`。
+
+#### C5 帮助与文档（3 个新增 lib 测试）
+
+* **完整手册与 QuickHelp**：`MOUSE_HELP_LINES` 覆盖菜单条、主机/SFTP 右键、终端拖选/双击/中键/自动滚动/Esc、弹窗左键/右键/点外策略/滚轮、ZOOM/容器焦点、远端鼠标不支持；QuickHelp 增加鼠标要点；三张绑定表任一截断时末尾提示「（仅显示常用项，完整见 H 或 F1）」，未截断不提示；`MANUAL_LINES` 鼠标条目同步。
+* **帮助搜索**：`help_cycle_match` 以 `help_lines` 当前行生成命中表；Enter/`n` 顺序循环（末尾回绕首个）、`N` 反向；状态栏 `匹配 k/n`；无匹配提示 `帮助中未找到 “…”` 且不移动滚动；结果定位钳制 `help_max_scroll`。
+* **冲突诊断**：完整手册「按键冲突诊断」调用统一 `validate_overrides`（汇总命令绑定/窗口绑定冲突）；无冲突输出「未检测到按键冲突」，冲突输出对应摘要且不含秘密。
+* 测试：`app::tests::help_search_cycles_wraps_no_match_keeps_scroll_and_clamps`、`keymap::tests::help_has_mouse_section_search_notes_and_conflict_diagnostics`、`keymap::tests::quick_help_mouse_points_and_truncation_notice_cover_all_tables`。
+
+### 27.3 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **693 passed / 0 failed**（478 lib + 27 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 68 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ PASS（临时 sshd；PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过） |
+
+> SSH/PTY 集成用例需临时 `sshd` 与 `127.0.0.1` 高位端口，在允许 loopback/临时 sshd 的受控环境运行；测试使用临时 HOME/XDG_CONFIG_HOME/配置目录，不改真实用户配置或系统 sshd 配置，结束后清理进程与临时目录。
+
+### 27.4 已知限制 / 风险
+
+* **右键语义严格等于 Esc**：只在 `ModalLayout.rect` 内生效；`MasterPassword`/`Locked`/`PlaintextVerify` 等 Esc 被忽略或返回的弹窗按其 Esc 分支执行，不会确认；框外右键始终不穿透也不关闭。`UpdateVaultPassword` 取消仍走“不更新凭据库并重连”原路径。
+* **点外关闭默认值**：`modal_click_outside_closes` 默认 `false`；`Confirm` 在开启后点外只取消、绝不确认；必须保留的秘密/密钥及编辑表单忽略点外（含 `GroupNameEditor` 的额外保护），因此这些弹窗只能通过显式 Esc/Cancel 或完成输入退出。
+* **输入能力边界**：`TextInput`/`MasterPassword` 有字符光标与点击定位，其他主机/凭据/代理表单仍只支持键盘逐字符输入、不提供系统输入法控件；光标 `▏` 与掩码 `*` 均为 1 显示列，极窄弹窗可能截断。
+* **Linux primary selection 平台差异**：Linux 按 `wl-paste --primary` → `xclip` → `xsel` 尝试，未预判 `WAYLAND_DISPLAY`，命令缺失/无显示/主选区为空时逐个失败并回退普通剪贴板；无 X11/Wayland 且无剪贴板命令时仍明确报错。macOS 无 primary selection，回退 `pbpaste`；Windows 未支持，返回既有不支持错误。
+* **选词与选区边界**：双击仅选单行，词字符为 Unicode 字母数字/中文 + `_ . / : - ~ @`，其它标点/空白分隔；不实现三击选行；只有 `Connected` 会话同格双击选词，占位页双击保持连接优先。自动滚动只在上下边缘生效（2 行/tick），左右越界不滚动。
+* **拖拽兜底策略**：Esc/超时/`FocusLost` 的分割拖动统一**恢复拖动前比例**（不保留中间比例）；拖选在超时/失焦时结束并保留选区文本，Esc 则清空选区。不支持 `FocusLost` 的终端依赖 2 秒超时兜底。
+* **远端鼠标转发**：v0.6 不支持；未向 PTY 添加 `?1000h`/`?1002h`/`?1003h`/`?1006h` 序列，也未验证真实远端鼠标程序。`Shift` 临时本地区域切换未实现。
+* **最大化/容器焦点**：最大化下方向键只退出缩放不移动焦点；`Mod+a` 仍为 Pane ↔ active 叶子往返，不支持逐级祖先循环；最大化时仅渲染单个 Pane（容器焦点高亮在不可见容器上不显示）。
+* **滚轮弹窗边界**：`OverwriteConfirm` 无选中项模型、`Locked` 无字段，滚轮按设计吞掉不处理；`Settings` 编辑中不移动选中项；`Help/QuickHelp` 按行滚动而非高亮。
+* **真实终端真机**：macOS Terminal.app/iTerm2 的右键、中键 `pbpaste`、`FocusLost`、拖选自动滚动与 ZOOM/容器焦点仍按 `docs/MACOS_TEST_CHECKLIST.md` 手工确认；Linux 自动测试不等价真实外层终端事件可达性。

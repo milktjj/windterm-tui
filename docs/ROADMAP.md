@@ -1,6 +1,6 @@
 # wtui 功能路线图与实现方案（v3，按两轮独立评审修订；最终实现状态见顶部总览与 §13）
 
-仓库：`/root/windterm-tui`（原始方案基线 master `6bac466` / `72d4fef`；**最终实现状态以 master 最新提交为准**，完整测试 553 个全过，见顶部「实现状态总览」与 §13）
+仓库：`/root/windterm-tui`（原始方案基线 master `6bac466` / `72d4fef`；**最终实现状态以 master 最新提交为准**，完整测试 553 个全过，见顶部「实现状态总览」与 §13）。需求复核分支状态（2026-12-20）：批次 A 651、批次 B 654、A+B 合并 671、批次 C（基于 A+B `b626e63`）693 个测试通过。
 
 ## v0.6 实现状态（阶段 A–D + F，2026-12-18）
 
@@ -15,6 +15,15 @@
 
 **v0.6 自动验收**：`cargo test` **634 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release` 全通过；`python3 scripts/pty_smoke.py --binary target/release/wtui` 连续 3 次全通过（PTY 子进程 kill 后 waitpid 回收并确认 `.lock` 释放）。详细差异与未覆盖项见 `docs/TEST_REPORT.md` §21.3。
 
+## 需求复核批次 A/B/C 状态（2026-12-20）
+
+| 批次 | 范围 | 状态 | 自动验收 / 文档 |
+| --- | --- | --- | --- |
+| 批次 A（A1–A5） | 增强键盘协议实际启用/清理、Shift+数字双形态、认证失败占位鼠标恢复、嵌套 Tabbed/Stacked 标题、工作区关闭与活动标记 | ✅ 完成 | `cargo test` 651；见 `docs/TEST_REPORT.md` §24 |
+| 批次 B（B1–B5） | Windows 边界、终端能力诊断、特殊键 xterm 修饰编码与 AltGr、平台标签统一、保留键/冲突与分屏别名 | ✅ 完成 | `cargo test` 654；见 `docs/TEST_REPORT.md` §25 |
+| A+B 合并 | 分支 `milktjj/wtui-req-audit-integration` 合并 A 与 B 并修正诊断/协议衔接 | ✅ 完成 | `cargo test` 671（`b626e63`）；见 `docs/TEST_REPORT.md` §26 |
+| 批次 C（C1–C5） | 弹窗鼠标/光标/滚轮与设置行点击、终端拖选自动滚动/Esc/失焦兜底/选词/中键粘贴、远端鼠标不支持说明、ZOOM 与容器焦点、帮助鼠标章节/搜索循环/截断提示/冲突诊断 | ✅ 完成 | `cargo test` 693（+22 lib）；见 `docs/TEST_REPORT.md` §27 |
+
 ## 需求复核批次 A（A1–A5，2026-12-20）
 
 | 项 | 状态 | 关键落点 |
@@ -26,6 +35,18 @@
 | A5 工作区关闭与标记 | ✅ 完成 | `WorkspaceSet::remove`（至少保留一个区、活动区切相邻现存区、编号不重排/空位复用）、chip 右键与 Ctrl+左键「重命名/关闭工作区」、非空确认与统一会话/SFTP/凭据清理；非活动工作区存在 Connected/Authenticating/Reconnecting 绑定时显示 `● `，未读无事件源暂未定义 |
 
 **批次 A 自动验收**：`cargo test` **651 passed / 0 failed**；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release` 与 `python3 scripts/pty_smoke.py --binary target/release/wtui` 通过。详细测试名与遗留见 `docs/TEST_REPORT.md` §24。
+
+## 需求复核批次 C（C1–C5，2026-12-20）
+
+| 项 | 状态 | 关键落点与测试 |
+| --- | --- | --- |
+| C1 弹窗鼠标完善 | ✅ 完成 | `handle_modal_mouse` 右键严格复用 Esc（永不确认/破坏；`UpdateVaultPassword` 保留不写库重试）、框外默认不穿透且 `modal_click_outside_closes`（默认 false，受保护表单忽略点外）可取消、TextInput/MasterPassword Unicode 光标/点击定位/掩码 `▏` 标记、设置行点选/二次激活/编辑切换提交、滚轮覆盖列表/字段/Help/QuickHelp 且不穿透；测试 8 个（含覆盖表与配置往返） |
+| C2 终端选区增强 | ✅ 完成 | 聚焦终端上下边缘每 tick 自动滚 2 行扩展选区；Esc 取消拖选/分割拖动（分割恢复原比例且不发远端）；2 秒 Up 丢失与 `FocusLost` 兜底；Linux primary→普通剪贴板、macOS `pbpaste` 中键粘贴并复用 bracketed paste；已连接会话同格双击 Unicode 路径/中文选词（占位页连接优先）；测试 9 个 |
+| C3 远端鼠标转发 | ✅ 文档决定 | 核查未发现现有鼠标协议转发逻辑；v0.6 明确不支持向远端转发鼠标事件，不修改 PTY 输入路径 |
+| C4 最大化/容器焦点 | ✅ 完成 | 状态栏 ` ZOOM `（计入固定宽度）、单 Pane 右上角徽标、多 Pane `[ZOOM]` 标题；最大化下方向键先退出缩放并保留焦点，Mod+f 可切换，失效目标自动清理；容器焦点状态栏 `终端(容器)` + Split 粗线/focus 色 + Tabbed/Stacked 标题高亮；测试 2 个 |
+| C5 帮助与文档 | ✅ 完成 | `help_lines`《鼠标操作》/搜索循环/匹配计数/无匹配/冲突诊断，QuickHelp 鼠标要点与截断提示，MANUAL 同步；README/需求/macOS 清单/测试报告同步；测试 3 个 |
+
+**批次 C 自动验收**：基于 A+B `b626e63` 新增 22 个库测试，合计 **693 passed / 0 failed**（478 lib + 27 bin + 188 集成）；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo build --release`、`python3 scripts/pty_smoke.py --binary target/release/wtui` 全部通过。详细测试名、逐目标计数、已知限制与风险见 `docs/TEST_REPORT.md` §27。
 
 ---
 

@@ -702,6 +702,7 @@ fn text_input_and_help_modals_have_clickable_buttons() {
         title: "新建目录".into(),
         hint: "输入新目录名".into(),
         input: "mydir".into(),
+        cursor: "mydir".chars().count(),
         target: TextTarget::SftpMkdir { session: 3 },
         error: None,
     }));
@@ -719,6 +720,7 @@ fn text_input_and_help_modals_have_clickable_buttons() {
         title: "新建目录".into(),
         hint: "输入新目录名".into(),
         input: "mydir".into(),
+        cursor: "mydir".chars().count(),
         target: TextTarget::SftpMkdir { session: 3 },
         error: None,
     }));
@@ -1149,6 +1151,7 @@ fn password_text_input_modals_render_masked() {
         title: "手动输入密码".into(),
         hint: "输入密码后回车".into(),
         input: "manual-secret".into(),
+        cursor: "manual-secret".chars().count(),
         target: TextTarget::ManualPassword { target: Box::new(protocol_target()) },
         error: None,
     }));
@@ -1160,6 +1163,7 @@ fn password_text_input_modals_render_masked() {
         title: "设置私钥口令".into(),
         hint: "输入口令".into(),
         input: "kp-secret".into(),
+        cursor: "kp-secret".chars().count(),
         target: TextTarget::SetHostKeyPassphrase { host_id: "h1".into() },
         error: None,
     }));

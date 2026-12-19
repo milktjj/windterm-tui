@@ -2597,13 +2597,14 @@ const MANUAL_LINES: &[&str] = &[
     "默认启动在「命令」模式：按键只操作界面，不发给远端；i 或终端焦点 Enter 进入「终端」模式。",
     "终端模式按键发给远端；Esc 回命令模式；再按一次命令模式 Esc 发送原始 ESC 字节 0x1b。",
     "Tab / Shift+Tab、h/l、←/→ 切换焦点；[ / ] 循环会话，1-9 切到第 N 条；窗口 Mod+[ / ] 循环当前/嵌套 Tabbed/Stacked 子项；w 关闭活动会话（活动/连接中先确认）。",
-    "回滚：终端模式 PgUp/PgDn/Home 本地回滚（可配置）；终端焦点模式 j/k 按行、g/G 顶/底。",
-    "命令模式终端焦点 PgUp/PgDn 原样发给远端；Home/End 本地回滚到顶/底。",
-    "过滤：命令模式侧栏/SFTP 焦点按 / 过滤列表；Enter 确认保留结果，Esc 清空退出；终端焦点不支持过滤。",
-    "鼠标：顶部菜单条单击展开；右键或 Ctrl+单击主机/SFTP 行；终端拖选与滚轮；弹窗按钮/行可点击。",
     "确认框：删除主机 / 删除文件 / 断开连接 / 有活动会话时退出均有确认；Enter/y 确认，Esc/n 取消。",
     "凭证管理：C 打开；凭证管理：n 新建 e/Enter 编辑 d 删除 Esc 关闭；密码均以 * 掩码。",
     "复制/粘贴：Ctrl+Shift+C/V 在命令/终端模式均可用；平台 Super 键组合在终端传递时也可用（标签与限制见“终端与按键适配”）。",
+    "Mod+a 聚焦父容器：第一次进入父容器，第二次返回其 active 叶子（Pane ↔ 父容器往返）；方向键/点击仍可进入其它子窗格，逐级祖先循环未在 v0.6 实现。",
+    "回滚：终端模式 PgUp/PgDn/Home 本地回滚（可配置）；终端焦点模式 j/k 按行、g/G 顶/底。",
+    "命令模式终端焦点 PgUp/PgDn 原样发给远端；Home/End 本地回滚到顶/底。",
+    "过滤：命令模式侧栏/SFTP 焦点按 / 过滤列表；Enter 确认保留结果，Esc 清空退出；终端焦点不支持过滤。",
+    "鼠标：顶部菜单条单击展开；主机/SFTP 行右键或 Ctrl+单击；终端拖选、双击选词、中键粘贴、边缘自动滚动；弹窗左键按钮/行、右键按 Esc 取消、点外默认不穿透（general.modal_click_outside_closes=true 可取消）；远端鼠标转发 v0.6 不支持。",
     "端口转发：顶部菜单「转发」→ 端口转发管理…（也可全部启动/全部停止）；规则存于 forwards.toml。",
     "端口转发管理：a 新建 e 编辑 d 删除 Enter/Space 启停 Esc 关闭；规则绑定当前活动或该主机第一条已连接会话。",
     "转发规则编辑：↑/↓ 选字段，Enter 编辑/选择/切换，Ctrl+S 保存，Esc 返回；主机列表回车选择。",
@@ -2615,6 +2616,26 @@ const MANUAL_LINES: &[&str] = &[
     "快捷片段：命令模式按 S（或会话菜单「快捷命令片段…」）打开列表；a 新建 e 编辑 d 删除 Enter 发送到当前已连接会话；内容存于 config.toml 的 [[snippets]]。",
     "自定义按键：config.toml 的 [keybindings] 用稳定英文 intent 名映射到单键（如 quit = \"z\"）；支持无修饰或 Super/Ctrl/Alt/Shift 任意组合，未知/冲突/保留快捷键条目忽略并在状态栏提示；提示栏与帮助显示覆盖后的键。",
     "自动锁定：general.vault_auto_lock_secs>0 时，任意键/鼠标/文本输入刷新计时；超时清空内存凭据并要求输入主密码解锁（活 SSH 会话保持，凭据请求排队待解锁后显示）；--no-vault 不启用。",
+];
+
+/// 完整手册《鼠标操作》小节（H 完整手册使用）。
+const MOUSE_HELP_LINES: &[&str] = &[
+    "顶部菜单条：左键单击展开；点击菜单条/弹层外关闭，不穿透到底层控件。",
+    "主机/SFTP 行：右键或 Ctrl+单击打开上下文菜单；双击主机行连接。",
+    "终端选区：左键拖选；双击选词（Unicode 字母数字/中文与 _ . / : - ~ @ 连续字符，空格/其它符号分隔）；中键粘贴（Linux 主选区优先并回退普通剪贴板，macOS pbpaste）。",
+    "拖选到终端上/下边缘自动滚动（每 tick 2 行）；Esc 取消拖选或分割拖动（分割比例恢复）；鼠标 Up 丢失或终端失焦时结束拖动，拖选保留文本、分割拖动恢复原比例。",
+    "右键在模态框内等价 Esc（永不确认）；弹窗按钮/行左键点击；点击模态框外默认不关闭也不穿透，general.modal_click_outside_closes=true 时对非受保护弹窗按 Esc 取消（Confirm 仅取消，不执行动作）。",
+    "滚轮：终端回滚、侧栏/SFTP 列表、弹窗列表与表单字段、Help/QuickHelp 按行滚动；模态打开时滚轮不穿透终端。",
+    "最大化：Mod+f 切换 ZOOM（状态栏 ZOOM 与右上角徽标）；最大化下方向键先退出缩放并保留当前焦点。",
+    "容器焦点：Mod+a 聚焦父容器时状态栏显示“终端(容器)”，Split 分割线用 focus 色粗线、Tabbed/Stacked 标题条用 focus 色高亮。",
+    "远端鼠标转发：v0.6 不支持向远端程序转发鼠标事件；鼠标始终用于本地选择/滚动/界面操作。",
+];
+
+/// 帮助搜索与冲突诊断的说明行。
+const HELP_DIAGNOSTIC_LINES: &[&str] = &[
+    "帮助搜索：完整手册按 / 输入查询；Enter/n 循环下一匹配（末尾回绕首个），N 反向；有匹配提示“匹配 k/n”，无匹配提示“帮助中未找到 …”且不移动。",
+    "QuickHelp 在上下文/全局/窗口键表被截断时会在末尾提示“仅显示常用项，完整见 H 或 F1”。",
+    "按键冲突诊断：下列小节汇总当前覆盖与默认绑定/其它覆盖的冲突；无冲突时显示“未检测到按键冲突”。",
 ];
 
 /// 把终端探测与适配建议加入帮助（`?` 用 compact，`H` 完整展示）。
@@ -2649,8 +2670,26 @@ fn push_terminal_adaptation_lines(out: &mut Vec<HelpLine>, app: &App, width: usi
     }
 }
 
+/// 截断速查绑定列表；返回是否发生截断（供末尾提示）。
+fn truncate_quick_bindings(refs: &mut Vec<ResolvedBinding>, cap: usize) -> bool {
+    let truncated = refs.len() > cap;
+    refs.truncate(cap);
+    truncated
+}
+
 /// `?` 一屏上下文速查（由同一 keymap 数据源生成）。
 pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
+    quick_help_lines_with_caps(app, width, 12, 10, 10)
+}
+
+/// 可指定各绑定表截断上限的 QuickHelp 生成器（默认值为常用上限；便于测试截断提示）。
+fn quick_help_lines_with_caps(
+    app: &App,
+    width: usize,
+    current_cap: usize,
+    global_cap: usize,
+    window_cap: usize,
+) -> Vec<HelpLine> {
     let width = width.max(16);
     let mut out = Vec::new();
     let focus = match app.focus {
@@ -2703,6 +2742,19 @@ pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
         }
     }
     out.push(HelpLine { text: String::new(), style: HelpStyle::Normal });
+    out.push(HelpLine { text: "鼠标操作（要点）".to_string(), style: HelpStyle::Header });
+    for text in [
+        "  顶部菜单条单击展开、点击外关闭；主机/SFTP 行右键或 Ctrl+单击打开菜单。",
+        "  终端：拖选 / 双击选词 / 中键粘贴 / 拖到上下边缘自动滚动；Esc 取消拖选或分割拖动。",
+        "  滚轮：终端、侧栏/SFTP、弹窗列表与表单字段、Help/QuickHelp；模态打开时不穿透终端。",
+        "  弹窗：左键按钮/行；右键按 Esc 取消；点外默认不穿透（modal_click_outside_closes=true 时取消非受保护弹窗）。",
+        "  Mod+f 最大化显示 ZOOM；容器焦点高亮分割线/标题条；远端鼠标转发 v0.6 不支持。",
+    ] {
+        for part in wrap_text(text, width, "  ") {
+            out.push(HelpLine { text: part, style: HelpStyle::Normal });
+        }
+    }
+    out.push(HelpLine { text: String::new(), style: HelpStyle::Normal });
 
     let mut current: Vec<ResolvedBinding> =
         resolve_bindings_for(help_context(app), &app.key_overrides, app.platform)
@@ -2710,23 +2762,28 @@ pub fn quick_help_lines(app: &App, width: usize) -> Vec<HelpLine> {
             .filter(|b| !b.hidden && (b.shown)(app))
             .collect();
     current.sort_by_key(|b| b.priority);
-    current.truncate(12);
+    let mut quick_truncated = truncate_quick_bindings(&mut current, current_cap);
     pack_bindings(&mut out, "当前上下文（常用）", &current, width);
 
     let mut global = resolve_table_for(GLOBAL_COMMAND, &app.key_overrides, app.platform);
     global.retain(|b| !b.hidden && b.priority <= 2);
-    global.truncate(10);
+    quick_truncated |= truncate_quick_bindings(&mut global, global_cap);
     pack_bindings(&mut out, "全局快捷键", &global, width);
 
     let mut window = window_bindings_for(app.effective_window_mod, &app.key_overrides, app.platform);
     window.retain(|b| b.priority <= 2);
-    window.truncate(10);
+    quick_truncated |= truncate_quick_bindings(&mut window, window_cap);
     pack_bindings(
         &mut out,
         &format!("窗口 Mod（{}）", app.effective_window_mod.label_for(app.platform)),
         &window,
         width,
     );
+    if quick_truncated {
+        out.push(HelpLine {
+            text: "  （仅显示常用项，完整见 H 或 F1）".to_string(), style: HelpStyle::Dim
+        });
+    }
     out.push(HelpLine {
         text: "  按 H 或 F1 查看完整手册；Esc/Enter 关闭".to_string(),
         style: HelpStyle::Dim,
@@ -2819,10 +2876,37 @@ pub fn help_lines(app: &App, width: usize) -> Vec<HelpLine> {
 
     push_terminal_adaptation_lines(&mut out, app, width, false);
 
+    // 手册式核心说明保持紧跟终端诊断，保证既有帮助首屏内容（复制/粘贴、
+    // 凭证管理、确认框等）不因新增诊断/鼠标章节被挤出首屏；新增章节随后滚动查看。
     out.push(HelpLine { text: "说明".to_string(), style: HelpStyle::Header });
     for text in MANUAL_LINES {
         for part in wrap_text(text, width, "  ") {
             out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Normal });
+        }
+    }
+
+    out.push(HelpLine { text: "鼠标操作".to_string(), style: HelpStyle::Header });
+    for text in MOUSE_HELP_LINES {
+        for part in wrap_text(text, width, "  ") {
+            out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Normal });
+        }
+    }
+
+    out.push(HelpLine { text: "帮助与冲突诊断".to_string(), style: HelpStyle::Header });
+    for text in HELP_DIAGNOSTIC_LINES {
+        for part in wrap_text(text, width, "  ") {
+            out.push(HelpLine { text: format!("  {part}"), style: HelpStyle::Normal });
+        }
+    }
+    let conflicts = validate_overrides(&app.key_overrides);
+    out.push(HelpLine { text: "按键冲突诊断".to_string(), style: HelpStyle::Header });
+    if conflicts.is_empty() {
+        out.push(HelpLine { text: "  未检测到按键冲突".to_string(), style: HelpStyle::Dim });
+    } else {
+        for conflict in conflicts {
+            for part in wrap_text(&format!("  {}", conflict.message), width, "  ") {
+                out.push(HelpLine { text: part, style: HelpStyle::Normal });
+            }
         }
     }
     out
@@ -3630,5 +3714,103 @@ mod tests {
         let help = help_lines(&a, 140).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
         assert!(help.contains("Cmd+H 焦点左移"), "覆盖键应显示 Cmd：\n{help}");
         assert!(!help.contains("Super+H"), "同一界面不应混用 Super+H：\n{help}");
+    }
+
+    #[test]
+    fn help_has_mouse_section_search_notes_and_conflict_diagnostics() {
+        let mut a = app();
+        let sid = a.create_session_record(a.hosts[0].clone());
+        a.active = a.record_index_by_id(sid);
+        a.focus = Focus::Terminal;
+        let help = help_lines(&a, 400).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        for needle in [
+            "鼠标操作",
+            "顶部菜单条",
+            "主机/SFTP 行",
+            "终端选区",
+            "双击选词",
+            "中键粘贴",
+            "拖选到终端上/下边缘自动滚动",
+            "Esc 取消拖选或分割拖动",
+            "滚轮",
+            "弹窗列表与表单字段",
+            "Help/QuickHelp",
+            "右键在模态框内等价 Esc",
+            "modal_click_outside_closes=true",
+            "Mod+f 切换 ZOOM",
+            "容器焦点",
+            "远端鼠标转发",
+            "帮助搜索",
+            "Enter/n 循环下一匹配",
+            "QuickHelp",
+            "按键冲突诊断",
+            "未检测到按键冲突",
+        ] {
+            assert!(help.contains(needle), "完整帮助缺少“{needle}”：\n{help}");
+        }
+        assert!(validate_overrides(&a.key_overrides).is_empty(), "默认绑定不应有冲突");
+
+        // 注入一个与默认窗口键冲突的覆盖：帮助应列出同一份冲突摘要，且不打印秘密。
+        a.key_overrides.insert(IntentId::WindowFocusLeft, KeyChord::parse("alt+j").unwrap());
+        let conflicts = validate_overrides(&a.key_overrides);
+        assert!(!conflicts.is_empty(), "alt+j 应与默认窗口焦点键冲突");
+        let help = help_lines(&a, 400).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(help.contains("按键冲突诊断"), "{help}");
+        assert!(
+            !help.lines().any(|line| line.trim() == "未检测到按键冲突"),
+            "存在冲突时不应输出“未检测到按键冲突”诊断行：\n{help}"
+        );
+        assert!(help.contains(&conflicts[0].message), "帮助应使用当前冲突摘要：\n{help}");
+        assert!(help.contains("focus_left"), "{help}");
+    }
+
+    #[test]
+    fn quick_help_mouse_points_and_truncation_notice_cover_all_tables() {
+        let mut a = app();
+        let sid = a.create_session_record(a.hosts[0].clone());
+        a.active = a.record_index_by_id(sid);
+        a.focus = Focus::Terminal;
+        let quick = quick_help_lines(&a, 400).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        for needle in [
+            "鼠标操作（要点）",
+            "顶部菜单条",
+            "主机/SFTP 行",
+            "中键粘贴",
+            "拖到上下边缘自动滚动",
+            "Esc 取消拖选或分割拖动",
+            "滚轮",
+            "表单字段",
+            "modal_click_outside_closes=true",
+            "Mod+f 最大化显示 ZOOM",
+            "容器焦点高亮",
+            "远端鼠标转发 v0.6 不支持",
+        ] {
+            assert!(quick.contains(needle), "QuickHelp 缺少“{needle}”：\n{quick}");
+        }
+
+        // 三张绑定表都未截断时不显示提示。
+        let full = quick_help_lines_with_caps(&a, 400, usize::MAX, usize::MAX, usize::MAX)
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!full.contains("仅显示常用项"), "未截断时不应出现截断提示：\n{full}");
+
+        // 任一表被截断时都应在末尾追加提示；当前上下文/全局/窗口表分别覆盖。
+        for (current, global, window) in [
+            (0usize, usize::MAX, usize::MAX),
+            (usize::MAX, 0usize, usize::MAX),
+            (usize::MAX, usize::MAX, 0usize),
+        ] {
+            let truncated = quick_help_lines_with_caps(&a, 400, current, global, window)
+                .into_iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                truncated.contains("仅显示常用项，完整见 H 或 F1"),
+                "caps=({current},{global},{window}) 截断时必须提示：\n{truncated}"
+            );
+        }
     }
 }

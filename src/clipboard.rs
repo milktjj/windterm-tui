@@ -43,6 +43,13 @@ pub trait ClipboardBackend: Send + Sync {
 
     /// 读取剪贴板文本。
     fn paste(&self) -> Result<String, ClipboardError>;
+
+    /// 读取“主选区”文本（Linux 中键粘贴使用）。
+    ///
+    /// 默认回退到普通剪贴板，因此只实现 `copy`/`paste` 的测试后端无需改动。
+    fn paste_primary(&self) -> Result<String, ClipboardError> {
+        self.paste()
+    }
 }
 
 /// 真实的系统剪贴板。
@@ -126,6 +133,27 @@ impl ClipboardBackend for SystemClipboard {
             ))
         }
     }
+
+    fn paste_primary(&self) -> Result<String, ClipboardError> {
+        #[cfg(target_os = "linux")]
+        {
+            // 主选区优先：wl-paste --primary → xclip primary → xsel primary。
+            for (prog, args) in primary_paste_commands() {
+                if let Ok(text) = run_paste_command(prog, &args) {
+                    if !text.is_empty() {
+                        return Ok(text);
+                    }
+                }
+            }
+            // 没有主选区、主选区为空或命令不可用：回退普通剪贴板。
+            self.paste()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // macOS 回退 pbpaste；Windows 沿用既有“不支持”错误。
+            self.paste()
+        }
+    }
 }
 
 impl SystemClipboard {
@@ -161,6 +189,19 @@ fn paste_commands() -> Vec<(&'static str, Vec<&'static str>)> {
     list.push(("xclip", vec!["-selection", "clipboard", "-o"]));
     list.push(("xsel", vec!["--clipboard", "--output"]));
     list
+}
+
+/// Linux 主选区（Primary Selection）粘贴命令候选（按优先级）。
+///
+/// 不依赖 `WAYLAND_DISPLAY` 预判：命令不存在或不能连接显示服务时直接失败并尝试下一个，
+/// 最后回退 [`SystemClipboard::paste`] 的普通剪贴板链路。
+#[cfg(target_os = "linux")]
+fn primary_paste_commands() -> Vec<(&'static str, Vec<&'static str>)> {
+    vec![
+        ("wl-paste", vec!["--primary", "--no-newline"]),
+        ("xclip", vec!["-selection", "primary", "-o"]),
+        ("xsel", vec!["--primary", "--output"]),
+    ]
 }
 
 /// 运行一个复制命令，把文本送进它的标准输入。
@@ -236,6 +277,8 @@ pub fn osc52_write(text: &str) -> Result<(), String> {
 pub struct MemoryClipboard {
     copied: std::sync::Mutex<Vec<String>>,
     paste_text: std::sync::Mutex<String>,
+    primary_text: std::sync::Mutex<Option<String>>,
+    primary_calls: std::sync::atomic::AtomicUsize,
     fail: std::sync::Mutex<bool>,
 }
 
@@ -249,6 +292,18 @@ impl MemoryClipboard {
         let cb = Self::new();
         *cb.paste_text.lock().unwrap() = text.into();
         cb
+    }
+
+    /// 预置 Linux 主选区内容（中键粘贴测试）。
+    pub fn with_primary(text: impl Into<String>) -> Self {
+        let cb = Self::new();
+        *cb.primary_text.lock().unwrap() = Some(text.into());
+        cb
+    }
+
+    /// 主选区读取次数（验证中键走 `paste_primary`）。
+    pub fn primary_calls(&self) -> usize {
+        self.primary_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 让所有操作都失败（用于测试错误提示）。
@@ -278,6 +333,17 @@ impl ClipboardBackend for MemoryClipboard {
             return Err(ClipboardError::Failed("测试用失败".into()));
         }
         Ok(self.paste_text.lock().unwrap().clone())
+    }
+
+    fn paste_primary(&self) -> Result<String, ClipboardError> {
+        self.primary_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if *self.fail.lock().unwrap() {
+            return Err(ClipboardError::Failed("测试用失败".into()));
+        }
+        if let Some(text) = self.primary_text.lock().unwrap().clone() {
+            return Ok(text);
+        }
+        self.paste()
     }
 }
 
@@ -324,6 +390,27 @@ mod tests {
         assert!(copy.is_ok() || copy.is_err());
         let paste = cb.paste();
         assert!(paste.is_ok() || paste.is_err());
+    }
+
+    #[test]
+    fn primary_paste_defaults_to_regular_clipboard() {
+        let cb = MemoryClipboard::with_paste("regular");
+        assert_eq!(cb.paste_primary().unwrap(), "regular");
+        assert_eq!(cb.primary_calls(), 1);
+        let primary = MemoryClipboard::with_primary("primary");
+        assert_eq!(primary.paste_primary().unwrap(), "primary");
+        assert_eq!(primary.primary_calls(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_primary_command_order_prefers_wl_then_x11() {
+        let commands = primary_paste_commands();
+        let names: Vec<&str> = commands.iter().map(|(p, _)| *p).collect();
+        assert_eq!(names, vec!["wl-paste", "xclip", "xsel"]);
+        assert_eq!(commands[0].1, vec!["--primary", "--no-newline"]);
+        assert_eq!(commands[1].1, vec!["-selection", "primary", "-o"]);
+        assert_eq!(commands[2].1, vec!["--primary", "--output"]);
     }
 
     #[cfg(target_os = "linux")]

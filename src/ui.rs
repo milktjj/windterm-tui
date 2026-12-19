@@ -21,8 +21,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, Focus, Layout, Modal, ModalButton, ModalLayout, PlaceholderAction, PlaceholderActionHit,
-    SessionChipHit, SftpRuntime,
+    render_input_with_cursor, App, Focus, Layout, Modal, ModalButton, ModalLayout, PlaceholderAction,
+    PlaceholderActionHit, SessionChipHit, SftpRuntime,
 };
 use crate::keymap::{self, HelpStyle};
 use crate::menu::{self, BAR_MENUS};
@@ -153,6 +153,8 @@ pub fn compute_layout(area: Rect, app: &App) -> Layout {
         layout.split_handles = workspace_layout.handles;
         layout.split_areas = workspace_layout.areas;
         layout.stack_titles = workspace_layout.stacks;
+        layout.stack_title_containers = workspace_layout.stack_containers;
+        layout.visible_containers = workspace_layout.visible_containers;
         layout.stack_title_items = workspace_layout.stack_items;
     }
     compute_placeholder_action_hits(app, &mut layout);
@@ -297,6 +299,8 @@ struct WorkspaceLayoutCollector {
     handles: Vec<(Rect, crate::workspace::ContainerId, crate::workspace::Orient)>,
     areas: Vec<(crate::workspace::ContainerId, Rect)>,
     stacks: Vec<(Rect, Vec<String>, usize)>,
+    stack_containers: Vec<crate::workspace::ContainerId>,
+    visible_containers: Vec<crate::workspace::ContainerId>,
     stack_items: Vec<(Rect, crate::workspace::ContainerId, usize)>,
 }
 
@@ -320,6 +324,7 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutCollector {
         out: &mut WorkspaceLayoutCollector,
     ) {
         let Some(node) = ws.node(id) else { return };
+        out.visible_containers.push(id);
         match &node.container {
             crate::workspace::Container::Leaf { pane } => out.rects.push((*pane, rect)),
             crate::workspace::Container::Split { orient, ratio, first, second } => {
@@ -380,6 +385,7 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutCollector {
                     let title_rect = Rect::new(rect.x, rect.y, rect.width, 1);
                     record_stack_title_items(title_rect, id, &titles, &mut out.stack_items);
                     out.stacks.push((title_rect, titles, *active));
+                    out.stack_containers.push(id);
                 }
                 if let Some(child) = children.get(*active) {
                     let child_rect =
@@ -403,6 +409,7 @@ fn workspace_layout(app: &App, area: Rect) -> WorkspaceLayoutCollector {
                     let title_rect = Rect::new(rect.x, rect.y, rect.width, 1);
                     record_stack_title_items(title_rect, id, &titles, &mut out.stack_items);
                     out.stacks.push((title_rect, titles, *active));
+                    out.stack_containers.push(id);
                 }
                 if let Some(child) = children.get(*active) {
                     let child_rect =
@@ -466,7 +473,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         draw_key_bar(frame, app, layout.key_bar);
     }
-    draw_status(frame, app, layout.status);
+    draw_status(frame, app, layout.status, &layout);
     draw_menu_dropdown(frame, app, &layout);
 
     let modal = app.modal.take();
@@ -900,35 +907,61 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         return;
     }
 
-    // Stacked 容器标题条。
-    for (rect, titles, active) in &layout.stack_titles {
+    let th = app_theme(app);
+    let focused_container = app.active_workspace().focus.and_then(|focus| match focus {
+        crate::workspace::FocusTarget::Container(cid) if layout.visible_containers.contains(&cid) => {
+            Some(cid)
+        }
+        _ => None,
+    });
+    let visible_zoom = app.visible_zoom_pane();
+
+    // Stacked 容器标题条；容器焦点时用主题 focus 色高亮标题条（不改变终端正文）。
+    for (index, (rect, titles, active)) in layout.stack_titles.iter().enumerate() {
         if rect.width == 0 || rect.height == 0 {
             continue;
         }
+        let container = layout.stack_title_containers.get(index).copied();
+        let container_focused = container.is_some() && container == focused_container;
         let mut spans = Vec::new();
         for (i, title) in titles.iter().enumerate() {
             let label = stack_title_label(i, title);
-            let style = if i == *active {
+            let style = if container_focused {
+                if i == *active {
+                    Style::default().fg(Color::Black).bg(th.focus).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(th.focus).bg(th.menu_bg).add_modifier(Modifier::UNDERLINED)
+                }
+            } else if i == *active {
                 Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(app_theme(app).dim).bg(app_theme(app).menu_bg)
+                Style::default().fg(th.dim).bg(th.menu_bg)
             };
             spans.push(Span::styled(label, style));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), *rect);
     }
 
-    for (rect, _, orient) in &layout.split_handles {
+    for (rect, container, orient) in &layout.split_handles {
         if rect.width == 0 || rect.height == 0 {
             continue;
         }
+        let focused = focused_container == Some(*container);
         let text = match orient {
             crate::workspace::Orient::Horizontal => {
-                std::iter::repeat_n("│", rect.height as usize).collect::<Vec<_>>().join("\n")
+                let glyph = if focused { "┃" } else { "│" };
+                std::iter::repeat_n(glyph, rect.height as usize).collect::<Vec<_>>().join("\n")
             }
-            crate::workspace::Orient::Vertical => "─".repeat(rect.width as usize),
+            crate::workspace::Orient::Vertical => {
+                (if focused { "━" } else { "─" }).repeat(rect.width as usize)
+            }
         };
-        frame.render_widget(Paragraph::new(text).style(Style::default().fg(app_theme(app).border)), *rect);
+        let style = if focused {
+            Style::default().fg(th.focus).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.border)
+        };
+        frame.render_widget(Paragraph::new(text).style(style), *rect);
     }
 
     if layout.pane_rects.is_empty() {
@@ -936,17 +969,24 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         return;
     }
 
-    // 单 Pane 且关联会话：保持既有外观（不加边框）。
+    // 单 Pane 且关联会话：保持既有外观（不加边框）；ZOOM 时叠加可断言徽标。
     if layout.pane_rects.len() == 1 {
         let (pane_id, rect) = layout.pane_rects[0];
+        let is_zoomed = visible_zoom == Some(pane_id);
         if let Some(pane) = app.active_workspace().panes.get(&pane_id).cloned() {
             if let Some(sid) = pane.session_id {
                 if let Some(idx) = app.record_index_by_id(sid) {
                     draw_single_session_terminal(frame, app, idx, rect);
+                    if is_zoomed {
+                        draw_zoom_badge(frame, rect);
+                    }
                     return;
                 }
             }
             draw_disconnected_pane_placeholder(frame, app, &pane, rect);
+            if is_zoomed {
+                draw_zoom_badge(frame, rect);
+            }
             return;
         }
     }
@@ -957,7 +997,11 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
         let focused = focused_pane == Some(*pane_id);
         let rec = pane.session_id.and_then(|sid| app.record_index_by_id(sid));
         let state_sym = rec.map(|i| session_state_symbol(app.sessions[i].state)).unwrap_or("○");
-        let title = format!(" {} {} ", pane.title, state_sym);
+        let title = if visible_zoom == Some(*pane_id) {
+            format!(" {} {} [ZOOM] ", pane.title, state_sym)
+        } else {
+            format!(" {} {} ", pane.title, state_sym)
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(if focused {
@@ -1018,6 +1062,21 @@ fn draw_terminal(frame: &mut Frame, app: &mut App, layout: &Layout) {
             }
         }
     }
+}
+
+/// 最大化单 Pane 时在终端区域右上角绘制 ` ZOOM ` 徽标（渲染缓冲区可断言）。
+fn draw_zoom_badge(frame: &mut Frame, area: Rect) {
+    if area.width < 6 || area.height == 0 {
+        return;
+    }
+    let badge = Rect::new(area.x + area.width - 6, area.y, 6, 1);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            " ZOOM ",
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        badge,
+    );
 }
 
 fn draw_disconnected_pane_placeholder(
@@ -1489,7 +1548,7 @@ fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
 
 /// 状态栏统一背景色。
 /// 绘制状态栏：整条一行、连续背景，固定字段、状态消息与右侧提示合并进同一个 Line。
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, layout: &Layout) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -1522,11 +1581,19 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         .filter(|rt| active_id.is_none_or(|id| rt.session_id == id) && app.active_sftp_allowed())
         .map(|rt| if rt.cwd.is_empty() { "-".to_string() } else { rt.cwd.clone() })
         .unwrap_or_else(|| "-".to_string());
+    let container_focus = app.active_workspace().focus.and_then(|focus| match focus {
+        crate::workspace::FocusTarget::Container(cid) if layout.visible_containers.contains(&cid) => {
+            Some(cid)
+        }
+        _ => None,
+    });
     let focus = match app.focus {
+        Focus::Terminal if container_focus.is_some() => "终端(容器)",
         Focus::Terminal => "终端",
         Focus::Sidebar => "侧栏",
         Focus::Sftp => "SFTP",
     };
+    let zoom_visible = app.visible_zoom_pane().is_some();
 
     let th = app_theme(app);
     let mut spans = vec![
@@ -1554,6 +1621,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             format!("{}·{}", app.mode.label(), app.effective_window_mod.label_for(app.platform))
         }),
     ];
+    if zoom_visible {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " ZOOM ",
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     // 固定字段宽度：右侧快捷键提示只为固定字段让路，不会被状态消息挤掉；
     // 状态消息超宽时截断自己。有状态消息且完整提示放不下时先退化为紧凑提示，
@@ -1677,11 +1751,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 }),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!(
-                        "{}{}",
-                        "*".repeat(m.input.chars().count()),
-                        if m.input.is_empty() { "（空）" } else { "" }
-                    ),
+                    render_input_with_cursor(&m.input, m.cursor, true),
                     Style::default().fg(Color::Yellow),
                 )),
             ],
@@ -2858,6 +2928,17 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             } else {
                 lines.push(Line::from("信任后将更新 known_hosts 并自动重连一次。"));
             }
+            lines.push(Line::from(""));
+            for (idx, label) in ["信任并重连一次", "取消（不更新 known_hosts）"].iter().enumerate()
+            {
+                let marker = if m.selected.min(1) == idx { "▶ " } else { "  " };
+                let style = if m.selected.min(1) == idx {
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(format!("{marker}{label}"), style)));
+            }
             if let Some(err) = &m.error {
                 lines.push(Line::from(Span::styled(
                     format!("错误：{err}"),
@@ -2865,7 +2946,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                 )));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from("Enter/y 信任并重连一次   Esc/n 取消（可点击按钮）"));
+            lines.push(Line::from("↑/↓ 选择  Enter 确认  y 信任  n/Esc 取消（可点击按钮）"));
             buttons.push(("信任", ModalButton::Confirm));
             buttons.push(("取消", ModalButton::Cancel));
             (" 主机密钥变更确认 ".to_string(), lines)
@@ -2962,13 +3043,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
                     | crate::app::TextTarget::AuthFailureSecret { .. }
                     | crate::app::TextTarget::SetHostKeyPassphrase { .. }
             );
-            let shown = if t.input.is_empty() {
-                "（空）".to_string()
-            } else if secret {
-                "*".repeat(t.input.chars().count())
-            } else {
-                t.input.clone()
-            };
+            let shown = render_input_with_cursor(&t.input, t.cursor, secret);
             let mut lines = vec![
                 Line::from(t.hint.clone()),
                 Line::from(""),
@@ -3069,6 +3144,11 @@ fn draw_modal(frame: &mut Frame, app: &mut App, modal: &Modal, area: Rect) -> Mo
             frame.render_widget(Paragraph::new(content_lines).wrap(Wrap { trim: false }), content_area);
         }
         match modal {
+            Modal::MasterPassword(_) | Modal::TextInput(_) => {
+                if content_height > 2 {
+                    rows.push((Rect::new(inner.x, inner.y + 2, inner.width, 1), 0));
+                }
+            }
             Modal::HostPicker(p) => {
                 let visible = app.host_picker_indices(p);
                 let selected_pos = visible.iter().position(|&i| i == p.selected).unwrap_or(0);

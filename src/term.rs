@@ -269,6 +269,61 @@ impl TerminalState {
         self.term.selection = None;
     }
 
+    /// 视口单元格所在的“词”范围（闭区间列，按显示列计）。
+    ///
+    /// 词边界：Unicode 字母/数字（含中文）以及 `_ . / : - ~ @` 连续字符。
+    /// 空白、标点（上述集合除外）和其它符号均视为分隔符；宽字符按其显示列命中。
+    pub fn word_selection_at(&self, col: u16, row: u16) -> Option<(u16, u16)> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let offset = self.display_offset() as i32;
+        let grid = self.term.grid();
+        let line_idx = Line(row as i32 - offset);
+        if line_idx.0 >= grid.total_lines() as i32 || line_idx.0 < -(grid.history_size() as i32) {
+            return None;
+        }
+        let grid_row = &grid[line_idx];
+        let max_cols = self.columns().min(grid.columns());
+        let mut chars: Vec<(char, u16, u16)> = Vec::new();
+        for c in 0..max_cols {
+            let cell = &grid_row[Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let ch = if cell.c == '\0' || cell.c.is_control() { ' ' } else { cell.c };
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            let start = c as u16;
+            let end = (c + width).min(max_cols) as u16;
+            chars.push((ch, start, end));
+        }
+        let click_idx = chars.iter().position(|(_, start, end)| col >= *start && col < *end)?;
+        if !is_word_char(chars[click_idx].0) {
+            return None;
+        }
+        let mut first = click_idx;
+        while first > 0 && is_word_char(chars[first - 1].0) {
+            first -= 1;
+        }
+        let mut last = click_idx;
+        while last + 1 < chars.len() && is_word_char(chars[last + 1].0) {
+            last += 1;
+        }
+        Some((chars[first].1, chars[last].2.saturating_sub(1)))
+    }
+
+    /// 选中视口单元格所在的词；非词字符会清除旧选区并返回 `false`。
+    pub fn select_word_at(&mut self, col: u16, row: u16) -> bool {
+        let Some((start, end)) = self.word_selection_at(col, row) else {
+            self.clear_selection();
+            return false;
+        };
+        self.start_selection(start, row);
+        self.update_selection(end, row);
+        self.end_selection();
+        true
+    }
+
     /// 当前选区覆盖的网格范围（用于高亮绘制）。
     pub fn selection_range(&self) -> Option<SelectionRange> {
         self.term.selection.as_ref().and_then(|s| s.to_range(&self.term))
@@ -588,6 +643,11 @@ impl TerminalState {
     }
 }
 
+/// 双击选词的词字符集合：Unicode 字母/数字（含中文）+ 常见路径/URL 符号。
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '/' | ':' | '-' | '~' | '@')
+}
+
 /// 搜索高亮样式：普通匹配黄底黑字；当前匹配额外反色 + 粗体以示区别。
 pub fn search_highlight_style(kind: SearchHighlight) -> Style {
     let base = Style::default().bg(Color::Yellow).fg(Color::Black);
@@ -874,6 +934,39 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
         t.render(&mut buf, Rect::new(0, 0, 20, 3), None);
         assert!(!buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn word_selection_handles_ascii_paths_cjk_whitespace_and_line_end() {
+        let mut t = TerminalState::new(80, 3);
+        t.feed("hello world/path-1.txt 中文测试\r\n".as_bytes());
+        assert_eq!(t.word_selection_at(2, 0), Some((0, 4)));
+        assert_eq!(t.word_selection_at(12, 0), Some((6, 21)));
+        assert_eq!(t.word_selection_at(24, 0), Some((23, 30)));
+        assert_eq!(t.word_selection_at(5, 0), None, "空格不是词");
+        assert_eq!(t.word_selection_at(31, 0), None, "行尾空白不是词");
+
+        assert!(t.select_word_at(1, 0));
+        assert_eq!(t.selection_text().as_deref(), Some("hello"));
+        assert!(t.select_word_at(24, 0));
+        assert_eq!(t.selection_text().as_deref(), Some("中文测试"));
+        assert!(!t.select_word_at(5, 0));
+        assert!(t.selection_text().is_none(), "双击空白应清除旧选区");
+    }
+
+    #[test]
+    fn word_selection_includes_path_url_symbols_and_underscore() {
+        let mut t = TerminalState::new(80, 2);
+        t.feed(b"user@host:/tmp/a_b-1~x\r\n");
+        assert_eq!(t.word_selection_at(0, 0), Some((0, 21)));
+        assert!(t.select_word_at(10, 0));
+        assert_eq!(t.selection_text().as_deref(), Some("user@host:/tmp/a_b-1~x"));
+        // 标点分隔：`.` 已并入，`,` 不并入。
+        let mut t = TerminalState::new(20, 2);
+        t.feed(b"one,two\r\n");
+        assert_eq!(t.word_selection_at(0, 0), Some((0, 2)));
+        assert_eq!(t.word_selection_at(4, 0), Some((4, 6)));
+        assert_eq!(t.word_selection_at(3, 0), None);
     }
 
     #[test]

@@ -412,6 +412,7 @@ async fn event_loop(
         app.expire_status(now);
         // R12：静默窗口到点后应用累计滚轮批次；每帧消费响铃标志。
         app.poll_wheel(now);
+        app.poll_drag_autoscroll(now);
         app.poll_bell(now);
         app.check_auto_lock();
         app.poll_plaintext_verify();
@@ -751,6 +752,7 @@ async fn exec_action(
                     title: "设置私钥口令".into(),
                     hint: "输入该主机私钥的口令（加密保存到凭据库）".into(),
                     input: String::new(),
+                    cursor: 0,
                     target: TextTarget::SetHostKeyPassphrase { host_id: h.id },
                     error: None,
                 }));
@@ -785,6 +787,7 @@ async fn exec_action(
                         title: title.into(),
                         hint: hint.into(),
                         input: String::new(),
+                        cursor: 0,
                         target: TextTarget::ManualPassword { target: Box::new(target) },
                         error: None,
                     }));
@@ -864,6 +867,7 @@ async fn exec_action(
                 title: "新建目录".into(),
                 hint: "输入新目录名".into(),
                 input: String::new(),
+                cursor: 0,
                 target: TextTarget::SftpMkdir { session },
                 error: None,
             }));
@@ -877,6 +881,7 @@ async fn exec_action(
                 title: "重命名".into(),
                 hint: "输入新的名称".into(),
                 input: windterm_tui::sftp::remote_file_name(&path).to_string(),
+                cursor: windterm_tui::sftp::remote_file_name(&path).chars().count(),
                 target: TextTarget::SftpRename { session, path },
                 error: None,
             }));
@@ -978,6 +983,19 @@ async fn exec_action(
                 }
                 let n = bytes.len();
                 app.set_status(format!("已粘贴 {n} 个字节到远端"), StatusKind::Success);
+            }
+            Ok(None) => app.set_status("没有活动的会话", StatusKind::Error),
+            Err(e) => app.set_status(format!("粘贴失败：{e}"), StatusKind::Error),
+        },
+        Action::PastePrimary => match app.paste_from_primary() {
+            Ok(Some((session, bytes))) => {
+                if let Some(rec) = app.record_by_id(session) {
+                    if let Some(live) = rec.live() {
+                        let _ = live.send(&bytes).await;
+                    }
+                }
+                let n = bytes.len();
+                app.set_status(format!("已粘贴 {n} 个字节到远端（主选区）"), StatusKind::Success);
             }
             Ok(None) => app.set_status("没有活动的会话", StatusKind::Error),
             Err(e) => app.set_status(format!("粘贴失败：{e}"), StatusKind::Error),
@@ -1333,6 +1351,7 @@ fn start_connect_flow(
                     title,
                     hint: format!("配对凭证 “{}” 缺少{}；仅本次连接使用，不保存", cred.name, kind.label()),
                     input: String::new(),
+                    cursor: 0,
                     target: TextTarget::PreConnectSecret {
                         origin,
                         credential_id: selected_pair.as_ref().map(|(id, _)| id.clone()),
@@ -1534,6 +1553,7 @@ fn start_recovery_flow(
             title: format!("输入{}（{}）", kind.label(), slot.host_label),
             hint: "输入后将仅用于本次重试，不修改主机配对或凭据库".to_string(),
             input: String::new(),
+            cursor: 0,
             target: TextTarget::PreConnectSecret {
                 origin: windterm_tui::app::ConnectionOrigin::Recovery { session_id, slot: slot.clone() },
                 credential_id: None,
@@ -1559,6 +1579,7 @@ fn start_recovery_flow(
                         missing.label()
                     ),
                     input: String::new(),
+                    cursor: 0,
                     target: TextTarget::PreConnectSecret {
                         origin: windterm_tui::app::ConnectionOrigin::Recovery {
                             session_id,

@@ -49,6 +49,11 @@ use crate::workspace::{
 };
 use zeroize::Zeroizing;
 
+/// 拖选到达终端上下边缘时每个 tick 自动滚动的行数。
+pub const DRAG_AUTOSCROLL_LINES: i32 = 2;
+/// 鼠标 Up 丢失兜底：超过该时长没有新的拖动事件时自动收尾。
+pub const MOUSE_DRAG_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 弹窗里可点击按钮的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalButton {
@@ -164,6 +169,10 @@ pub struct Layout {
     pub split_areas: Vec<(ContainerId, Rect)>,
     /// Stacked 容器的标题条（区域、子标题列表、active 下标）。
     pub stack_titles: Vec<(Rect, Vec<String>, usize)>,
+    /// 与 `stack_titles` 一一对应的容器 id（用于容器焦点高亮）。
+    pub stack_title_containers: Vec<ContainerId>,
+    /// 当前布局中可见的容器 id（Split / Tabbed / Stacked；最大化时仅含可见子树）。
+    pub visible_containers: Vec<ContainerId>,
     /// Stacked 与嵌套 Tabbed 标题条中每个子项的可点击矩形：`(rect, 容器 id, 子项下标)`。
     pub stack_title_items: Vec<(Rect, ContainerId, usize)>,
     /// 认证失败占位页上 `p` / `R` 行的可点击矩形。
@@ -251,6 +260,8 @@ pub struct LockedModal {
 #[derive(Debug, Clone)]
 pub struct MasterPasswordModal {
     pub input: String,
+    /// 输入光标（按 Unicode 字符边界计，0..=字符数）。
+    pub cursor: usize,
     pub error: Option<String>,
     pub confirm: bool,
 }
@@ -308,6 +319,95 @@ fn mask_secret(secret: &str) -> String {
     } else {
         "*".repeat(secret.chars().count())
     }
+}
+
+/// 文本输入弹窗的可见光标标记。
+///
+/// 该标记只用于 UI 显示，不改变输入字符串本身；掩码模式下永远只显示 `*`，
+/// 不会把密码/口令的明文写入渲染缓冲。
+pub const INPUT_CURSOR_MARKER: &str = "▏";
+
+/// 文本输入的 Unicode 字符数（光标位置上限）。
+pub fn input_char_len(input: &str) -> usize {
+    input.chars().count()
+}
+
+/// 把光标钳制到输入字符串的字符边界内。
+pub fn clamp_input_cursor(input: &str, cursor: &mut usize) {
+    *cursor = (*cursor).min(input_char_len(input));
+}
+
+fn input_char_byte(input: &str, cursor: usize) -> usize {
+    input.char_indices().nth(cursor).map(|(i, _)| i).unwrap_or(input.len())
+}
+
+/// 在光标处插入一个字符并把光标后移。
+pub fn insert_input_char(input: &mut String, cursor: &mut usize, c: char) {
+    clamp_input_cursor(input, cursor);
+    let byte = input_char_byte(input, *cursor);
+    input.insert(byte, c);
+    *cursor += 1;
+}
+
+/// 删除光标前的一个字符并把光标前移（正确处理 UTF-8 多字节字符）。
+pub fn backspace_input(input: &mut String, cursor: &mut usize) {
+    clamp_input_cursor(input, cursor);
+    if *cursor == 0 {
+        return;
+    }
+    let prev = *cursor - 1;
+    let start = input.char_indices().nth(prev).map(|(i, _)| i).unwrap_or(0);
+    let end = input_char_byte(input, *cursor);
+    input.replace_range(start..end, "");
+    *cursor = prev;
+}
+
+/// 鼠标点击列 → 输入字符边界。
+///
+/// `masked=true` 时每个字符固定显示 1 列 `*`；普通文本时按 `unicode-width`
+/// 计算宽字符/组合字符的显示列，并把点击位置映射到最近的字符边界。
+pub fn input_cursor_for_column(input: &str, column: usize, masked: bool) -> usize {
+    let len = input_char_len(input);
+    if masked {
+        return column.min(len);
+    }
+    let mut used = 0usize;
+    for (idx, ch) in input.chars().enumerate() {
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width == 0 {
+            continue;
+        }
+        let boundary = used + width.div_ceil(2);
+        if column < boundary {
+            return idx;
+        }
+        used += width;
+    }
+    len
+}
+
+/// 渲染带可见光标的输入文本。
+///
+/// 掩码模式下每个输入字符都只显示为 `*`，光标标记插入在对应字符边界；
+/// 空输入也显示光标，便于确认焦点。
+pub fn render_input_with_cursor(input: &str, cursor: usize, masked: bool) -> String {
+    let len = input_char_len(input);
+    let cursor = cursor.min(len);
+    let mut out = String::new();
+    for (idx, ch) in input.chars().enumerate() {
+        if idx == cursor {
+            out.push_str(INPUT_CURSOR_MARKER);
+        }
+        if masked {
+            out.push('*');
+        } else {
+            out.push(ch);
+        }
+    }
+    if cursor == len {
+        out.push_str(INPUT_CURSOR_MARKER);
+    }
+    out
 }
 
 /// 导入配置对话框状态（R7：路径 + 导入密码，密码掩码）。
@@ -924,6 +1024,12 @@ pub fn setting_defs(category: usize) -> Vec<SettingDef> {
                 timing: "即时生效",
                 kind: bool_kind,
             },
+            SettingDef {
+                key: "modal_click_outside_closes",
+                label: "点击弹窗外关闭",
+                timing: "即时生效",
+                kind: bool_kind,
+            },
         ],
         _ => Vec::new(),
     }
@@ -1405,6 +1511,8 @@ pub struct TextInputModal {
     pub title: String,
     pub hint: String,
     pub input: String,
+    /// 输入光标（按 Unicode 字符边界计，0..=字符数）。
+    pub cursor: usize,
     pub target: TextTarget,
     pub error: Option<String>,
 }
@@ -1479,6 +1587,8 @@ pub struct HostKeyConfirmModal {
     pub actual: String,
     /// 展示名称（目标主机或跳板机名称）。
     pub label: String,
+    /// 滚轮/键盘可选的确认项：0 = 信任并重连，1 = 取消。
+    pub selected: usize,
     pub error: Option<String>,
 }
 
@@ -2336,6 +2446,8 @@ pub struct App {
     pub help_search_active: bool,
     /// 完整手册搜索词（仅内存，不持久化）。
     pub help_query: String,
+    /// 当前帮助搜索循环的命中序号（`None` 表示尚未定位）。
+    pub help_match_index: Option<usize>,
     /// 显式配置文件路径（由主程序或测试设置；为 `None` 时跳过自动保存）。
     pub config_path: Option<PathBuf>,
     /// 等待用户处理的凭据请求队列（一次只显示一个模态框）。
@@ -2376,6 +2488,10 @@ pub struct App {
     pub clipboard: Box<dyn ClipboardBackend>,
     /// 鼠标按下时的位置（终端区域内的单元格坐标），用于拖选。
     pub mouse_anchor: Option<(u16, u16)>,
+    /// 最近一次鼠标拖动事件的屏幕坐标（用于边缘自动滚动，可超出终端区域）。
+    pub mouse_drag_pos: Option<(u16, u16)>,
+    /// 最近一次鼠标拖动事件时间（用于 Up 丢失 / FocusLost 兜底）。
+    pub last_drag_activity: Option<Instant>,
     /// 当前会话有新输出（用于触发密码提示检测）。
     pub dirty: bool,
     /// 端口转发规则（forwards.toml）。
@@ -2428,6 +2544,8 @@ pub struct App {
     pub last_split_click: Option<(ContainerId, Instant)>,
     /// 最近单击的 Pane（双击判定）。
     pub last_pane_click: Option<(PaneId, Instant)>,
+    /// 最近单击的 Pane 与终端单元格（同格双击选词；占位页同格双击连接）。
+    pub last_terminal_click: Option<(PaneId, u16, u16, Instant)>,
 }
 
 impl App {
@@ -2566,6 +2684,7 @@ impl App {
             help_max_scroll: 0,
             help_search_active: false,
             help_query: String::new(),
+            help_match_index: None,
             config_path: None,
             credential_queue: VecDeque::new(),
             hostkey_queue: VecDeque::new(),
@@ -2586,6 +2705,8 @@ impl App {
             send_scrollback_to_remote,
             clipboard: Box::new(SystemClipboard::new()),
             mouse_anchor: None,
+            mouse_drag_pos: None,
+            last_drag_activity: None,
             dirty: false,
             forwards: ForwardsFile::default(),
             forwards_path: None,
@@ -2612,6 +2733,7 @@ impl App {
             split_drag: None,
             last_split_click: None,
             last_pane_click: None,
+            last_terminal_click: None,
         };
 
         app.rebuild_visible_hosts();
@@ -3111,6 +3233,25 @@ impl App {
     /// 窗口 Mod 层/命令 `n` 的统一派发。
     pub fn dispatch_window_intent(&mut self, intent: Intent) -> Vec<Action> {
         let mut actions = Vec::new();
+        // 最大化仅对当前可见叶子有效；失效目标直接清理。
+        if self.zoomed_pane.is_some() && self.visible_zoom_pane().is_none() {
+            self.zoomed_pane = None;
+            self.force_redraw = true;
+        }
+        // 最大化下方向键先退出缩放并保留当前焦点，避免意外移动或落到隐藏窗格。
+        if matches!(
+            intent,
+            Intent::WindowFocusLeft
+                | Intent::WindowFocusRight
+                | Intent::WindowFocusUp
+                | Intent::WindowFocusDown
+        ) && self.visible_zoom_pane().is_some()
+        {
+            self.zoomed_pane = None;
+            self.set_status("已退出最大化", StatusKind::Info);
+            self.force_redraw = true;
+            return actions;
+        }
         let dir = match intent {
             Intent::WindowFocusLeft => Some(Direction::Left),
             Intent::WindowFocusRight => Some(Direction::Right),
@@ -3255,6 +3396,7 @@ impl App {
                 let target = self.active_workspace_mut().focus_parent(pane);
                 match target {
                     Some(FocusTarget::Container(_)) => {
+                        self.focus = Focus::Terminal;
                         self.set_status("已聚焦父容器（再按 Mod+a 返回子窗格）", StatusKind::Info);
                     }
                     Some(FocusTarget::Pane(p)) => {
@@ -3463,6 +3605,11 @@ impl App {
 
     /// 将工作区焦点/活动 Tab 与 `active` 会话对齐（兼容外部直接修改 active 的调用方）。
     pub fn reconcile_active_session_focus(&mut self) {
+        // 最大化目标已不在当前工作区可见叶子中：自动清理失效 ZOOM 状态。
+        if self.zoomed_pane.is_some() && self.visible_zoom_pane().is_none() {
+            self.zoomed_pane = None;
+            self.force_redraw = true;
+        }
         let Some(sid) = self.active_session().map(|r| r.id) else {
             return;
         };
@@ -3614,6 +3761,11 @@ impl App {
         self.workspaces.active_workspace_mut()
     }
 
+    /// 当前工作区中实际可见的 ZOOM Pane；失效的 `zoomed_pane` 返回 `None`。
+    pub fn visible_zoom_pane(&self) -> Option<PaneId> {
+        self.zoomed_pane.filter(|pane| self.active_workspace().visible_leaf_ids().contains(pane))
+    }
+
     /// 按会话 id 查找绑定的 Pane（跨工作区）。
     pub fn pane_for_session(&self, session_id: SessionId) -> Option<PaneId> {
         self.workspaces
@@ -3644,7 +3796,7 @@ impl App {
         ws.focus = Some(FocusTarget::Pane(pane));
         self.focused_pane = Some(pane);
         self.focus = Focus::Terminal;
-        if changed_workspace {
+        if changed_workspace || self.zoomed_pane.is_some_and(|zoomed| zoomed != pane) {
             self.zoomed_pane = None;
         }
         let session_id = ws.panes.get(&pane).and_then(|p| p.session_id);
@@ -3924,6 +4076,12 @@ impl App {
             title: format!("重命名工作区 {id}"),
             hint: "输入新名称（留空清除名称）".to_string(),
             input: self.workspaces.workspace(id).and_then(|w| w.name.clone()).unwrap_or_default(),
+            cursor: self
+                .workspaces
+                .workspace(id)
+                .and_then(|w| w.name.as_ref())
+                .map(|name| name.chars().count())
+                .unwrap_or(0),
             target: TextTarget::RenameWorkspace { workspace: id },
             error: None,
         }));
@@ -4019,9 +4177,12 @@ impl App {
             self.resize_mode = false;
             self.split_drag = None;
             self.mouse_anchor = None;
+            self.mouse_drag_pos = None;
+            self.last_drag_activity = None;
             self.url_press = None;
             self.last_click = None;
             self.last_pane_click = None;
+            self.last_terminal_click = None;
             self.last_split_click = None;
             self.last_prompt = None;
             self.search.close();
@@ -4145,6 +4306,8 @@ impl App {
         }
         self.active = Some(idx);
         self.mouse_anchor = None;
+        self.mouse_drag_pos = None;
+        self.last_drag_activity = None;
         self.url_press = None;
         self.last_prompt = None;
         self.dirty = false;
@@ -4314,6 +4477,8 @@ impl App {
         if was_active {
             self.sftp_visible = false;
             self.mouse_anchor = None;
+            self.mouse_drag_pos = None;
+            self.last_drag_activity = None;
             self.last_prompt = None;
             self.search.close();
             self.ensure_focus_visible();
@@ -5447,6 +5612,7 @@ impl App {
             "host_sort" => g.host_sort.clone(),
             "download_dir" => g.download_dir.clone(),
             "show_hidden_files" => g.show_hidden_files.to_string(),
+            "modal_click_outside_closes" => g.modal_click_outside_closes.to_string(),
             _ => String::new(),
         }
     }
@@ -5577,6 +5743,10 @@ impl App {
                     rt.show_hidden = v;
                 }
             }
+            "modal_click_outside_closes" => {
+                self.config.general.modal_click_outside_closes =
+                    parse_bool_setting(value, "modal_click_outside_closes")?
+            }
             _ => return Err(format!("未知设置项：{key}")),
         }
         Ok(())
@@ -5670,6 +5840,7 @@ impl App {
                 "host_sort" => defaults.host_sort.clone(),
                 "download_dir" => defaults.download_dir.clone(),
                 "show_hidden_files" => defaults.show_hidden_files.to_string(),
+                "modal_click_outside_closes" => defaults.modal_click_outside_closes.to_string(),
                 _ => String::new(),
             };
             self.apply_setting_to_config(def.key, &default_raw)?;
@@ -7809,6 +7980,8 @@ impl App {
         self.focus = Focus::Sidebar;
         self.last_click = None;
         self.mouse_anchor = None;
+        self.mouse_drag_pos = None;
+        self.last_drag_activity = None;
         self.open_context_menu(MenuKind::HostContext, col, row);
     }
 
@@ -7819,6 +7992,8 @@ impl App {
         }
         self.focus = Focus::Sftp;
         self.mouse_anchor = None;
+        self.mouse_drag_pos = None;
+        self.last_drag_activity = None;
         self.open_context_menu(MenuKind::SftpContext, col, row);
     }
 
@@ -7845,6 +8020,11 @@ impl App {
                     actions.push(Action::SendInput { session: rec.id, bytes });
                 }
                 actions
+            }
+            Event::FocusLost => {
+                // 终端失焦通常收不到鼠标 Up：立即结束拖动，保留已选的文本；分割拖动恢复原比例。
+                let _ = self.finish_interrupted_drag(false);
+                Vec::new()
             }
             _ => Vec::new(),
         }
@@ -7914,9 +8094,23 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                // 终端区域中键粘贴（模态/菜单已在上方拦截，不会穿透）。
+                let pos = Position::new(m.column, m.row);
+                if self.layout.terminal.contains(pos) {
+                    if let Some(pane) = self.hit_test_pane(m.column, m.row) {
+                        self.focus_pane(pane, false);
+                    }
+                    self.focus = Focus::Terminal;
+                    self.deactivate_filter_input();
+                    actions.push(Action::PastePrimary);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 // 终端区域：点击定位、拖动选择文本。
                 self.mouse_anchor = None;
+                self.mouse_drag_pos = None;
+                self.last_drag_activity = None;
                 if let Some(kind) = self.hit_test_menu_bar(m.column, m.row) {
                     // 点击顶部菜单条：打开下拉菜单。
                     self.open_bar_menu(kind);
@@ -8010,6 +8204,8 @@ impl App {
                                 origin: if orient == Orient::Horizontal { m.column } else { m.row },
                                 original_ratio: *ratio,
                             });
+                            self.mouse_drag_pos = Some((m.column, m.row));
+                            self.last_drag_activity = Some(now);
                         }
                     }
                     return actions;
@@ -8033,14 +8229,9 @@ impl App {
                     }
                     return actions;
                 }
-                // 点击终端 Pane：只切换焦点，不改变 Command/Terminal 模式。
+                // 点击终端 Pane：只切换焦点，不改变 Command/Terminal 模式；
+                // 同格双击在占位页触发连接，在已连接会话中选中所在词。
                 if let Some(pane) = self.hit_test_pane(m.column, m.row) {
-                    let double = matches!(
-                        self.last_pane_click,
-                        Some((prev, prev_at))
-                            if prev == pane && now.duration_since(prev_at) <= self.double_click_window
-                    );
-                    self.last_pane_click = if double { None } else { Some((pane, now)) };
                     let before = self.active_session().map(|r| r.id);
                     self.focus_pane(pane, false);
                     if self.sftp_visible
@@ -8049,17 +8240,44 @@ impl App {
                     {
                         actions.push(Action::ReloadSftpForActive);
                     }
+                    let cell = self.terminal_cell(&m);
+                    let double = cell.is_some_and(|(col, row)| {
+                        matches!(
+                            self.last_terminal_click,
+                            Some((prev, c, r, at))
+                                if prev == pane
+                                    && c == col
+                                    && r == row
+                                    && now.duration_since(at) <= self.double_click_window
+                        )
+                    });
+                    self.last_pane_click = if double { None } else { Some((pane, now)) };
+                    self.last_terminal_click =
+                        if double { None } else { cell.map(|(col, row)| (pane, col, row, now)) };
                     if double {
                         let pane_rec = self.active_workspace().panes.get(&pane).cloned();
                         if let Some(p) = pane_rec {
                             if p.session_id.is_none() {
+                                self.mouse_anchor = None;
+                                self.mouse_drag_pos = None;
+                                self.last_drag_activity = None;
                                 actions.extend(self.connect_placeholder_pane(pane));
                                 return actions;
                             }
                         }
-                    }
-                    if self.mode != Mode::Terminal || self.focus == Focus::Terminal {
-                        self.mouse_anchor = self.terminal_cell(&m);
+                        // 已在连接会话中：优先双击选词（不触发占位页连接）。
+                        if let Some((col, row)) = cell {
+                            if let Some(rec) =
+                                self.active_session_mut().filter(|rec| rec.state == SessionState::Connected)
+                            {
+                                rec.term.select_word_at(col, row);
+                            }
+                        }
+                        self.mouse_anchor = None;
+                        self.mouse_drag_pos = None;
+                        self.last_drag_activity = None;
+                        self.force_redraw = true;
+                        return actions;
                     }
                 }
                 // Ctrl+左键等价于右键（外层终端截走右键时的替代入口）。
@@ -8101,6 +8319,10 @@ impl App {
                     self.deactivate_filter_input();
                     // 单击清空旧选区，拖动时再建立新选区。
                     self.mouse_anchor = self.terminal_cell(&m);
+                    if self.mouse_anchor.is_some() {
+                        self.mouse_drag_pos = Some((m.column, m.row));
+                        self.last_drag_activity = Some(now);
+                    }
                     if let Some(s) = self.active_session_mut() {
                         s.term.clear_selection();
                     }
@@ -8126,17 +8348,27 @@ impl App {
                     let delta = (now_pos as i32 - drag.origin as i32) as f32 / total;
                     let ratio = crate::workspace::normalize_ratio(drag.original_ratio + delta);
                     self.active_workspace_mut().set_ratio(drag.container, ratio);
+                    self.mouse_drag_pos = Some((m.column, m.row));
+                    self.last_drag_activity = Some(now);
                     self.force_redraw = true;
                     return actions;
                 }
                 if let Some(p) = self.url_press.as_mut() {
                     p.dragged = true;
                 }
-                // 拖动选择：从按下位置拖到当前位置。
-                let Some((col, row)) = self.terminal_cell(&m) else {
+                if self.mouse_anchor.is_none() {
+                    return actions;
+                }
+                // 拖动选择：从按下位置拖到当前位置（上下越界钳制到边缘，tick 自动滚屏）。
+                let Some((col, row)) = self.terminal_drag_cell(&m) else {
+                    // 横向拖出终端区域时停止自动滚动，但保留已建立的选区。
+                    self.mouse_drag_pos = None;
                     return actions;
                 };
                 let anchor = self.mouse_anchor.unwrap_or((col, row));
+                self.mouse_anchor = Some(anchor);
+                self.mouse_drag_pos = Some((m.column, m.row));
+                self.last_drag_activity = Some(now);
                 if let Some(s) = self.active_session_mut() {
                     s.term.start_selection(anchor.0, anchor.1);
                     s.term.update_selection(col, row);
@@ -8145,10 +8377,14 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.split_drag.take().is_some() {
+                    self.mouse_drag_pos = None;
+                    self.last_drag_activity = None;
                     self.force_redraw = true;
                     return actions;
                 }
                 self.mouse_anchor = None;
+                self.mouse_drag_pos = None;
+                self.last_drag_activity = None;
                 if let Some(s) = self.active_session_mut() {
                     s.term.end_selection();
                 }
@@ -8275,7 +8511,10 @@ impl App {
         }
     }
 
-    /// 弹窗列表 / 帮助的滚轮滚动：移动选中项或滚动帮助内容。
+    /// 弹窗列表 / 表单字段 / 帮助的滚轮处理。
+    ///
+    /// 列表移动 `selected`，表单移动当前 `field`；Help/QuickHelp 按行滚动，
+    /// 其余无列表/无可滚内容的弹窗返回 `false`（事件仍已被模态框吞掉）。
     fn apply_modal_wheel(&mut self, direction: WheelDirection, steps: u32) -> bool {
         let delta = match direction {
             WheelDirection::Up => -(steps as isize),
@@ -8283,53 +8522,97 @@ impl App {
         };
         let move_sel = |selected: &mut usize, len: usize, delta: isize| -> bool {
             if len == 0 {
-                *selected = 0;
                 return false;
             }
-            let cur = (*selected).min(len - 1) as isize;
-            let next = (cur + delta).clamp(0, len as isize - 1) as usize;
-            if next != *selected {
+            let cur = (*selected).min(len - 1);
+            let next = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
+            if next != cur || *selected != cur {
                 *selected = next;
                 true
             } else {
                 false
             }
         };
-        if matches!(self.modal, Some(Modal::HostPicker(_))) {
-            let Some(Modal::HostPicker(mut p)) = self.modal.take() else { unreachable!() };
-            let before = p.selected;
-            self.host_picker_move_selection(&mut p, delta);
-            let moved = p.selected != before;
-            self.modal = Some(Modal::HostPicker(p));
-            return moved;
-        }
-        match self.modal.as_mut() {
-            Some(Modal::Credentials(c)) => move_sel(&mut c.selected, c.items.len(), delta),
-            Some(Modal::CredentialManager(m)) => move_sel(&mut m.selected, m.entries.len(), delta),
-            Some(Modal::CredentialChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
-            Some(Modal::CredentialPair(p)) => move_sel(&mut p.selected, p.items.len(), delta),
-            Some(Modal::CredentialEditChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
-            Some(Modal::LoginCredentialChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
-            Some(Modal::JumpChooser(c)) => move_sel(&mut c.selected, c.items.len(), delta),
-            Some(Modal::PortForward(m)) => move_sel(&mut m.selected, self.forwards.rules.len(), delta),
-            Some(Modal::ForwardHostChooser(c)) => move_sel(&mut c.selected, self.hosts.len(), delta),
-            Some(Modal::UrlChooser(c)) => move_sel(&mut c.selected, c.urls.len(), delta),
-            Some(Modal::LocalBrowser(lb)) => {
-                let visible = lb.filtered_indices();
-                if visible.is_empty() {
-                    return false;
-                }
-                let cur_pos = visible.iter().position(|&i| i == lb.selected).unwrap_or(0) as isize;
-                let next_pos = (cur_pos + delta).clamp(0, visible.len() as isize - 1) as usize;
-                let next = visible[next_pos];
-                if next != lb.selected {
-                    lb.selected = next;
-                    true
-                } else {
+        let move_field = |field: &mut usize, len: usize, delta: isize| -> bool {
+            if len == 0 {
+                return false;
+            }
+            let cur = (*field).min(len - 1);
+            let next = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
+            if next != cur || *field != cur {
+                *field = next;
+                true
+            } else {
+                false
+            }
+        };
+
+        let Some(mut modal) = self.modal.take() else { return false };
+        let moved = match &mut modal {
+            Modal::HostPicker(p) => {
+                let before = p.selected;
+                self.host_picker_move_selection(p, delta);
+                p.selected != before
+            }
+            Modal::Credentials(c) => move_sel(&mut c.selected, c.items.len(), delta),
+            Modal::LoginCredentialChooser(c) => move_sel(&mut c.selected, c.items.len(), delta),
+            Modal::AuthRecovery(m) => {
+                let len = m.options().len();
+                move_sel(&mut m.selected, len, delta)
+            }
+            Modal::HostEditor(h) => move_field(&mut h.field, HOST_FIELDS.len(), delta),
+            Modal::CredentialManager(m) => move_sel(&mut m.selected, m.entries.len(), delta),
+            Modal::CredentialEditor(e) => {
+                let len = e.field_count();
+                move_field(&mut e.field, len, delta)
+            }
+            Modal::CredentialChooser(c) => move_sel(&mut c.selected, c.items.len(), delta),
+            Modal::CredentialEditChooser(c) => move_sel(&mut c.selected, c.items.len(), delta),
+            Modal::CredentialPair(p) => move_sel(&mut p.selected, p.items.len(), delta),
+            Modal::GroupManager(m) => {
+                let len = self.group_rows().len();
+                move_sel(&mut m.selected, len, delta)
+            }
+            Modal::GroupNameEditor(e) => move_field(&mut e.field, 2, delta),
+            Modal::GroupChooser(c) => move_sel(&mut c.selected, c.items.len(), delta),
+            Modal::GroupAssign(a) => move_sel(&mut a.selected, a.checked.len(), delta),
+            Modal::ColorPicker(p) => move_sel(&mut p.selected, p.items.len(), delta),
+            Modal::Settings(s) => {
+                if s.editing {
                     false
+                } else {
+                    move_sel(&mut s.selected, setting_defs(s.category).len(), delta)
                 }
             }
-            Some(Modal::Help) => {
+            Modal::JumpChooser(c) => move_sel(&mut c.selected, c.items.len(), delta),
+            Modal::ProxyAuth(p) => move_field(&mut p.field, 2, delta),
+            Modal::PortForward(m) => move_sel(&mut m.selected, self.forwards.rules.len(), delta),
+            Modal::PortForwardEditor(e) => move_field(&mut e.field, FORWARD_FIELDS.len(), delta),
+            Modal::ForwardHostChooser(c) => move_sel(&mut c.selected, self.hosts.len(), delta),
+            Modal::LocalBrowser(lb) => {
+                let visible = lb.filtered_indices();
+                if visible.is_empty() {
+                    false
+                } else {
+                    let cur_pos = visible.iter().position(|&i| i == lb.selected).unwrap_or(0) as isize;
+                    let next_pos = (cur_pos + delta).clamp(0, visible.len() as isize - 1) as usize;
+                    let next = visible[next_pos];
+                    if next != lb.selected {
+                        lb.selected = next;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            Modal::UrlChooser(c) => move_sel(&mut c.selected, c.urls.len(), delta),
+            Modal::Snippets(m) => move_sel(&mut m.selected, self.config.snippets.len(), delta),
+            Modal::SnippetEditor(e) => move_field(&mut e.field, SNIPPET_FIELDS.len(), delta),
+            Modal::HostKeyConfirm(m) => move_sel(&mut m.selected, 2, delta),
+            Modal::ChangeMasterPassword(m) => move_field(&mut m.field, 3, delta),
+            Modal::ExportConfig(m) => move_field(&mut m.field, 3, delta),
+            Modal::ImportConfig(m) => move_field(&mut m.field, 2, delta),
+            Modal::Help | Modal::QuickHelp => {
                 let before = self.help_scroll;
                 let max = self.help_max_scroll;
                 if delta < 0 {
@@ -8339,8 +8622,16 @@ impl App {
                 }
                 self.help_scroll != before
             }
-            _ => false,
-        }
+            Modal::MasterPassword(_)
+            | Modal::PlaintextVerify(_)
+            | Modal::Confirm(_)
+            | Modal::TextInput(_)
+            | Modal::OverwriteConfirm(_)
+            | Modal::Locked(_)
+            | Modal::Message { .. } => false,
+        };
+        self.modal = Some(modal);
+        moved
     }
 
     // ---- R12 响铃 --------------------------------------------------------
@@ -8417,30 +8708,87 @@ impl App {
         Vec::new()
     }
 
-    /// 模态框打开时的鼠标处理（只响应左键按下）。
+    /// 点击模态框外是否应忽略（必须输入秘密/确认密钥或正在受保护编辑的弹窗）。
+    ///
+    /// `Confirm` 不在此列：点外按 Esc 语义取消，不执行破坏性动作。
+    fn modal_outside_close_ignored(&self) -> bool {
+        match &self.modal {
+            Some(
+                Modal::MasterPassword(_)
+                | Modal::Locked(_)
+                | Modal::PlaintextVerify(_)
+                | Modal::HostKeyConfirm(_)
+                | Modal::ChangeMasterPassword(_)
+                | Modal::ExportConfig(_)
+                | Modal::ImportConfig(_)
+                | Modal::ProxyAuth(_)
+                | Modal::CredentialEditor(_)
+                | Modal::HostEditor(_)
+                | Modal::PortForwardEditor(_)
+                | Modal::SnippetEditor(_)
+                | Modal::GroupNameEditor(_),
+            ) => true,
+            Some(Modal::TextInput(t)) => matches!(
+                t.target,
+                TextTarget::ManualPassword { .. }
+                    | TextTarget::PreConnectSecret { .. }
+                    | TextTarget::AuthFailureSecret { .. }
+                    | TextTarget::SetHostKeyPassphrase { .. }
+            ),
+            _ => false,
+        }
+    }
+
+    /// 模态框打开时的鼠标处理。
+    ///
+    /// * 左键：按钮/行执行对应点击语义；点击模态框外默认不穿透也不关闭，
+    ///   `modal_click_outside_closes=true` 时按 Esc 语义关闭/取消；
+    /// * 右键：在模态框矩形内严格复用该弹窗的 Esc 语义（永不执行确认）。
     fn handle_modal_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
         if !matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.url_press = None;
         }
         let mut actions = Vec::new();
-        if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-            return actions;
-        }
         let pos = Position::new(m.column, m.row);
         let Some(ml) = self.layout.modal.clone() else {
             return actions;
         };
-        let button = ml.buttons.iter().find(|(r, _)| r.contains(pos)).map(|(_, b)| *b);
-        let row = ml.rows.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| *i);
+        let esc = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Right)) {
+            if ml.rect.contains(pos) {
+                return self.handle_modal_key(esc());
+            }
+            return actions;
+        }
+        if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return actions;
+        }
+
+        let button_hit = ml.buttons.iter().find(|(r, _)| r.contains(pos)).copied();
+        let row_hit = ml.rows.iter().find(|(r, _)| r.contains(pos)).copied();
+        let button = button_hit.map(|(_, b)| b);
+        let row = row_hit.map(|(_, i)| i);
         if button.is_none() && row.is_none() {
-            // 点击模态框外或空白处：不穿透到底层界面。
+            // 空白或模态框外：不穿透到底层界面。开启“点外关闭”时按 Esc 语义，
+            // 但必须输入秘密/确认密钥的弹窗与自带文本编辑态的弹窗按策略保留。
+            if !ml.rect.contains(pos)
+                && self.config.general.modal_click_outside_closes
+                && !self.modal_outside_close_ignored()
+            {
+                return self.handle_modal_key(esc());
+            }
             return actions;
         }
         let Some(modal) = self.modal.take() else {
             return actions;
         };
         match modal {
-            Modal::MasterPassword(m) => {
+            Modal::MasterPassword(mut m) => {
+                if let Some((rect, 0)) = row_hit {
+                    let column = pos.x.saturating_sub(rect.x) as usize;
+                    m.cursor = input_cursor_for_column(&m.input, column, true);
+                }
                 self.modal = Some(Modal::MasterPassword(m));
             }
             Modal::Confirm(c) => match button {
@@ -8745,16 +9093,36 @@ impl App {
                     }
                 } else if let Some(idx) = row {
                     if idx >= 1000 {
-                        s.category = idx - 1000;
+                        let category = (idx - 1000).min(SETTING_CATEGORIES.len() - 1);
+                        s.category = category;
                         s.selected = 0;
                         s.editing = false;
+                        s.input.clear();
                         s.error = None;
+                        self.modal = Some(Modal::Settings(s));
                     } else if idx < setting_defs(s.category).len() {
-                        s.selected = idx;
-                        s.editing = false;
-                        s.error = None;
+                        if s.editing {
+                            // 编辑中点到当前行：按 Enter 语义提交；点到另一行：先提交当前编辑，
+                            // 成功后选中目标行，失败则保留编辑与错误信息。
+                            let next_selected = idx;
+                            let mut next = self.activate_setting_item(s);
+                            if !next.editing && next_selected != next.selected {
+                                next.selected = next_selected;
+                            }
+                            self.modal = Some(Modal::Settings(next));
+                        } else if idx != s.selected {
+                            // 第一次点击未选中行只选中；再次点击已选中行才激活。
+                            s.selected = idx;
+                            s.error = None;
+                            self.modal = Some(Modal::Settings(s));
+                        } else {
+                            // 点击已选中行：与 Enter 相同的切换/循环/进入编辑语义。
+                            let next = self.activate_setting_item(s);
+                            self.modal = Some(Modal::Settings(next));
+                        }
+                    } else {
+                        self.modal = Some(Modal::Settings(s));
                     }
-                    self.modal = Some(Modal::Settings(s));
                 } else {
                     self.modal = Some(Modal::Settings(s));
                 }
@@ -9267,7 +9635,7 @@ impl App {
                     self.modal = Some(Modal::LocalBrowser(lb));
                 }
             }
-            Modal::TextInput(t) => match button {
+            Modal::TextInput(mut t) => match button {
                 Some(ModalButton::Confirm) => {
                     actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
                 }
@@ -9276,6 +9644,17 @@ impl App {
                     self.modal = Some(Modal::TextInput(t));
                 }
                 None => {
+                    if let Some((rect, 0)) = row_hit {
+                        let secret = matches!(
+                            t.target,
+                            TextTarget::ManualPassword { .. }
+                                | TextTarget::PreConnectSecret { .. }
+                                | TextTarget::AuthFailureSecret { .. }
+                                | TextTarget::SetHostKeyPassphrase { .. }
+                        );
+                        let column = m.column.saturating_sub(rect.x) as usize;
+                        t.cursor = input_cursor_for_column(&t.input, column, secret);
+                    }
                     self.modal = Some(Modal::TextInput(t));
                 }
             },
@@ -9492,8 +9871,8 @@ impl App {
         actions
     }
 
-    /// 鼠标坐标 → 终端区域内的单元格坐标。
-    fn terminal_cell(&self, m: &MouseEvent) -> Option<(u16, u16)> {
+    /// 当前聚焦终端内容区域（多 Pane 时去掉边框；最大化/单 Pane 为整个 Pane）。
+    fn terminal_content_rect(&self) -> Option<Rect> {
         let area = if self.layout.pane_rects.len() > 1 {
             let rect = self
                 .focused_pane
@@ -9508,9 +9887,12 @@ impl App {
         } else {
             self.layout.terminal
         };
-        if area.width == 0 || area.height == 0 {
-            return None;
-        }
+        (area.width > 0 && area.height > 0).then_some(area)
+    }
+
+    /// 鼠标坐标 → 终端区域内的单元格坐标。
+    fn terminal_cell(&self, m: &MouseEvent) -> Option<(u16, u16)> {
+        let area = self.terminal_content_rect()?;
         if m.column < area.x || m.row < area.y {
             return None;
         }
@@ -9520,6 +9902,132 @@ impl App {
             return None;
         }
         Some((col, row))
+    }
+
+    /// 拖拽时把屏幕坐标映射到终端内容区域的边缘单元格（垂直越界时钳制首/末行）。
+    fn terminal_drag_cell(&self, m: &MouseEvent) -> Option<(u16, u16)> {
+        let area = self.terminal_content_rect()?;
+        if m.column < area.x || m.column >= area.x.saturating_add(area.width) {
+            return None;
+        }
+        let col = (m.column - area.x).min(area.width.saturating_sub(1));
+        let row = if m.row < area.y {
+            0
+        } else if m.row >= area.y.saturating_add(area.height) {
+            area.height.saturating_sub(1)
+        } else {
+            m.row - area.y
+        };
+        Some((col, row))
+    }
+
+    /// 拖拽位置在终端上/下边缘之外时返回滚动方向（正=向历史滚动，负=向最新滚动）。
+    fn terminal_autoscroll_direction(&self, pos: Option<(u16, u16)>) -> i32 {
+        let Some((column, row)) = pos else { return 0 };
+        let Some(area) = self.terminal_content_rect() else { return 0 };
+        if column < area.x || column >= area.x.saturating_add(area.width) {
+            return 0;
+        }
+        if row < area.y {
+            1
+        } else if row >= area.y.saturating_add(area.height) {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// `Esc` 取消拖选/分割拖动；返回 `true` 表示该键已被消费。
+    fn cancel_active_drag_with_esc(&mut self) -> bool {
+        if let Some(drag) = self.split_drag.take() {
+            self.active_workspace_mut().set_ratio(drag.container, drag.original_ratio);
+            self.mouse_anchor = None;
+            self.mouse_drag_pos = None;
+            self.last_drag_activity = None;
+            self.force_redraw = true;
+            self.set_status("已取消调整大小", StatusKind::Info);
+            return true;
+        }
+        if self.mouse_anchor.take().is_some() {
+            if let Some(session) = self.active_session_mut() {
+                session.term.clear_selection();
+            }
+            self.mouse_drag_pos = None;
+            self.last_drag_activity = None;
+            self.force_redraw = true;
+            self.set_status("已取消拖选", StatusKind::Info);
+            return true;
+        }
+        false
+    }
+
+    /// 结束被中断（Up 丢失 / FocusLost）的拖动。
+    ///
+    /// 分割拖动统一恢复拖动前比例（与 Esc 取消一致）；拖选保留已选文本。
+    fn finish_interrupted_drag(&mut self, clear_selection: bool) -> bool {
+        let mut changed = false;
+        if let Some(drag) = self.split_drag.take() {
+            self.active_workspace_mut().set_ratio(drag.container, drag.original_ratio);
+            changed = true;
+        }
+        if self.mouse_anchor.take().is_some() {
+            if let Some(session) = self.active_session_mut() {
+                if clear_selection {
+                    session.term.clear_selection();
+                } else {
+                    session.term.end_selection();
+                }
+            }
+            changed = true;
+        }
+        self.mouse_drag_pos = None;
+        self.last_drag_activity = None;
+        if changed {
+            self.force_redraw = true;
+        }
+        changed
+    }
+
+    /// 主循环每 tick 调用：拖选越界时自动滚动，并处理鼠标 Up 丢失兜底。
+    ///
+    /// 返回 `true` 表示滚动或收尾导致界面状态变化（已设置 `force_redraw`）。
+    pub fn poll_drag_autoscroll(&mut self, now: Instant) -> bool {
+        if self.split_drag.is_none() && self.mouse_anchor.is_none() {
+            self.mouse_drag_pos = None;
+            self.last_drag_activity = None;
+            return false;
+        }
+        if self
+            .last_drag_activity
+            .is_some_and(|at| now.saturating_duration_since(at) >= MOUSE_DRAG_FALLBACK_TIMEOUT)
+        {
+            let changed = self.finish_interrupted_drag(false);
+            if changed {
+                self.set_status("鼠标拖动超时，已自动结束", StatusKind::Info);
+            }
+            return changed;
+        }
+        // 分割线拖动不做选区自动滚屏。
+        if self.split_drag.is_some() {
+            return false;
+        }
+        let direction = self.terminal_autoscroll_direction(self.mouse_drag_pos);
+        if direction == 0 {
+            return false;
+        }
+        let Some(area) = self.terminal_content_rect() else { return false };
+        let Some(anchor) = self.mouse_anchor else { return false };
+        let Some((mouse_col, _)) = self.mouse_drag_pos else { return false };
+        let col = (mouse_col - area.x).min(area.width.saturating_sub(1));
+        let row = if direction > 0 { 0 } else { area.height.saturating_sub(1) };
+        let Some(session) = self.active_session_mut() else { return false };
+        if session.term.selection_range().is_none() {
+            session.term.start_selection(anchor.0, anchor.1);
+        }
+        session.term.scroll_display(direction * DRAG_AUTOSCROLL_LINES);
+        session.term.update_selection(col, row);
+        self.force_redraw = true;
+        true
     }
 
     /// 处理按键。
@@ -9535,6 +10043,11 @@ impl App {
         }
         if self.menu.is_some() {
             return self.handle_menu_key(key);
+        }
+
+        // 拖选 / 分割拖动中的 Esc：取消当前拖动并消费（不退终端模式、不发远端）。
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.cancel_active_drag_with_esc() {
+            return Vec::new();
         }
 
         // 优先级 1：复制 / 粘贴（Ctrl+Shift+C/V、Command+C/V）；高于窗口 Mod 层。
@@ -10259,6 +10772,8 @@ impl App {
         self.search.open();
         self.deactivate_filter_input();
         self.mouse_anchor = None;
+        self.mouse_drag_pos = None;
+        self.last_drag_activity = None;
         self.force_redraw = true;
     }
 
@@ -10508,6 +11023,53 @@ impl App {
         Ok(Some((rec.id, bytes)))
     }
 
+    /// 读取主选区（Linux）或回退剪贴板并生成远端字节；中键粘贴复用 bracketed paste 流程。
+    pub fn paste_from_primary(&mut self) -> Result<Option<(SessionId, Vec<u8>)>, String> {
+        let text = self.clipboard.paste_primary().map_err(|e| e.to_string())?;
+        if text.is_empty() {
+            return Err("剪贴板是空的".to_string());
+        }
+        let Some(rec) = self.active_session().filter(|r| r.is_connected()) else {
+            return Err("没有活动的会话".to_string());
+        };
+        let mode = rec.term.mode();
+        let bytes = crate::keys::encode_paste_for_mode(&text, &mode);
+        Ok(Some((rec.id, bytes)))
+    }
+
+    /// 在完整帮助中循环定位搜索匹配（回绕）；无匹配时仅提示且不移动滚动位置。
+    pub fn help_cycle_match(&mut self, backward: bool) -> bool {
+        let query = self.help_query.trim().to_lowercase();
+        if query.is_empty() {
+            self.set_status("请输入帮助搜索词", StatusKind::Info);
+            return false;
+        }
+        let lines = keymap::help_lines(self, 106);
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.text.to_lowercase().contains(&query))
+            .map(|(i, _)| i)
+            .collect();
+        if hits.is_empty() {
+            self.help_match_index = None;
+            self.set_status(format!("帮助中未找到 “{}”", self.help_query.trim()), StatusKind::Info);
+            return false;
+        }
+        let count = hits.len();
+        let next = match self.help_match_index.filter(|idx| *idx < count) {
+            Some(idx) if backward => (idx + count - 1) % count,
+            Some(idx) => (idx + 1) % count,
+            None if backward => count - 1,
+            None => 0,
+        };
+        self.help_match_index = Some(next);
+        self.help_scroll = hits[next].min(self.help_max_scroll);
+        self.set_status(format!("匹配 {}/{}", next + 1, count), StatusKind::Info);
+        self.force_redraw = true;
+        true
+    }
+
     /// 模态框按键处理。
     fn handle_modal_key(&mut self, key: KeyEvent) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -10515,31 +11077,58 @@ impl App {
             return actions;
         };
         match modal {
-            Modal::MasterPassword(mut m) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    if m.confirm {
-                        actions
-                            .push(Action::SubmitMasterPassword { password: m.input.clone(), confirm: true });
-                    } else {
-                        m.confirm = true;
-                        m.input.clear();
-                        m.error = None;
+            Modal::MasterPassword(mut m) => {
+                clamp_input_cursor(&m.input, &mut m.cursor);
+                match key.code {
+                    // 主密码是必须输入的秘密：Esc 被忽略并保留已输入内容/光标。
+                    KeyCode::Esc => {
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    KeyCode::Enter => {
+                        if m.confirm {
+                            actions.push(Action::SubmitMasterPassword {
+                                password: m.input.clone(),
+                                confirm: true,
+                            });
+                        } else {
+                            m.confirm = true;
+                            m.input.clear();
+                            m.cursor = 0;
+                            m.error = None;
+                            self.modal = Some(Modal::MasterPassword(m));
+                        }
+                    }
+                    KeyCode::Left => {
+                        m.cursor = m.cursor.saturating_sub(1);
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    KeyCode::Right => {
+                        if m.cursor < input_char_len(&m.input) {
+                            m.cursor += 1;
+                        }
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    KeyCode::Home => {
+                        m.cursor = 0;
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    KeyCode::End => {
+                        m.cursor = input_char_len(&m.input);
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    KeyCode::Backspace => {
+                        backspace_input(&mut m.input, &mut m.cursor);
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    KeyCode::Char(c) => {
+                        insert_input_char(&mut m.input, &mut m.cursor, c);
+                        self.modal = Some(Modal::MasterPassword(m));
+                    }
+                    _ => {
                         self.modal = Some(Modal::MasterPassword(m));
                     }
                 }
-                KeyCode::Backspace => {
-                    m.input.pop();
-                    self.modal = Some(Modal::MasterPassword(m));
-                }
-                KeyCode::Char(c) => {
-                    m.input.push(c);
-                    self.modal = Some(Modal::MasterPassword(m));
-                }
-                _ => {
-                    self.modal = Some(Modal::MasterPassword(m));
-                }
-            },
+            }
             Modal::Credentials(mut c) => match key.code {
                 KeyCode::Esc => {
                     actions.push(Action::CancelCredential { target: c.target });
@@ -11875,32 +12464,54 @@ impl App {
                     self.modal = Some(Modal::Confirm(c));
                 }
             },
-            Modal::TextInput(mut t) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    let must_nonempty = matches!(
-                        t.target,
-                        TextTarget::PreConnectSecret { .. } | TextTarget::AuthFailureSecret { .. }
-                    );
-                    if must_nonempty && t.input.trim().is_empty() {
-                        t.error = Some("请输入密码/口令".to_string());
+            Modal::TextInput(mut t) => {
+                clamp_input_cursor(&t.input, &mut t.cursor);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        let must_nonempty = matches!(
+                            t.target,
+                            TextTarget::PreConnectSecret { .. } | TextTarget::AuthFailureSecret { .. }
+                        );
+                        if must_nonempty && t.input.trim().is_empty() {
+                            t.error = Some("请输入密码/口令".to_string());
+                            self.modal = Some(Modal::TextInput(t));
+                        } else {
+                            actions
+                                .push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
+                        }
+                    }
+                    KeyCode::Left => {
+                        t.cursor = t.cursor.saturating_sub(1);
                         self.modal = Some(Modal::TextInput(t));
-                    } else {
-                        actions.push(Action::SubmitTextInput { input: t.input.clone(), target: t.target });
+                    }
+                    KeyCode::Right => {
+                        if t.cursor < input_char_len(&t.input) {
+                            t.cursor += 1;
+                        }
+                        self.modal = Some(Modal::TextInput(t));
+                    }
+                    KeyCode::Home => {
+                        t.cursor = 0;
+                        self.modal = Some(Modal::TextInput(t));
+                    }
+                    KeyCode::End => {
+                        t.cursor = input_char_len(&t.input);
+                        self.modal = Some(Modal::TextInput(t));
+                    }
+                    KeyCode::Backspace => {
+                        backspace_input(&mut t.input, &mut t.cursor);
+                        self.modal = Some(Modal::TextInput(t));
+                    }
+                    KeyCode::Char(c) => {
+                        insert_input_char(&mut t.input, &mut t.cursor, c);
+                        self.modal = Some(Modal::TextInput(t));
+                    }
+                    _ => {
+                        self.modal = Some(Modal::TextInput(t));
                     }
                 }
-                KeyCode::Backspace => {
-                    t.input.pop();
-                    self.modal = Some(Modal::TextInput(t));
-                }
-                KeyCode::Char(c) => {
-                    t.input.push(c);
-                    self.modal = Some(Modal::TextInput(t));
-                }
-                _ => {
-                    self.modal = Some(Modal::TextInput(t));
-                }
-            },
+            }
             Modal::UrlChooser(mut c) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -12104,6 +12715,15 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.decline_host_key_mismatch(&m);
                 }
+                KeyCode::Up | KeyCode::Left => {
+                    m.selected = 0;
+                    self.modal = Some(Modal::HostKeyConfirm(m));
+                }
+                KeyCode::Down | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    m.selected = 1;
+                    self.modal = Some(Modal::HostKeyConfirm(m));
+                }
+                KeyCode::Enter if m.selected.min(1) == 1 => self.decline_host_key_mismatch(&m),
                 KeyCode::Enter | KeyCode::Char('y') => match self.trust_host_key_mismatch(&m) {
                     Ok(action) => actions.push(action),
                     Err(msg) => {
@@ -12268,6 +12888,7 @@ impl App {
                 KeyCode::Char('H') | KeyCode::F(1) => {
                     self.help_scroll = 0;
                     self.help_search_active = false;
+                    self.help_match_index = None;
                     self.help_query.clear();
                     self.modal = Some(Modal::Help);
                 }
@@ -12278,29 +12899,24 @@ impl App {
                     match key.code {
                         KeyCode::Esc => {
                             self.help_search_active = false;
+                            self.help_match_index = None;
                             self.help_query.clear();
                             self.modal = Some(Modal::Help);
                         }
                         KeyCode::Enter => {
-                            self.help_search_active = false;
-                            let q = self.help_query.trim().to_lowercase();
-                            if !q.is_empty() {
-                                let lines = keymap::help_lines(self, 106);
-                                if let Some(idx) =
-                                    lines.iter().position(|line| line.text.to_lowercase().contains(&q))
-                                {
-                                    self.help_scroll = idx;
-                                } else {
-                                    self.set_status(
-                                        format!("帮助中未找到 “{}”", self.help_query.trim()),
-                                        StatusKind::Info,
-                                    );
-                                }
+                            if self.help_query.trim().is_empty() {
+                                self.set_status("请输入帮助搜索词", StatusKind::Info);
+                                self.modal = Some(Modal::Help);
+                            } else {
+                                self.help_search_active = false;
+                                self.help_match_index = None;
+                                self.help_cycle_match(false);
+                                self.modal = Some(Modal::Help);
                             }
-                            self.modal = Some(Modal::Help);
                         }
                         KeyCode::Backspace => {
                             self.help_query.pop();
+                            self.help_match_index = None;
                             self.modal = Some(Modal::Help);
                         }
                         KeyCode::Char(c)
@@ -12309,40 +12925,42 @@ impl App {
                             ) =>
                         {
                             self.help_query.push(c);
+                            self.help_match_index = None;
                             self.modal = Some(Modal::Help);
                         }
                         _ => self.modal = Some(Modal::Help),
                     }
                 } else {
                     match key.code {
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                        KeyCode::Esc | KeyCode::Char('q') => {
                             self.help_scroll = 0;
                             self.help_search_active = false;
+                            self.help_match_index = None;
                             self.help_query.clear();
+                        }
+                        KeyCode::Enter => {
+                            if self.help_query.trim().is_empty() {
+                                self.help_scroll = 0;
+                                self.help_search_active = false;
+                                self.help_match_index = None;
+                                self.help_query.clear();
+                            } else {
+                                self.help_cycle_match(false);
+                                self.modal = Some(Modal::Help);
+                            }
                         }
                         KeyCode::Char('/') => {
                             self.help_search_active = true;
+                            self.help_match_index = None;
                             self.help_query.clear();
                             self.modal = Some(Modal::Help);
                         }
-                        KeyCode::Char('n') if !self.help_query.is_empty() => {
-                            let q = self.help_query.trim().to_lowercase();
-                            if !q.is_empty() {
-                                let lines = keymap::help_lines(self, 106);
-                                let hits: Vec<usize> = lines
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, line)| line.text.to_lowercase().contains(&q))
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if !hits.is_empty() {
-                                    self.help_scroll = hits
-                                        .into_iter()
-                                        .find(|i| *i > self.help_scroll)
-                                        .unwrap_or(self.help_scroll);
-                                    self.help_scroll = self.help_scroll.min(self.help_max_scroll);
-                                }
-                            }
+                        KeyCode::Char('n') if !self.help_query.trim().is_empty() => {
+                            self.help_cycle_match(false);
+                            self.modal = Some(Modal::Help);
+                        }
+                        KeyCode::Char('N') if !self.help_query.trim().is_empty() => {
+                            self.help_cycle_match(true);
                             self.modal = Some(Modal::Help);
                         }
                         KeyCode::Char('j') | KeyCode::Down => {
@@ -12684,6 +13302,7 @@ impl App {
             title,
             hint,
             input: String::new(),
+            cursor: 0,
             target: TextTarget::AuthFailureSecret { session_id, slot, kind, credential_kind },
             error: None,
         }));
@@ -12967,6 +13586,7 @@ impl App {
                     request.kind.label()
                 ),
                 input: String::new(),
+                cursor: 0,
                 target: TextTarget::ManualPassword {
                     target: Box::new(CredentialTarget::ProtocolAuth { request }),
                 },
@@ -13431,6 +14051,7 @@ impl App {
                         expected: expected.clone(),
                         actual: actual.clone(),
                         label,
+                        selected: 0,
                         error: None,
                     });
                     self.show_next_hostkey_confirm();
@@ -15295,6 +15916,8 @@ pub enum Action {
     CopySelection,
     /// 粘贴剪贴板内容。
     PasteFromClipboard,
+    /// 中键粘贴 Linux 主选区（无主选区时由后端回退普通剪贴板）。
+    PastePrimary,
     /// 打开 URL（外部 opener，异步有界等待；主循环 spawn）。
     OpenUrl {
         url: String,
@@ -20209,6 +20832,7 @@ mod tests {
             title: "手动输入密码".into(),
             hint: "".into(),
             input: "typed-secret".into(),
+            cursor: "typed-secret".chars().count(),
             target: TextTarget::ManualPassword { target: Box::new(target) },
             error: None,
         }));
@@ -20636,13 +21260,17 @@ mod tests {
 
     // ---- v0.3/v0.4 凭证配对、明文验证与认证失败恢复 -------------------------
 
-    fn render_lines_for_test(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    fn render_buffer_for_test(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
-        crate::ui::buffer_to_lines(terminal.backend().buffer())
+        terminal.backend().buffer().clone()
+    }
+
+    fn render_lines_for_test(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        crate::ui::buffer_to_lines(&render_buffer_for_test(app, width, height))
     }
 
     #[test]
@@ -22069,5 +22697,1733 @@ mod tests {
         }
         app.switch_workspace(1);
         assert!(!app.workspace_has_active_connection(1));
+    }
+
+    // ---- 批次 C：弹窗光标、滚轮、选区增强、ZOOM/容器焦点与帮助搜索 ----
+
+    #[test]
+    fn input_cursor_editing_handles_utf8_masking_and_master_password_two_stage() {
+        assert_eq!(input_char_len("a中b"), 3);
+        let mut input = "a中b".to_string();
+        let mut cursor = 2;
+        backspace_input(&mut input, &mut cursor);
+        assert_eq!((input.as_str(), cursor), ("ab", 1));
+        insert_input_char(&mut input, &mut cursor, '文');
+        assert_eq!((input.as_str(), cursor), ("a文b", 2));
+        assert_eq!(input_cursor_for_column("a中b", 0, false), 0);
+        assert_eq!(input_cursor_for_column("a中b", 1, false), 1);
+        assert_eq!(input_cursor_for_column("a中b", 2, false), 2);
+        assert_eq!(input_cursor_for_column("a中b", 3, false), 2);
+        assert_eq!(input_cursor_for_column("a中b", 99, false), 3);
+        assert_eq!(input_cursor_for_column("密码ab", 2, true), 2);
+        assert_eq!(render_input_with_cursor("密码", 1, true), "*▏*");
+        assert!(!render_input_with_cursor("密码", 0, true).contains("密"));
+
+        // 掩码渲染与鼠标光标绝不能泄露真实秘密；测试值一次性随机且不打印。
+        let secret = format!("{}密", rand::random::<u64>());
+        let make_app = app;
+        let mut app = make_app();
+        let secret_len = input_char_len(&secret);
+        app.modal = Some(Modal::MasterPassword(MasterPasswordModal {
+            input: secret.clone(),
+            cursor: 0,
+            error: None,
+            confirm: false,
+        }));
+        let rendered = render_lines_for_test(&mut app, 100, 30).join("\n");
+        assert!(!rendered.contains(&secret), "主密码掩码渲染泄漏明文");
+        assert!(rendered.contains(INPUT_CURSOR_MARKER), "掩码输入应显示光标标记");
+        assert!(rendered.contains('*'), "主密码输入应显示 * 掩码");
+
+        app.handle_key(key(KeyCode::End));
+        assert!(matches!(
+            app.modal.as_ref(),
+            Some(Modal::MasterPassword(m)) if m.cursor == secret_len
+        ));
+        app.handle_key(key(KeyCode::Left));
+        assert!(matches!(
+            app.modal.as_ref(),
+            Some(Modal::MasterPassword(m)) if m.cursor + 1 == secret_len
+        ));
+        app.handle_key(key(KeyCode::Home));
+        assert!(matches!(app.modal.as_ref(), Some(Modal::MasterPassword(m)) if m.cursor == 0));
+        app.handle_key(ch('x'));
+        assert!(
+            matches!(app.modal.as_ref(), Some(Modal::MasterPassword(m)) if m.cursor == 1 && m.input.starts_with('x'))
+        );
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(
+            matches!(app.modal.as_ref(), Some(Modal::MasterPassword(m)) if m.cursor == 0 && m.input == secret)
+        );
+
+        // confirm 二阶段流程保持不变：第一次 Enter 只进入确认阶段并清空输入。
+        let first = app.handle_key(key(KeyCode::Enter));
+        assert!(first.is_empty(), "主密码确认第一段不应提交：{first:?}");
+        assert!(
+            matches!(app.modal.as_ref(), Some(Modal::MasterPassword(m)) if m.confirm && m.input.is_empty())
+        );
+        app.handle_key(ch('z'));
+        let second = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(second.as_slice(), [Action::SubmitMasterPassword { password, confirm: true }] if password == "z"),
+            "主密码第二段应提交确认值：{second:?}"
+        );
+
+        // TextInput 光标编辑（UTF-8、Home/End/Left/Right/插入/退格）。
+        let mut app = make_app();
+        app.modal = Some(Modal::TextInput(TextInputModal {
+            title: "输入".into(),
+            hint: "提示".into(),
+            input: "a中b".into(),
+            cursor: 0,
+            target: TextTarget::SftpMkdir { session: 3 },
+            error: None,
+        }));
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(ch('x'));
+        assert!(
+            matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.input == "ax中b" && t.cursor == 2)
+        );
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(
+            matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.input == "a中b" && t.cursor == 1)
+        );
+        app.handle_key(key(KeyCode::End));
+        assert!(matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.cursor == 3));
+        app.handle_key(key(KeyCode::Left));
+        assert!(matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.cursor == 2));
+        app.handle_key(key(KeyCode::Home));
+        assert!(matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.cursor == 0));
+    }
+
+    fn modal_wheel_position(modal: &Modal, help_scroll: usize) -> usize {
+        match modal {
+            Modal::HostPicker(m) => m.selected,
+            Modal::Credentials(m) => m.selected,
+            Modal::LoginCredentialChooser(m) => m.selected,
+            Modal::AuthRecovery(m) => m.selected,
+            Modal::HostEditor(m) => m.field,
+            Modal::CredentialManager(m) => m.selected,
+            Modal::CredentialEditor(m) => m.field,
+            Modal::CredentialChooser(m) => m.selected,
+            Modal::CredentialEditChooser(m) => m.selected,
+            Modal::CredentialPair(m) => m.selected,
+            Modal::GroupManager(m) => m.selected,
+            Modal::GroupNameEditor(m) => m.field,
+            Modal::GroupChooser(m) => m.selected,
+            Modal::GroupAssign(m) => m.selected,
+            Modal::ColorPicker(m) => m.selected,
+            Modal::Settings(m) => m.selected,
+            Modal::JumpChooser(m) => m.selected,
+            Modal::ProxyAuth(m) => m.field,
+            Modal::PortForward(m) => m.selected,
+            Modal::PortForwardEditor(m) => m.field,
+            Modal::ForwardHostChooser(m) => m.selected,
+            Modal::UrlChooser(m) => m.selected,
+            Modal::Snippets(m) => m.selected,
+            Modal::SnippetEditor(m) => m.field,
+            Modal::HostKeyConfirm(m) => m.selected.min(1),
+            Modal::ChangeMasterPassword(m) => m.field,
+            Modal::ExportConfig(m) => m.field,
+            Modal::ImportConfig(m) => m.field,
+            Modal::LocalBrowser(m) => m.selected,
+            Modal::Help | Modal::QuickHelp => help_scroll,
+            _ => usize::MAX,
+        }
+    }
+
+    #[test]
+    fn modal_wheel_coverage_matrix_moves_lists_fields_and_help_without_terminal_scroll() {
+        let mut app = app_with_searchable_term(&["one", "two", "three"]);
+        app.config.groups.insert("g1".into(), crate::config::GroupConfig::default());
+        app.config.groups.insert("g2".into(), crate::config::GroupConfig::default());
+        app.config.snippets = vec![Snippet::new("s1", "a"), Snippet::new("s2", "b")];
+        app.forwards.rules = vec![PortForwardRule::default(), PortForwardRule::default()];
+        app.sessions[0].term.scroll_display(2);
+        let terminal_offset = app.sessions[0].term.display_offset();
+
+        let host_editor = || Box::new(HostEditorModal::for_new_host("u"));
+        let forward_editor = || {
+            Box::new(PortForwardEditorModal {
+                draft: ForwardDraft {
+                    id: String::new(),
+                    name: String::new(),
+                    host_id: String::new(),
+                    kind: ForwardKind::Local,
+                    bind_addr: String::new(),
+                    bind_port: String::new(),
+                    target_host: String::new(),
+                    target_port: String::new(),
+                    auto_start: false,
+                },
+                field: 0,
+                editing: false,
+                is_new: true,
+                error: None,
+            })
+        };
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let request = CredentialRequest {
+            request_id: 1,
+            session_id: 1,
+            attempt: 1,
+            role: Role::Target,
+            host_label: "alpha".into(),
+            kind: CredentialKind::Password,
+            username_hint: None,
+            reply,
+        };
+        let credential_item =
+            |id: &str| CredentialItem { id: id.into(), label: id.into(), source: CredentialSource::Manual };
+        let pairing_item = |id: &str| PairingItem {
+            id: id.into(),
+            label: id.into(),
+            checked: false,
+            valid: true,
+            has_password: true,
+            has_key_passphrase: false,
+        };
+        let chooser_item =
+            |label: &str| CredentialChooserItem { label: label.into(), choice: CredentialChoice::None };
+        let local_entry = |name: &str| LocalEntry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+        };
+
+        let cases: Vec<(&str, Modal, usize)> = vec![
+            (
+                "HostPicker",
+                Modal::HostPicker(HostPickerModal {
+                    placement: PanePlacement::NewTab,
+                    selected: 0,
+                    filter: FilterState::default(),
+                    error: None,
+                }),
+                1,
+            ),
+            (
+                "Credentials",
+                Modal::Credentials(CredentialsModal {
+                    title: "c".into(),
+                    items: vec![credential_item("a"), credential_item("b")],
+                    selected: 0,
+                    target: CredentialTarget::ShellPrompt { session: 1 },
+                }),
+                1,
+            ),
+            (
+                "LoginCredentialChooser",
+                Modal::LoginCredentialChooser(LoginCredentialChooserModal {
+                    origin: ConnectionOrigin::New { host_id: "h1".into(), placement: PanePlacement::NewTab },
+                    host_id: "h1".into(),
+                    host_label: "alpha".into(),
+                    title: "c".into(),
+                    items: vec![
+                        LoginCredentialItem {
+                            credential_id: Some("a".into()),
+                            label: "a".into(),
+                            has_password: true,
+                            has_key_passphrase: false,
+                            current: false,
+                        },
+                        LoginCredentialItem {
+                            credential_id: Some("b".into()),
+                            label: "b".into(),
+                            has_password: true,
+                            has_key_passphrase: false,
+                            current: false,
+                        },
+                    ],
+                    selected: 0,
+                    include_manual: false,
+                }),
+                1,
+            ),
+            (
+                "AuthRecovery",
+                Modal::AuthRecovery(AuthRecoveryModal {
+                    session_id: 1,
+                    slot: crate::session::CredentialSlot::target("h1", "alpha", CredentialKind::Password),
+                    kind: AuthRejectKind::Password,
+                    selected: 0,
+                }),
+                2,
+            ),
+            (
+                "CredentialManager",
+                Modal::CredentialManager(CredentialManagerModal {
+                    entries: vec![
+                        CredentialRow {
+                            id: "a".into(),
+                            name: "a".into(),
+                            username: "u".into(),
+                            has_password: true,
+                            has_key_passphrase: false,
+                            ref_count: 0,
+                        },
+                        CredentialRow {
+                            id: "b".into(),
+                            name: "b".into(),
+                            username: "u".into(),
+                            has_password: true,
+                            has_key_passphrase: false,
+                            ref_count: 0,
+                        },
+                    ],
+                    selected: 0,
+                    ..Default::default()
+                }),
+                1,
+            ),
+            (
+                "CredentialChooser",
+                Modal::CredentialChooser(CredentialChooserModal {
+                    host_editor: host_editor(),
+                    items: vec![chooser_item("a"), chooser_item("b")],
+                    selected: 0,
+                    proxy_mode: false,
+                }),
+                1,
+            ),
+            (
+                "CredentialEditChooser",
+                Modal::CredentialEditChooser(CredentialEditChooserModal {
+                    host_id: "h1".into(),
+                    host_label: "alpha".into(),
+                    items: vec![credential_item("a"), credential_item("b")],
+                    selected: 0,
+                }),
+                1,
+            ),
+            (
+                "CredentialPair",
+                Modal::CredentialPair(CredentialPairModal {
+                    host_editor: host_editor(),
+                    items: vec![pairing_item("a"), pairing_item("b")],
+                    selected: 0,
+                    error: None,
+                }),
+                1,
+            ),
+            (
+                "GroupManager",
+                Modal::GroupManager(GroupManagerModal { selected: 0, error: None, return_host_editor: None }),
+                1,
+            ),
+            (
+                "GroupChooser",
+                Modal::GroupChooser(GroupChooserModal {
+                    host_editor: host_editor(),
+                    items: vec![
+                        GroupChooserItem { label: "a".into(), color: None, choice: GroupChoice::None },
+                        GroupChooserItem { label: "b".into(), color: None, choice: GroupChoice::None },
+                    ],
+                    selected: 0,
+                }),
+                1,
+            ),
+            (
+                "GroupAssign",
+                Modal::GroupAssign(GroupAssignModal {
+                    group: "g1".into(),
+                    selected: 0,
+                    checked: vec![false, false],
+                    error: None,
+                }),
+                1,
+            ),
+            (
+                "ColorPicker",
+                Modal::ColorPicker(ColorPickerModal {
+                    target: ColorPickerTarget::Group("g1".into()),
+                    items: vec![
+                        ColorPickerItem { label: "a".into(), swatch: None, value: ColorPickerValue::Follow },
+                        ColorPickerItem { label: "b".into(), swatch: None, value: ColorPickerValue::None },
+                    ],
+                    selected: 0,
+                    custom_active: false,
+                    custom_input: String::new(),
+                    error: None,
+                }),
+                1,
+            ),
+            (
+                "JumpChooser",
+                Modal::JumpChooser(JumpChooserModal {
+                    host_editor: host_editor(),
+                    items: vec![
+                        JumpChooserItem { label: "a".into(), host_id: None },
+                        JumpChooserItem { label: "b".into(), host_id: Some("h2".into()) },
+                    ],
+                    selected: 0,
+                }),
+                1,
+            ),
+            (
+                "HostKeyConfirm",
+                Modal::HostKeyConfirm(HostKeyConfirmModal {
+                    session_id: 1,
+                    attempt: 1,
+                    role: Role::Target,
+                    host: "h".into(),
+                    port: 22,
+                    expected: "old".into(),
+                    actual: "new".into(),
+                    label: "alpha".into(),
+                    selected: 0,
+                    error: None,
+                }),
+                1,
+            ),
+            ("PortForward", Modal::PortForward(PortForwardModal { selected: 0, error: None }), 1),
+            (
+                "ForwardHostChooser",
+                Modal::ForwardHostChooser(ForwardHostChooserModal { editor: forward_editor(), selected: 0 }),
+                1,
+            ),
+            (
+                "UrlChooser",
+                Modal::UrlChooser(UrlChooserModal {
+                    urls: vec!["http://a".into(), "http://b".into()],
+                    selected: 0,
+                }),
+                1,
+            ),
+            ("Snippets", Modal::Snippets(SnippetsModal { selected: 0, error: None }), 1),
+            (
+                "LocalBrowser",
+                Modal::LocalBrowser(LocalBrowserModal {
+                    session: 1,
+                    remote_dir: "/".into(),
+                    cwd: PathBuf::from("/"),
+                    entries: vec![local_entry("a"), local_entry("b")],
+                    selected: 0,
+                    show_hidden: false,
+                    filter: FilterState::default(),
+                    path_editing: false,
+                    path_input: String::new(),
+                    error: None,
+                    notice: None,
+                    last_click: None,
+                }),
+                1,
+            ),
+            ("HostEditor", Modal::HostEditor(HostEditorModal::for_new_host("u")), 14),
+            (
+                "CredentialEditor",
+                Modal::CredentialEditor(CredentialEditorModal {
+                    id: None,
+                    name: String::new(),
+                    username: String::new(),
+                    password: String::new(),
+                    key_passphrase: String::new(),
+                    clear_password: false,
+                    clear_key_passphrase: false,
+                    field: 0,
+                    editing: false,
+                    error: None,
+                    return_to: CredentialReturn::Close,
+                }),
+                3,
+            ),
+            ("PortForwardEditor", Modal::PortForwardEditor(*forward_editor()), 7),
+            (
+                "SnippetEditor",
+                Modal::SnippetEditor(SnippetEditorModal {
+                    index: None,
+                    name: String::new(),
+                    payload: String::new(),
+                    send_newline: true,
+                    field: 0,
+                    editing: false,
+                    error: None,
+                }),
+                2,
+            ),
+            ("ChangeMasterPassword", Modal::ChangeMasterPassword(ChangeMasterPasswordModal::default()), 2),
+            ("ExportConfig", Modal::ExportConfig(ExportConfigModal::new(String::new(), None)), 2),
+            ("ImportConfig", Modal::ImportConfig(ImportConfigModal::new()), 1),
+            (
+                "ProxyAuth",
+                Modal::ProxyAuth(ProxyAuthModal {
+                    request,
+                    username: String::new(),
+                    password: String::new(),
+                    field: 0,
+                    error: None,
+                }),
+                1,
+            ),
+            (
+                "Settings",
+                Modal::Settings(SettingsModal {
+                    category: 3,
+                    selected: 0,
+                    editing: false,
+                    input: String::new(),
+                    error: None,
+                }),
+                3,
+            ),
+            ("Help", Modal::Help, 10),
+            ("QuickHelp", Modal::QuickHelp, 10),
+        ];
+
+        for (name, modal, max) in cases {
+            app.modal = Some(modal);
+            app.help_scroll = 0;
+            app.help_max_scroll = 10;
+            assert!(!app.apply_modal_wheel(WheelDirection::Up, 1), "{name}: 顶部边界应钳制且不报告移动");
+            assert_eq!(modal_wheel_position(app.modal.as_ref().unwrap(), app.help_scroll), 0, "{name}");
+            assert!(app.apply_modal_wheel(WheelDirection::Down, 1), "{name}: 向下应移动");
+            assert_eq!(modal_wheel_position(app.modal.as_ref().unwrap(), app.help_scroll), 1, "{name}");
+            if max > 1 {
+                assert!(app.apply_modal_wheel(WheelDirection::Down, 100), "{name}: 应移动到末端");
+                assert_eq!(
+                    modal_wheel_position(app.modal.as_ref().unwrap(), app.help_scroll),
+                    max,
+                    "{name}: 末端索引"
+                );
+            } else {
+                assert!(!app.apply_modal_wheel(WheelDirection::Down, 100), "{name}: 单步末端应钳制");
+            }
+            assert!(!app.apply_modal_wheel(WheelDirection::Down, 1), "{name}: 底部边界应钳制");
+            assert!(app.apply_modal_wheel(WheelDirection::Up, 100), "{name}: 应回到顶部");
+            assert_eq!(modal_wheel_position(app.modal.as_ref().unwrap(), app.help_scroll), 0, "{name}");
+            assert_eq!(
+                app.sessions[0].term.display_offset(),
+                terminal_offset,
+                "{name}: 模态滚轮不应滚动底层终端"
+            );
+        }
+
+        // Settings 编辑中滚轮不移动；无列表/无字段弹窗返回 false。
+        app.modal = Some(Modal::Settings(SettingsModal {
+            category: 3,
+            selected: 1,
+            editing: true,
+            input: "x".into(),
+            error: None,
+        }));
+        assert!(!app.apply_modal_wheel(WheelDirection::Down, 1));
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.selected == 1));
+        for modal in [
+            Modal::MasterPassword(MasterPasswordModal {
+                input: String::new(),
+                cursor: 0,
+                error: None,
+                confirm: false,
+            }),
+            Modal::Confirm(ConfirmModal { message: "m".into(), action: ConfirmAction::Quit }),
+        ] {
+            app.modal = Some(modal);
+            assert!(!app.apply_modal_wheel(WheelDirection::Down, 1));
+        }
+
+        // 实际滚轮事件在模态打开时也不会穿透终端。
+        app.modal = Some(Modal::HostPicker(HostPickerModal {
+            placement: PanePlacement::NewTab,
+            selected: 0,
+            filter: FilterState::default(),
+            error: None,
+        }));
+        let t = Instant::now();
+        app.sessions[0].term.scroll_display(5);
+        let offset = app.sessions[0].term.display_offset();
+        let wheel = scroll_event(MouseEventKind::ScrollDown, 5, 5);
+        app.handle_mouse_at(wheel, t);
+        app.handle_mouse_at(wheel, t + Duration::from_millis(10));
+        assert!(app.poll_wheel(t + Duration::from_millis(155)));
+        assert!(matches!(app.modal.as_ref(), Some(Modal::HostPicker(p)) if p.selected == 1));
+        assert_eq!(app.sessions[0].term.display_offset(), offset, "模态滚轮事件不得穿透终端");
+    }
+
+    #[test]
+    fn esc_cancels_drag_selection_and_split_drag_without_remote_actions() {
+        // 终端拖选中的 Esc：清选区并消费，不退终端模式、不产生远端动作。
+        let mut app = app_with_searchable_term(&["line0", "line1", "line2", "line3"]);
+        app.mode = Mode::Terminal;
+        let _ = render_lines_for_test(&mut app, 100, 24);
+        let area = app.terminal_content_rect().unwrap();
+        let t = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 1,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), ..down };
+        let drag = MouseEvent { column: area.x + 3, row: area.y + 1, ..drag };
+        app.handle_mouse_at(down, t);
+        app.handle_mouse_at(drag, t + Duration::from_millis(10));
+        assert!(app.mouse_anchor.is_some());
+        assert!(app.active_session().unwrap().term.selection_text().is_some());
+        let actions = app.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty(), "取消拖选 Esc 不应发给远端：{actions:?}");
+        assert_eq!(app.mode, Mode::Terminal, "取消拖选不得退出终端模式");
+        assert!(app.mouse_anchor.is_none());
+        assert!(app.active_session().unwrap().term.selection_text().is_none());
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("已取消拖选")));
+        // 没有拖动时 Esc 行为保持原样：退出终端模式。
+        let actions = app.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty());
+        assert_eq!(app.mode, Mode::Command);
+
+        // 分割拖动中的 Esc：恢复原比例并消费，不退终端模式。
+        let mut split_app = workspace_app_two_hosts();
+        let id1 = split_app.create_session_record(split_app.hosts[0].clone());
+        let p1 = split_app.pane_for_session(id1).unwrap();
+        split_app.create_session_record_with_placement(
+            split_app.hosts[1].clone(),
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        split_app.mode = Mode::Terminal;
+        let _ = render_lines_for_test(&mut split_app, 120, 30);
+        let (sep, cid, _) = split_app.layout.split_handles[0];
+        let original = match split_app.active_workspace().container(cid) {
+            Some(Container::Split { ratio, .. }) => *ratio,
+            other => panic!("{other:?}"),
+        };
+        let t = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sep.x,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sep.x + 12,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        split_app.handle_mouse_at(down, t);
+        split_app.handle_mouse_at(drag, t + Duration::from_millis(10));
+        let changed = match split_app.active_workspace().container(cid) {
+            Some(Container::Split { ratio, .. }) => *ratio,
+            other => panic!("{other:?}"),
+        };
+        assert!((changed - original).abs() > 0.01, "拖动应改变比例");
+        let actions = split_app.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty(), "取消分割拖动 Esc 不应发给远端：{actions:?}");
+        assert_eq!(split_app.mode, Mode::Terminal);
+        assert!(split_app.split_drag.is_none());
+        assert!(matches!(
+            split_app.active_workspace().container(cid),
+            Some(Container::Split { ratio, .. }) if (*ratio - original).abs() < 1e-6
+        ));
+        assert!(split_app.status.as_ref().is_some_and(|s| s.text.contains("已取消调整大小")));
+    }
+
+    #[test]
+    fn drag_edge_autoscroll_extends_selection_and_stops_inside() {
+        let lines: Vec<String> = (0..60).map(|i| format!("row{i:02} alpha beta")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut app = app_with_searchable_term(&refs);
+        app.focus = Focus::Terminal;
+        let _ = render_lines_for_test(&mut app, 100, 24);
+        let area = app.terminal_content_rect().unwrap();
+        assert!(area.y > 0 && area.height > 2);
+
+        let t = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 2,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse_at(down, t);
+        // 拖到终端上边缘之外：事件循环 tick 自动向上滚 2 行并重算终点。
+        let outside_drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: area.x + 2,
+            row: area.y.saturating_sub(1),
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse_at(outside_drag, t + Duration::from_millis(10));
+        let before = app.active_session().unwrap().term.selection_text().unwrap_or_default();
+        let before_len = before.chars().count();
+        assert!(app.poll_drag_autoscroll(t + Duration::from_millis(20)));
+        assert_eq!(app.active_session().unwrap().term.display_offset(), DRAG_AUTOSCROLL_LINES as usize);
+        let after = app.active_session().unwrap().term.selection_text().unwrap_or_default();
+        assert!(after.chars().count() > before_len, "边缘自动滚动应扩展选区：{before:?} -> {after:?}");
+        assert!(after.contains("row"), "选区应包含滚动后的历史文本");
+
+        // 拖回终端内部后停止自动滚动。
+        let inside_drag = MouseEvent { row: area.y + 1, ..outside_drag };
+        app.handle_mouse_at(inside_drag, t + Duration::from_millis(30));
+        let offset = app.active_session().unwrap().term.display_offset();
+        assert!(!app.poll_drag_autoscroll(t + Duration::from_millis(40)));
+        assert_eq!(app.active_session().unwrap().term.display_offset(), offset);
+
+        // 已到历史顶部时继续越界滚动应被底层边界钳制，不 panic。
+        app.active_session_mut().unwrap().term.scroll_display(100_000);
+        let top_offset = app.active_session().unwrap().term.display_offset();
+        app.handle_mouse_at(outside_drag, t + Duration::from_millis(50));
+        let _ = app.poll_drag_autoscroll(t + Duration::from_millis(60));
+        assert_eq!(app.active_session().unwrap().term.display_offset(), top_offset);
+    }
+
+    #[test]
+    fn lost_up_timeout_and_focus_lost_finish_selection_and_split_drags() {
+        let lines: Vec<String> = (0..30).map(|i| format!("line{i:02} text")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut app = app_with_searchable_term(&refs);
+        let _ = render_lines_for_test(&mut app, 100, 24);
+        let area = app.terminal_content_rect().unwrap();
+        let t = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 1,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: area.x + 4,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse_at(down, t);
+        app.handle_mouse_at(drag, t + Duration::from_millis(10));
+        let selected = app.active_session().unwrap().term.selection_text().unwrap_or_default();
+        assert!(!selected.is_empty());
+        assert!(app.poll_drag_autoscroll(t + Duration::from_millis(10) + MOUSE_DRAG_FALLBACK_TIMEOUT));
+        assert!(app.mouse_anchor.is_none(), "超时应清理拖拽状态");
+        assert_eq!(
+            app.active_session().unwrap().term.selection_text().as_deref(),
+            Some(selected.as_str()),
+            "超时应保留选区文本"
+        );
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("鼠标拖动超时")));
+
+        // FocusLost：立即结束拖选并保留选区文本。
+        app.handle_mouse_at(down, t + Duration::from_secs(3));
+        app.handle_mouse_at(drag, t + Duration::from_secs(3) + Duration::from_millis(10));
+        let selected = app.active_session().unwrap().term.selection_text().unwrap_or_default();
+        let _ = app.handle_event(Event::FocusLost);
+        assert!(app.mouse_anchor.is_none());
+        assert_eq!(app.active_session().unwrap().term.selection_text().as_deref(), Some(selected.as_str()));
+
+        // 分割拖动：超时和 FocusLost 均恢复拖动前比例。
+        let build_split = || {
+            let mut a = workspace_app_two_hosts();
+            let id = a.create_session_record(a.hosts[0].clone());
+            let p = a.pane_for_session(id).unwrap();
+            a.create_session_record_with_placement(
+                a.hosts[1].clone(),
+                Some(PanePlacement::Split { target: p, orient: Orient::Horizontal }),
+            );
+            let _ = render_lines_for_test(&mut a, 120, 30);
+            let (sep, cid, _) = a.layout.split_handles[0];
+            let ratio = match a.active_workspace().container(cid) {
+                Some(Container::Split { ratio, .. }) => *ratio,
+                other => panic!("{other:?}"),
+            };
+            (a, sep, cid, ratio)
+        };
+        let (mut timeout_app, sep, cid, original) = build_split();
+        let t = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sep.x,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sep.x + 12,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        timeout_app.handle_mouse_at(down, t);
+        timeout_app.handle_mouse_at(drag, t + Duration::from_millis(10));
+        assert!(timeout_app.poll_drag_autoscroll(t + Duration::from_millis(10) + MOUSE_DRAG_FALLBACK_TIMEOUT));
+        assert!(timeout_app.split_drag.is_none());
+        assert!(matches!(
+            timeout_app.active_workspace().container(cid),
+            Some(Container::Split { ratio, .. }) if (*ratio - original).abs() < 1e-6
+        ));
+        assert!(timeout_app.status.as_ref().is_some_and(|s| s.text.contains("鼠标拖动超时")));
+
+        let (mut focus_app, sep, cid, original) = build_split();
+        let t = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sep.x,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sep.x + 12,
+            row: sep.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        focus_app.handle_mouse_at(down, t);
+        focus_app.handle_mouse_at(drag, t + Duration::from_millis(10));
+        let _ = focus_app.handle_event(Event::FocusLost);
+        assert!(focus_app.split_drag.is_none());
+        assert!(matches!(
+            focus_app.active_workspace().container(cid),
+            Some(Container::Split { ratio, .. }) if (*ratio - original).abs() < 1e-6
+        ));
+    }
+
+    #[test]
+    fn middle_click_emits_primary_paste_and_respects_modal_menu_boundaries() {
+        struct PrimaryClipboard {
+            value: Option<String>,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ClipboardBackend for PrimaryClipboard {
+            fn copy(&self, _text: &str) -> Result<(), crate::clipboard::ClipboardError> {
+                Ok(())
+            }
+            fn paste(&self) -> Result<String, crate::clipboard::ClipboardError> {
+                Ok(String::new())
+            }
+            fn paste_primary(&self) -> Result<String, crate::clipboard::ClipboardError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.value.clone().unwrap_or_default())
+            }
+        }
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_app = app;
+        let mut app = make_app();
+        app.clipboard =
+            Box::new(PrimaryClipboard { value: Some("primary-payload".into()), calls: calls.clone() });
+        app.layout.terminal = Rect::new(0, 0, 80, 20);
+        let t = Instant::now();
+        let middle = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let actions = app.handle_mouse_at(middle, t);
+        assert!(matches!(actions.as_slice(), [Action::PastePrimary]), "{actions:?}");
+        assert_eq!(app.focus, Focus::Terminal);
+        let err = app.paste_from_primary().unwrap_err();
+        assert!(err.contains("没有活动的会话"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 空主选区：给出空剪贴板错误。
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut empty = make_app();
+        empty.clipboard = Box::new(PrimaryClipboard { value: None, calls: calls.clone() });
+        let err = empty.paste_from_primary().unwrap_err();
+        assert!(err.contains("剪贴板是空的"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 模态框打开时中键不穿透、不触发粘贴。
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut blocked = make_app();
+        blocked.clipboard = Box::new(PrimaryClipboard { value: Some("x".into()), calls: calls.clone() });
+        blocked.layout.terminal = Rect::new(0, 0, 80, 20);
+        blocked.modal = Some(Modal::Confirm(ConfirmModal {
+            message: "m".into(),
+            action: ConfirmAction::DeleteHost("h1".into()),
+        }));
+        let actions = blocked.handle_mouse_at(middle, t);
+        assert!(actions.is_empty());
+        assert!(blocked.modal.is_some());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 菜单打开时同样不穿透。
+        blocked.modal = None;
+        blocked.open_context_menu(MenuKind::HostContext, 5, 5);
+        let actions = blocked.handle_mouse_at(middle, t);
+        assert!(actions.is_empty());
+        assert!(blocked.menu.is_some());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn connected_terminal_double_click_selects_word_without_connect_action() {
+        let mut app = app();
+        let id = app.create_session_record(app.hosts[0].clone());
+        app.record_by_id_mut(id).unwrap().term.feed("hello /tmp/foo.txt 中文测试\r\n".as_bytes());
+        app.record_by_id_mut(id).unwrap().state = SessionState::Connected;
+        app.focus = Focus::Terminal;
+        let _ = render_lines_for_test(&mut app, 100, 24);
+        let area = app.terminal_content_rect().unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let t = Instant::now();
+        assert!(app.handle_mouse_at(click, t).is_empty());
+        let actions = app.handle_mouse_at(click, t + Duration::from_millis(100));
+        assert!(actions.is_empty(), "已连接会话双击选词不得触发占位页连接：{actions:?}");
+        assert_eq!(app.active_session().unwrap().term.selection_text().as_deref(), Some("hello"));
+        assert!(app.mouse_anchor.is_none());
+        assert_eq!(app.sessions.len(), 1, "双击选词不得创建连接/会话");
+    }
+
+    #[test]
+    fn zoom_badge_status_direction_exit_and_stale_target_cleanup() {
+        let mut app = workspace_app_two_hosts();
+        let id1 = app.create_session_record(app.hosts[0].clone());
+        let p1 = app.pane_for_session(id1).unwrap();
+        let id2 = app.create_session_record_with_placement(
+            app.hosts[1].clone(),
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        let p2 = app.pane_for_session(id2).unwrap();
+        app.focus_pane(p2, false);
+        let _ = render_lines_for_test(&mut app, 120, 30);
+
+        app.handle_key(alt_key('f'));
+        assert_eq!(app.zoomed_pane, Some(p2));
+        let buf = render_buffer_for_test(&mut app, 120, 30);
+        let text = crate::ui::buffer_to_lines(&buf).join("\n");
+        assert!(text.contains(" ZOOM "), "状态栏/徽标应显示 ZOOM：\n{text}");
+        assert_eq!(app.layout.pane_rects.len(), 1, "最大化只渲染一个 Pane");
+        assert_eq!(app.layout.pane_rects[0].0, p2);
+
+        // 最大化下方向键先退出缩放并保留当前焦点，不再移动 Pane。
+        let actions = app.handle_key(alt_key('h'));
+        assert!(actions.is_empty());
+        assert!(app.zoomed_pane.is_none());
+        assert_eq!(app.focused_pane, Some(p2));
+        assert_eq!(app.active_session().map(|r| r.id), Some(id2));
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("已退出最大化")));
+        let text = crate::ui::buffer_to_lines(&render_buffer_for_test(&mut app, 120, 30)).join("\n");
+        assert!(!text.contains(" ZOOM "), "退出缩放后不应残留 ZOOM 标记");
+
+        // Mod+f 仍可切换；其他窗口键不清空既有错误状态，切工作区正确清理 zoom。
+        app.handle_key(alt_key('f'));
+        assert_eq!(app.zoomed_pane, Some(p2));
+        app.set_status("保留错误状态", StatusKind::Error);
+        app.handle_key(alt_key('n'));
+        assert!(matches!(app.modal, Some(Modal::HostPicker(_))));
+        assert!(app.status.as_ref().is_some_and(|s| s.text == "保留错误状态"));
+        app.handle_key(key(KeyCode::Esc));
+        app.set_status("保留错误状态", StatusKind::Error);
+        app.handle_key(alt_key('2'));
+        assert_eq!(app.workspaces.active, 2);
+        assert!(app.zoomed_pane.is_none(), "切换工作区应清理 zoom");
+        assert!(app.status.as_ref().is_some_and(|s| s.text == "保留错误状态"));
+
+        // 失效的 zoom 目标自动清理。
+        app.zoomed_pane = Some(PaneId(99_999));
+        assert!(app.visible_zoom_pane().is_none());
+        app.reconcile_active_session_focus();
+        assert!(app.zoomed_pane.is_none());
+    }
+
+    #[test]
+    fn container_focus_highlights_split_and_stacked_title_and_clears_on_leaf() {
+        // Split 容器：分割线 glyph/样式与状态栏焦点字段同步变化。
+        let mut app = workspace_app_two_hosts();
+        let id1 = app.create_session_record(app.hosts[0].clone());
+        let p1 = app.pane_for_session(id1).unwrap();
+        let id2 = app.create_session_record_with_placement(
+            app.hosts[1].clone(),
+            Some(PanePlacement::Split { target: p1, orient: Orient::Horizontal }),
+        );
+        let p2 = app.pane_for_session(id2).unwrap();
+        app.focus_pane(p2, false);
+        let baseline_buf = render_buffer_for_test(&mut app, 120, 30);
+        let (handle_rect, split_cid, _) = app.layout.split_handles[0];
+        let baseline_cell = baseline_buf[(handle_rect.x, handle_rect.y)].clone();
+        let compact = |text: &str| text.chars().filter(|ch| !ch.is_whitespace()).collect::<String>();
+        let baseline_text = crate::ui::buffer_to_lines(&baseline_buf).join("\n");
+        assert!(!compact(&baseline_text).contains("终端(容器)"), "非容器焦点不应显示容器标记");
+
+        app.handle_key(alt_key('a'));
+        assert!(
+            matches!(app.active_workspace().focus, Some(FocusTarget::Container(cid)) if cid == split_cid)
+        );
+        let focused_buf = render_buffer_for_test(&mut app, 120, 30);
+        let focused_cell = focused_buf[(handle_rect.x, handle_rect.y)].clone();
+        let focused_text = crate::ui::buffer_to_lines(&focused_buf).join("\n");
+        assert!(
+            compact(&focused_text).contains("终端(容器)"),
+            "渲染缓冲状态栏应显示容器焦点：\n{focused_text}"
+        );
+        assert_eq!(focused_cell.symbol(), "┃", "Split 容器焦点分割线应使用粗线");
+        assert!(focused_cell.modifier.contains(ratatui::style::Modifier::BOLD));
+        assert_ne!(baseline_cell.fg, focused_cell.fg, "焦点色应与普通分割线不同");
+
+        // 再按 Mod+a 返回 active 叶子，容器高亮与状态标记消失。
+        app.handle_key(alt_key('a'));
+        assert!(matches!(app.active_workspace().focus, Some(FocusTarget::Pane(_))));
+        let cleared_buf = render_buffer_for_test(&mut app, 120, 30);
+        let cleared_cell = cleared_buf[(handle_rect.x, handle_rect.y)].clone();
+        let cleared_text = crate::ui::buffer_to_lines(&cleared_buf).join("\n");
+        assert_eq!(cleared_cell.symbol(), "│");
+        assert!(!cleared_cell.modifier.contains(ratatui::style::Modifier::BOLD));
+        assert!(!compact(&cleared_text).contains("终端(容器)"));
+
+        // Tabbed/Stacked 容器：标题条在容器焦点时使用 focus 色/下划线，返回叶子后恢复。
+        for kind in [LayoutKind::Tabbed, LayoutKind::Stacked] {
+            let mut app = App::new(AppConfig::default(), None);
+            let (p1, p2, nested) = {
+                let ws = app.workspaces.active_workspace_mut();
+                let first = ws.insert_tab(PaneRecord::new(PaneId(1), None, "one")).unwrap();
+                let second = ws
+                    .split_pane(first, PaneRecord::new(PaneId(2), None, "two"), Orient::Horizontal)
+                    .unwrap();
+                let nested = ws.node(ws.leaf_container(second).unwrap()).unwrap().parent.unwrap();
+                assert!(ws.set_layout(nested, kind));
+                ws.focus = Some(FocusTarget::Pane(first));
+                (first, second, nested)
+            };
+            app.focused_pane = Some(p1);
+            app.focus = Focus::Terminal;
+            let baseline_buf = render_buffer_for_test(&mut app, 120, 30);
+            let second_title = app
+                .layout
+                .stack_title_items
+                .iter()
+                .find(|(_, cid, idx)| *cid == nested && *idx == 1)
+                .map(|(rect, _, _)| *rect)
+                .expect("嵌套 Tabbed/Stacked 应有第二个标题项");
+            let baseline_cell = baseline_buf[(second_title.x, second_title.y)].clone();
+
+            app.handle_key(alt_key('a'));
+            assert!(
+                matches!(app.active_workspace().focus, Some(FocusTarget::Container(cid)) if cid == nested)
+            );
+            let focused_buf = render_buffer_for_test(&mut app, 120, 30);
+            let focused_cell = focused_buf[(second_title.x, second_title.y)].clone();
+            let focused_text = crate::ui::buffer_to_lines(&focused_buf).join("\n");
+            assert!(compact(&focused_text).contains("终端(容器)"), "容器焦点状态栏缺失：\n{focused_text}");
+            assert_ne!(baseline_cell.fg, focused_cell.fg, "{kind:?}: 标题条 focus 色应变化");
+            assert!(
+                focused_cell.modifier.contains(ratatui::style::Modifier::UNDERLINED)
+                    || focused_cell.modifier.contains(ratatui::style::Modifier::BOLD),
+                "{kind:?}: 容器焦点标题条应有加粗/下划线反馈"
+            );
+
+            app.handle_key(alt_key('a'));
+            let cleared_buf = render_buffer_for_test(&mut app, 120, 30);
+            let cleared_cell = cleared_buf[(second_title.x, second_title.y)].clone();
+            let cleared_text = crate::ui::buffer_to_lines(&cleared_buf).join("\n");
+            assert_ne!(cleared_cell.fg, focused_cell.fg, "{kind:?}: 返回叶子后标题条焦点色应消失");
+            assert!(!compact(&cleared_text).contains("终端(容器)"));
+            let _ = p2;
+        }
+    }
+
+    #[test]
+    fn help_search_cycles_wraps_no_match_keeps_scroll_and_clamps() {
+        let mut app = app();
+        app.handle_key(ch('H'));
+        assert!(matches!(app.modal, Some(Modal::Help)));
+        let _ = render_buffer_for_test(&mut app, 120, 40);
+        assert!(app.help_max_scroll > 0, "完整帮助在 40 行窗口应可滚动");
+
+        app.handle_key(ch('/'));
+        for c in "鼠标".chars() {
+            app.handle_key(ch(c));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        assert_eq!(app.help_match_index, Some(0));
+        let status = app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        let total: usize = status.strip_prefix("匹配 1/").and_then(|v| v.parse().ok()).unwrap_or(0);
+        assert!(total >= 2, "鼠标搜索应有多个匹配：{status}");
+        assert!(app.help_scroll <= app.help_max_scroll);
+        assert!(!app.help_search_active, "Enter 后进入导航态");
+
+        // n 正向循环并回绕。
+        for step in 1..=total {
+            app.handle_key(ch('n'));
+            assert_eq!(app.help_match_index, Some(step % total), "n 应顺序循环并回绕");
+        }
+        assert_eq!(app.help_match_index, Some(0), "n 到达末尾后应回绕到首个匹配");
+        assert!(app.status.as_ref().is_some_and(|s| s.text == format!("匹配 1/{total}")));
+
+        // N 反向循环并回绕。
+        app.handle_key(ch('N'));
+        assert_eq!(app.help_match_index, Some(total - 1));
+        assert!(app.status.as_ref().is_some_and(|s| s.text == format!("匹配 {total}/{total}")));
+        for _ in 0..total {
+            app.handle_key(ch('N'));
+        }
+        assert_eq!(app.help_match_index, Some(total - 1), "N 反向循环应再次回到末尾");
+
+        // 搜索定位始终钳制 help_scroll。
+        app.help_scroll = app.help_max_scroll + 99;
+        app.handle_key(ch('n'));
+        assert!(app.help_scroll <= app.help_max_scroll);
+
+        // 无匹配：提示固定文案且不移动滚动位置。
+        app.help_scroll = 3.min(app.help_max_scroll);
+        let scroll_before = app.help_scroll;
+        app.handle_key(ch('/'));
+        let missing = format!("no-such-help-{}", rand::random::<u32>());
+        for c in missing.chars() {
+            app.handle_key(ch(c));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Help)));
+        assert!(!app.help_search_active, "无匹配 Enter 后退出输入态并保留帮助");
+        assert_eq!(app.help_scroll, scroll_before, "无匹配不得移动滚动位置");
+        let expected_status = format!("帮助中未找到 “{missing}”");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(expected_status.as_str()));
+        // Enter 已退出搜索输入态，再次 Esc 关闭帮助并清理搜索词。
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.help_query.is_empty());
+    }
+
+    fn modal_button_center(app: &App, button: ModalButton) -> (u16, u16) {
+        let rect = app
+            .layout
+            .modal
+            .as_ref()
+            .expect("应有模态框布局")
+            .buttons
+            .iter()
+            .find(|(_, b)| *b == button)
+            .map(|(r, _)| *r)
+            .expect("模态框应有目标按钮");
+        (rect.x + rect.width / 2, rect.y + rect.height / 2)
+    }
+
+    fn modal_row_center(app: &App, idx: usize) -> (u16, u16) {
+        let rect = app
+            .layout
+            .modal
+            .as_ref()
+            .expect("应有模态框布局")
+            .rows
+            .iter()
+            .find(|(_, i)| *i == idx)
+            .map(|(r, _)| *r)
+            .expect("模态框应有目标行");
+        (rect.x + rect.width / 2, rect.y + rect.height / 2)
+    }
+
+    fn outside_modal_point(rect: Rect, width: u16, height: u16) -> (u16, u16) {
+        for y in 0..height {
+            for x in 0..width {
+                if !rect.contains(Position::new(x, y)) {
+                    return (x, y);
+                }
+            }
+        }
+        panic!("测试窗口应至少有一个点位于模态框外");
+    }
+
+    fn right_click_inside_modal(app: &mut App) -> Vec<Action> {
+        let rect = app.layout.modal.as_ref().expect("应有模态框布局").rect;
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Right), rect.x + 1, rect.y),
+            Instant::now(),
+        )
+    }
+
+    fn click_outside_modal(app: &mut App) -> Vec<Action> {
+        let rect = app.layout.modal.as_ref().expect("应有模态框布局").rect;
+        let (x, y) = outside_modal_point(rect, 100, 30);
+        app.handle_mouse_at(mouse(x, y), Instant::now())
+    }
+
+    #[test]
+    fn modal_mouse_right_click_uses_esc_for_lists_forms_and_never_confirms() {
+        let make_app = app;
+        let closing_cases = vec![
+            (
+                "HostPicker",
+                Modal::HostPicker(HostPickerModal {
+                    placement: PanePlacement::NewTab,
+                    selected: 0,
+                    filter: FilterState::default(),
+                    error: None,
+                }),
+            ),
+            ("Help", Modal::Help),
+            ("Message", Modal::Message { title: "提示".into(), body: "内容".into() }),
+            (
+                "Settings",
+                Modal::Settings(SettingsModal {
+                    category: 3,
+                    selected: 0,
+                    editing: false,
+                    input: String::new(),
+                    error: None,
+                }),
+            ),
+            (
+                "TextInput",
+                Modal::TextInput(TextInputModal {
+                    title: "输入".into(),
+                    hint: "提示".into(),
+                    input: "draft".into(),
+                    cursor: 5,
+                    target: TextTarget::SftpMkdir { session: 1 },
+                    error: None,
+                }),
+            ),
+            (
+                "Confirm",
+                Modal::Confirm(ConfirmModal {
+                    message: "确定删除主机？".into(),
+                    action: ConfirmAction::DeleteHost("h1".into()),
+                }),
+            ),
+        ];
+        for (name, modal) in closing_cases {
+            let mut app = app_with_searchable_term(&["row0", "row1"]);
+            app.help_query = "draft".into();
+            app.help_scroll = 1;
+            app.modal = Some(modal);
+            let _ = render_buffer_for_test(&mut app, 100, 30);
+            let actions = right_click_inside_modal(&mut app);
+            assert!(app.modal.is_none(), "{name}: 右键应按 Esc 关闭/取消");
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::ConfirmAction(_))),
+                "{name}: 右侧取消不得执行确认动作：{actions:?}"
+            );
+            assert!(
+                app.sessions.first().is_some_and(|rec| rec.term.selection_text().is_none()),
+                "{name}: 不得穿透到终端选区"
+            );
+        }
+
+        // 主密码 Esc 被忽略：右键同样忽略，且保留已输入内容。
+        let secret = format!("{}密", rand::random::<u64>());
+        let mut app = make_app();
+        app.modal = Some(Modal::MasterPassword(MasterPasswordModal {
+            input: secret.clone(),
+            cursor: 2,
+            error: None,
+            confirm: false,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let actions = right_click_inside_modal(&mut app);
+        assert!(actions.is_empty());
+        assert!(matches!(
+            app.modal.as_ref(),
+            Some(Modal::MasterPassword(m)) if m.input == secret && m.cursor == 2
+        ));
+
+        // 表单处于文本编辑态时，右键复现 Esc 的“先结束编辑、保留已填内容”语义。
+        let mut host_editor = HostEditorModal::for_new_host("u");
+        host_editor.draft.name = "draft-host".into();
+        host_editor.editing = true;
+        app.modal = Some(Modal::HostEditor(host_editor));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let actions = right_click_inside_modal(&mut app);
+        assert!(actions.is_empty());
+        assert!(matches!(
+            app.modal.as_ref(),
+            Some(Modal::HostEditor(h)) if !h.editing && h.draft.name == "draft-host"
+        ));
+
+        // UpdateVaultPassword 取消语义：右键与 Cancel 按钮一致，仅触发重试、绝不写凭据库。
+        let slot = crate::session::CredentialSlot::target("h1", "alpha", CredentialKind::Password);
+        let mut update_app = make_app();
+        update_app.modal = Some(Modal::Confirm(ConfirmModal {
+            message: "是否更新凭据库？".into(),
+            action: ConfirmAction::UpdateVaultPassword { session_id: 7, slot: slot.clone() },
+        }));
+        let _ = render_buffer_for_test(&mut update_app, 100, 30);
+        let actions = right_click_inside_modal(&mut update_app);
+        assert!(matches!(actions.as_slice(), [Action::RetrySessionNow { session_id: 7 }]), "{actions:?}");
+        assert!(update_app.modal.is_none());
+        assert!(!actions.iter().any(|a| matches!(a, Action::ConfirmAction(_))));
+
+        update_app.modal = Some(Modal::Confirm(ConfirmModal {
+            message: "是否更新凭据库？".into(),
+            action: ConfirmAction::UpdateVaultPassword { session_id: 7, slot },
+        }));
+        let _ = render_buffer_for_test(&mut update_app, 100, 30);
+        let (x, y) = modal_button_center(&update_app, ModalButton::Cancel);
+        let actions = update_app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(matches!(actions.as_slice(), [Action::RetrySessionNow { session_id: 7 }]), "{actions:?}");
+        assert!(update_app.modal.is_none());
+        assert!(!actions.iter().any(|a| matches!(a, Action::ConfirmAction(_))));
+    }
+
+    #[test]
+    fn modal_outside_click_default_blocks_enabled_closes_and_protected_forms_stay() {
+        let make_app = app;
+        let mut app = app_with_searchable_term(&["row0", "row1"]);
+        app.modal = Some(Modal::HostPicker(HostPickerModal {
+            placement: PanePlacement::NewTab,
+            selected: 0,
+            filter: FilterState::default(),
+            error: None,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let selected_before = app.selected_host;
+        let actions = click_outside_modal(&mut app);
+        assert!(actions.is_empty());
+        assert!(matches!(app.modal, Some(Modal::HostPicker(_))));
+        assert_eq!(app.selected_host, selected_before, "默认 false 时点外不得穿透");
+        assert!(app.menu.is_none(), "默认 false 时点外不得打开菜单");
+
+        // 模态布局缺失时同样不穿透、不误关闭。
+        app.layout.modal = None;
+        app.layout.host_rows = vec![(Rect::new(1, 1, 20, 1), 1)];
+        let actions = app.handle_mouse_at(mouse(2, 1), Instant::now());
+        assert!(actions.is_empty());
+        assert!(matches!(app.modal, Some(Modal::HostPicker(_))));
+        assert_eq!(app.selected_host, selected_before);
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+
+        // 开启点外关闭后：HostPicker 等非受保护弹窗按 Esc 关闭。
+        app.config.general.modal_click_outside_closes = true;
+        let actions = click_outside_modal(&mut app);
+        assert!(actions.is_empty());
+        assert!(app.modal.is_none(), "modal_click_outside_closes=true 应关闭 HostPicker");
+
+        // Confirm 点外等同取消，不应产生 ConfirmAction。
+        app.modal = Some(Modal::Confirm(ConfirmModal {
+            message: "确定删除主机？".into(),
+            action: ConfirmAction::DeleteHost("h1".into()),
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let actions = click_outside_modal(&mut app);
+        assert!(actions.is_empty(), "Confirm 点外只能取消，不得确认：{actions:?}");
+        assert!(app.modal.is_none());
+
+        // UpdateVaultPassword 点外也走取消重试语义，不写库。
+        app.modal = Some(Modal::Confirm(ConfirmModal {
+            message: "是否更新凭据库？".into(),
+            action: ConfirmAction::UpdateVaultPassword {
+                session_id: 9,
+                slot: crate::session::CredentialSlot::target("h1", "alpha", CredentialKind::Password),
+            },
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let actions = click_outside_modal(&mut app);
+        assert!(matches!(actions.as_slice(), [Action::RetrySessionNow { session_id: 9 }]), "{actions:?}");
+        assert!(app.modal.is_none());
+
+        // 必须保留秘密/表单的弹窗：开启点外关闭也忽略点外点击。
+        let secret = format!("{}密", rand::random::<u64>());
+        let mut protected_app = make_app();
+        protected_app.config.general.modal_click_outside_closes = true;
+        protected_app.modal = Some(Modal::MasterPassword(MasterPasswordModal {
+            input: secret.clone(),
+            cursor: 1,
+            error: None,
+            confirm: false,
+        }));
+        let _ = render_buffer_for_test(&mut protected_app, 100, 30);
+        let actions = click_outside_modal(&mut protected_app);
+        assert!(actions.is_empty());
+        assert!(matches!(
+            protected_app.modal.as_ref(),
+            Some(Modal::MasterPassword(m)) if m.input == secret && m.cursor == 1
+        ));
+
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let request = CredentialRequest {
+            request_id: 1,
+            session_id: 1,
+            attempt: 1,
+            role: Role::Target,
+            host_label: "alpha".into(),
+            kind: CredentialKind::Password,
+            username_hint: None,
+            reply: tx,
+        };
+        let protected_cases: Vec<(&str, Modal)> = vec![
+            ("Locked", Modal::Locked(LockedModal { input: "x".into(), error: None, resume: None })),
+            (
+                "PlaintextVerify",
+                Modal::PlaintextVerify(PlaintextVerifyModal {
+                    target_id: "cred-1".into(),
+                    input: Zeroizing::new(String::new()),
+                    verifying: false,
+                    error: None,
+                }),
+            ),
+            (
+                "HostKeyConfirm",
+                Modal::HostKeyConfirm(HostKeyConfirmModal {
+                    session_id: 1,
+                    attempt: 1,
+                    role: Role::Target,
+                    host: "h1".into(),
+                    port: 22,
+                    expected: "old".into(),
+                    actual: "new".into(),
+                    label: "alpha".into(),
+                    selected: 0,
+                    error: None,
+                }),
+            ),
+            ("ChangeMasterPassword", Modal::ChangeMasterPassword(ChangeMasterPasswordModal::default())),
+            ("ExportConfig", Modal::ExportConfig(ExportConfigModal::new(String::new(), None))),
+            ("ImportConfig", Modal::ImportConfig(ImportConfigModal::new())),
+            (
+                "ProxyAuth",
+                Modal::ProxyAuth(ProxyAuthModal {
+                    request,
+                    username: String::new(),
+                    password: String::new(),
+                    field: 0,
+                    error: None,
+                }),
+            ),
+            (
+                "CredentialEditor",
+                Modal::CredentialEditor(CredentialEditorModal {
+                    id: None,
+                    name: String::new(),
+                    username: String::new(),
+                    password: String::new(),
+                    key_passphrase: String::new(),
+                    clear_password: false,
+                    clear_key_passphrase: false,
+                    field: 0,
+                    editing: true,
+                    error: None,
+                    return_to: CredentialReturn::Close,
+                }),
+            ),
+            ("HostEditor", Modal::HostEditor(HostEditorModal::for_new_host("u"))),
+            (
+                "PortForwardEditor",
+                Modal::PortForwardEditor(PortForwardEditorModal {
+                    draft: ForwardDraft {
+                        id: String::new(),
+                        name: String::new(),
+                        host_id: String::new(),
+                        kind: ForwardKind::Local,
+                        bind_addr: String::new(),
+                        bind_port: String::new(),
+                        target_host: String::new(),
+                        target_port: String::new(),
+                        auto_start: false,
+                    },
+                    field: 0,
+                    editing: true,
+                    is_new: true,
+                    error: None,
+                }),
+            ),
+            (
+                "SnippetEditor",
+                Modal::SnippetEditor(SnippetEditorModal {
+                    index: None,
+                    name: String::new(),
+                    payload: String::new(),
+                    send_newline: true,
+                    field: 0,
+                    editing: true,
+                    error: None,
+                }),
+            ),
+            (
+                "GroupNameEditor",
+                Modal::GroupNameEditor(GroupNameEditorModal {
+                    original: None,
+                    input: String::new(),
+                    color: None,
+                    field: 0,
+                    error: None,
+                    return_host_editor: None,
+                }),
+            ),
+            (
+                "SecretTextInput",
+                Modal::TextInput(TextInputModal {
+                    title: "手动输入密码".into(),
+                    hint: "输入密码".into(),
+                    input: format!("{}密", rand::random::<u64>()),
+                    cursor: 0,
+                    target: TextTarget::ManualPassword {
+                        target: Box::new(CredentialTarget::ShellPrompt { session: 1 }),
+                    },
+                    error: None,
+                }),
+            ),
+        ];
+        for (name, modal) in protected_cases {
+            let mut app = make_app();
+            app.config.general.modal_click_outside_closes = true;
+            app.modal = Some(modal);
+            let _ = render_buffer_for_test(&mut app, 100, 30);
+            let actions = click_outside_modal(&mut app);
+            assert!(actions.is_empty(), "{name}: 受保护弹窗点外不应产生动作");
+            assert!(app.modal.is_some(), "{name}: 受保护弹窗不得因点外关闭");
+        }
+    }
+
+    #[test]
+    fn modal_text_input_mouse_click_maps_cursor_widths_and_masks_secrets() {
+        let mut app = app();
+        app.modal = Some(Modal::TextInput(TextInputModal {
+            title: "目录名".into(),
+            hint: "输入目录名".into(),
+            input: "a中b".into(),
+            cursor: 0,
+            target: TextTarget::SftpMkdir { session: 1 },
+            error: None,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let row = app
+            .layout
+            .modal
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|(_, idx)| *idx == 0)
+            .map(|(rect, _)| *rect)
+            .expect("TextInput 文本行应记录点击区域");
+        let actions = app.handle_mouse_at(mouse(row.x + 2, row.y), Instant::now());
+        assert!(actions.is_empty(), "点击输入行不得确认：{actions:?}");
+        assert!(matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.cursor == 2));
+
+        // 点击提示行不会确认，也不会改变光标。
+        let modal_rect = app.layout.modal.as_ref().unwrap().rect;
+        let actions = app.handle_mouse_at(mouse(modal_rect.x + 1, modal_rect.y + 1), Instant::now());
+        assert!(actions.is_empty());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.cursor == 2));
+
+        // 秘密 TextInput：掩码渲染与鼠标定位都不能泄露明文。
+        let secret = format!("{}密", rand::random::<u64>());
+        app.modal = Some(Modal::TextInput(TextInputModal {
+            title: "手动输入密码".into(),
+            hint: "输入密码".into(),
+            input: secret.clone(),
+            cursor: 0,
+            target: TextTarget::ManualPassword {
+                target: Box::new(CredentialTarget::ShellPrompt { session: 1 }),
+            },
+            error: None,
+        }));
+        let rendered = render_lines_for_test(&mut app, 100, 30).join("\n");
+        assert!(!rendered.contains(&secret), "秘密 TextInput 渲染泄漏明文");
+        assert!(rendered.contains(INPUT_CURSOR_MARKER));
+        assert!(rendered.contains('*'));
+        let row = app
+            .layout
+            .modal
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|(_, idx)| *idx == 0)
+            .map(|(rect, _)| *rect)
+            .unwrap();
+        let actions = app.handle_mouse_at(mouse(row.x + 1, row.y), Instant::now());
+        assert!(actions.is_empty());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::TextInput(t)) if t.cursor == 1));
+
+        // MasterPassword 掩码 + 鼠标定位；点击不会进入确认或提交。
+        let master = format!("{}密", rand::random::<u64>());
+        let master_len = input_char_len(&master);
+        app.modal = Some(Modal::MasterPassword(MasterPasswordModal {
+            input: master.clone(),
+            cursor: 0,
+            error: None,
+            confirm: false,
+        }));
+        let rendered = render_lines_for_test(&mut app, 100, 30).join("\n");
+        assert!(!rendered.contains(&master), "主密码渲染泄漏明文");
+        assert!(rendered.contains(INPUT_CURSOR_MARKER));
+        let row = app
+            .layout
+            .modal
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|(_, idx)| *idx == 0)
+            .map(|(rect, _)| *rect)
+            .unwrap();
+        let click_col = row.x + master_len as u16 + 5;
+        let actions = app.handle_mouse_at(mouse(click_col, row.y), Instant::now());
+        assert!(actions.is_empty());
+        assert!(matches!(
+            app.modal.as_ref(),
+            Some(Modal::MasterPassword(m)) if m.cursor == master_len && m.input == master
+        ));
+    }
+
+    #[test]
+    fn settings_row_clicks_select_toggle_cycle_commit_edit_and_switch_category() {
+        let mut app = app();
+        app.modal = Some(Modal::Settings(SettingsModal {
+            category: 3,
+            selected: 0,
+            editing: false,
+            input: String::new(),
+            error: None,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+
+        // Bool：第一次点击未选中行只选中，第二次点击已选中行才切换。
+        let hidden_before = app.config.general.show_hidden_files;
+        let (x, y) = modal_row_center(&app, 2);
+        let actions = app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(actions.is_empty());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.selected == 2));
+        assert_eq!(app.config.general.show_hidden_files, hidden_before, "首次点击只选中");
+        let (x, y) = modal_row_center(&app, 2);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert_eq!(app.config.general.show_hidden_files, !hidden_before, "再次点击应切换 Bool");
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.selected == 2));
+
+        // Choice：点击选中后再点击，按与 Enter 相同的顺序循环。
+        let sort_before = app.config.general.host_sort.clone();
+        let (x, y) = modal_row_center(&app, 0);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.selected == 0));
+        let (x, y) = modal_row_center(&app, 0);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert_ne!(app.config.general.host_sort, sort_before, "Choice 行再次点击应循环值");
+
+        // Text：选中后再次点击进入编辑；编辑中点击另一行先提交当前输入并落到目标行。
+        let (x, y) = modal_row_center(&app, 1);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        let (x, y) = modal_row_center(&app, 1);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.editing && s.selected == 1));
+        let original_dir = app.config.general.download_dir.clone();
+        app.handle_key(ch('x'));
+        assert!(matches!(
+            app.modal.as_ref(),
+            Some(Modal::Settings(s)) if s.editing && s.input == format!("{original_dir}x")
+        ));
+        let (x, y) = modal_row_center(&app, 2);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert_eq!(app.config.general.download_dir, format!("{original_dir}x"), "点击另一行应先提交编辑");
+        assert!(
+            matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if !s.editing && s.selected == 2),
+            "提交成功后应选中目标行"
+        );
+
+        // Bool 行为项 modal_click_outside_closes 也可通过点击切换并即时生效。
+        let (x, y) = modal_row_center(&app, 3);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.selected == 3));
+        let (x, y) = modal_row_center(&app, 3);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(app.config.general.modal_click_outside_closes, "点击 Bool 设置应即时生效");
+
+        // 分类标签点击仍只切换分类并重置选中项。
+        let (x, y) = modal_row_center(&app, 1000);
+        app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(matches!(app.modal.as_ref(), Some(Modal::Settings(s)) if s.category == 0 && s.selected == 0));
+    }
+
+    #[test]
+    fn modal_mouse_buttons_and_rows_coverage_table() {
+        // 1) Confirm 左键确认按钮。
+        let mut app = app();
+        app.modal = Some(Modal::Confirm(ConfirmModal {
+            message: "确定删除主机？".into(),
+            action: ConfirmAction::DeleteHost("h1".into()),
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let (x, y) = modal_button_center(&app, ModalButton::Confirm);
+        let actions = app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(
+            matches!(actions.as_slice(), [Action::ConfirmAction(ConfirmAction::DeleteHost(id))] if id == "h1"),
+            "{actions:?}"
+        );
+
+        // 2) HostPicker 取消按钮关闭。
+        app.modal = Some(Modal::HostPicker(HostPickerModal {
+            placement: PanePlacement::NewTab,
+            selected: 0,
+            filter: FilterState::default(),
+            error: None,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let (x, y) = modal_button_center(&app, ModalButton::Cancel);
+        assert!(app.handle_mouse_at(mouse(x, y), Instant::now()).is_empty());
+        assert!(app.modal.is_none());
+
+        // 3) TextInput 确认按钮产生提交动作，而不是直接写入。
+        app.modal = Some(Modal::TextInput(TextInputModal {
+            title: "新建目录".into(),
+            hint: "目录名".into(),
+            input: "dir".into(),
+            cursor: 3,
+            target: TextTarget::SftpMkdir { session: 1 },
+            error: None,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let (x, y) = modal_button_center(&app, ModalButton::Confirm);
+        let actions = app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::SubmitTextInput { input, target: TextTarget::SftpMkdir { session: 1 } }]
+                    if input == "dir"
+            ),
+            "{actions:?}"
+        );
+
+        // 4) Credentials 行点击即选中并确认。
+        let item = CredentialItem {
+            id: "cred-1".into(),
+            label: "生产（root）".into(),
+            source: CredentialSource::Vault("cred-1".into()),
+        };
+        app.modal = Some(Modal::Credentials(CredentialsModal {
+            title: "选择凭证".into(),
+            items: vec![item],
+            selected: 0,
+            target: CredentialTarget::ShellPrompt { session: 1 },
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let (x, y) = modal_row_center(&app, 0);
+        let actions = app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::PickCredential { item, target: CredentialTarget::ShellPrompt { session: 1 } }]
+                    if item.id == "cred-1"
+            ),
+            "{actions:?}"
+        );
+
+        // 5) UrlChooser 行点击打开对应 URL。
+        app.modal = Some(Modal::UrlChooser(UrlChooserModal {
+            urls: vec!["http://a.example".into(), "http://b.example".into()],
+            selected: 0,
+        }));
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let (x, y) = modal_row_center(&app, 0);
+        let actions = app.handle_mouse_at(mouse(x, y), Instant::now());
+        assert!(
+            matches!(actions.as_slice(), [Action::OpenUrl { url }] if url == "http://a.example"),
+            "{actions:?}"
+        );
+
+        // 6) Help 关闭按钮关闭且复位帮助滚动。
+        app.modal = Some(Modal::Help);
+        app.help_scroll = 4;
+        let _ = render_buffer_for_test(&mut app, 100, 30);
+        let (x, y) = modal_button_center(&app, ModalButton::Close);
+        assert!(app.handle_mouse_at(mouse(x, y), Instant::now()).is_empty());
+        assert!(app.modal.is_none());
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[test]
+    fn modal_click_outside_config_defaults_false_and_roundtrips() {
+        let default_cfg = AppConfig::default();
+        assert!(!default_cfg.general.modal_click_outside_closes);
+        let toml_text = toml::to_string(&default_cfg).unwrap();
+        assert!(
+            !toml_text.contains("modal_click_outside_closes"),
+            "默认 false 时按现有风格省略序列化：\n{toml_text}"
+        );
+        let parsed: AppConfig = toml::from_str("[general]\nmodal_click_outside_closes = true\n").unwrap();
+        assert!(parsed.general.modal_click_outside_closes);
+        let legacy: AppConfig = toml::from_str("[general]\nsidebar_width = 40\n").unwrap();
+        assert!(!legacy.general.modal_click_outside_closes, "旧配置缺少字段时应默认 false");
     }
 }

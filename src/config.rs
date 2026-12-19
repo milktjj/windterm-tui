@@ -705,6 +705,9 @@ pub struct GeneralConfig {
     /// 终端模式下是否也拦截窗口 Mod 键（默认 false，直接发给远端）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub window_mod_in_terminal: bool,
+    /// 是否允许左键点击模态框外关闭/取消非破坏性弹窗（默认 false，保持不穿透也不关闭）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub modal_click_outside_closes: bool,
 }
 
 impl GeneralConfig {
@@ -778,6 +781,7 @@ impl Default for GeneralConfig {
             restore_auto_connect: false,
             window_mod_key: default_window_mod_key(),
             window_mod_in_terminal: false,
+            modal_click_outside_closes: false,
         }
     }
 }

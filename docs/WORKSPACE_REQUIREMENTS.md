@@ -4,7 +4,9 @@
 >
 > 实现状态（2026-12-18）：阶段 A–D + F 已按本需求实现并通过自动验收（最终提交 `912d41a`，已推送 GitHub；实现批次提交 `8dfe1d4`/`121bd2a`/`d6d5e09`/`9c2294c`/`912d41a`）；验收结果与如实记录的差异见 `docs/TEST_REPORT.md` §21，macOS 真终端 Mod 矩阵见 `docs/MACOS_TEST_CHECKLIST.md` §11（真机待验证）。本文件已确认需求内容未改动。
 >
-> 批次 B 复核修复（2026-12-20）：跨平台按键适配与输入语义的实现边界、平台支持范围及冲突规则见 §3.3；**Windows 未支持，不在 v0.6 发行范围**（仅保留可编译的 `Win` 键名标签抽象，不提供未验证运行时）。验收记录见 `docs/TEST_REPORT.md` §24。
+> 批次 B 复核修复（2026-12-20）：跨平台按键适配与输入语义的实现边界、平台支持范围及冲突规则见 §3.3；**Windows 未支持，不在 v0.6 发行范围**（仅保留可编译的 `Win` 键名标签抽象，不提供未验证运行时）。批次 B 验收见 `docs/TEST_REPORT.md` §25，A+B 合并验收见 §26。
+>
+> 批次 C 复核修复（2026-12-20）：补全弹窗鼠标/文本光标/滚轮与设置行点击、终端拖选自动滚动/Esc 取消/Up 丢失兜底/双击选词/中键主选区粘贴、最大化 `ZOOM` 与容器焦点可见性，以及帮助《鼠标操作》/搜索循环/QuickHelp 截断提示/冲突诊断；本批次仍不实现远端鼠标协议转发。验收记录见 `docs/TEST_REPORT.md` §27。
 > 基线：master `8f89262`（v0.2.2 之后）。
 
 ## 0. 主人已确认的决策（v0.2）
@@ -78,8 +80,8 @@ enum Container {
 - **布局模式**：`Mod+w` 把当前容器切为 `Tabbed`；`Mod+s` 切为 `Stacked`；`Mod+e` 切换分割方向；`Mod+Shift+space` 切回 Split；`Mod+0` 平衡布局。
 - **移动/交换**：`Mod+Shift+h/j/k/l` 移动容器方向（按 i3 move left/right/up/down）；`Mod+Shift+1..9` 把当前容器移动到工作区 N。
 - **resize**：`Mod+r` 进入 resize 模式（状态栏提示 `调整大小: h/j/k/l 调整分割线，Enter/Esc 退出`），每次 5%（10%–90% 限制）；或鼠标拖动分割线（实时调整 ratio 并重排）。
-- **focus parent / child**：`Mod+a` 聚焦父容器（i3 focus parent；再按循环/回子）；child 由方向/点击完成。
-- **最大化/全屏**：`Mod+f` 切换当前 Pane/容器占满终端工作区（不改树）；状态栏/标题标记 zoom/fullscreen。
+- **focus parent / child（v0.6 实际语义）**：`Mod+a` 在焦点 Pane 与父容器间往返：第一次进入父容器并置 `FocusTarget::Container`，再按返回该容器 active 叶子；**不实现逐级祖先循环**。方向键/点击仍可进入其它子窗格；进入容器焦点时状态栏显示 `终端(容器)`，可见 Split 的分割线用 focus 色粗线（`┃`/`━` + 粗体），Tabbed/Stacked 标题条用 focus 色高亮；`focus_pane`/切回叶子清除容器焦点，切换工作区、关闭或隐藏目标时容器高亮自动忽略。
+- **最大化/全屏**：`Mod+f` 只缩放当前可见 Pane（不改树）；状态栏追加醒目 ` ZOOM ` 并计入固定宽度，单 Pane 右上角显示 ` ZOOM ` 徽标，多 Pane 被最大化标题带 `[ZOOM]`；最大化下 `WindowFocusLeft/Right/Up/Down` 先退出 ZOOM 并保留当前焦点（状态提示“已退出最大化”，不移动焦点）；`Mod+f` 仍可手动切换，其它窗口键保持原语义，切换工作区、关闭 Pane 或焦点目标失效时清理 `zoomed_pane`。
 - **关闭**：`Mod+Shift+q`（或 `Mod+Shift+x`）关闭当前焦点 Pane；若焦点在含多个 Pane 的容器上（实现容器焦点后），确认框需显示将关闭的 Pane 数量并二次确认，默认只关当前 Pane 避免误杀整组会话；单 Pane 等于关闭其 Tab。**不再使用 `Mod+c`**（避免与 macOS Cmd+C 复制冲突）。
 
 ---
@@ -160,6 +162,20 @@ enum Container {
 - 焦点区域：终端树所有可见 Leaf 矩形 + 可见侧栏 + 可见 SFTP 停靠面板。`Mod+h/j/k/l` 方向选择按 i3 几何算法（候选主方向 > 0、投影重叠/边距惩罚），无候选不动并状态栏提示。
 - 保留 `Tab`/`Shift+Tab` 循环备用；SFTP 内 `h` 隐藏文件开关保持，离开用 `Mod+h`/`Tab`/方向键。
 - 鼠标：点击 Pane/Tab 栏/工作区栏切换；拖动分割线 resize（实时 window-change）；双击分割线 1:1；右键菜单（分割、布局、移动、关闭）；命中矩形随帧记录、resize 重算。
+- **终端选区与中键粘贴（批次 C）**：
+  - 左键拖选使用 `alacritty_terminal` selection；拖动到聚焦终端区域上/下边缘之外时，事件循环约 60ms tick 调用 `App::poll_drag_autoscroll`，每次自动滚动 2 行并把选区终点重算到边缘行，使选区随滚动扩展；拖回区域内停止，松开 Up 结束并保留选区文本；左右越界忽略或钳制到当前行。
+  - Esc 在拖选或分割线拖动进行中优先消费：拖选立即 `clear_selection`、清拖拽状态且不退终端模式、不发远端；分割线拖动立即结束并恢复 `original_ratio`，提示“已取消调整大小”；无拖动时 Esc 保持原语义。
+  - Up 丢失兜底：`split_drag` 或 `mouse_anchor` 超过 2 秒无新拖动事件时自动收尾——拖选调用 `end_selection` 并保留选区文本，分割拖动恢复拖动前比例；收到 `Event::FocusLost` 时立即执行同一收尾（不依赖平台一定产生该事件，2 秒兜底始终生效）。
+  - 已连接会话终端同格左键双击（间隔 ≤ `double_click_window`）选词；占位页双击仍优先触发连接。词边界为单行连续 Unicode 字母/数字（含中文）与 `_ . / : - ~ @`，空白及其它标点/符号分隔；选区可复制。
+  - 终端区域（非模态/非菜单）中键按下触发 `Action::PastePrimary`：Linux 依次尝试 `wl-paste --primary`、`xclip -selection primary -o`、`xsel --primary --output`，失败或为空时回退现有普通剪贴板 `paste()`；macOS 回退 `pbpaste`；Windows 不支持。粘贴复用 bracketed paste 包装与状态栏提示，模态/菜单打开时中键不穿透、不触发。
+  - 双击不触发占位页连接；已连接会话不因双击选词产生连接动作或新会话。
+- **弹窗鼠标、光标与滚轮（批次 C）**：
+  - 模态打开时鼠标只作用于模态框。左键按钮/行沿用既有语义；设置行首次点击未选中项只选中，再次点击已选中项触发与 Enter 相同的激活（Bool 切换、Choice 循环、Text/Integer 进入编辑）；编辑中点击另一行先提交当前输入再选中目标行，分类标签点击仍只切换分类。
+  - 在 `ModalLayout.rect` 内右键严格复用该弹窗 `Esc` 语义且永不确认/删除/改数据：`Confirm` 取消；`ConfirmAction::UpdateVaultPassword` 取消保持“不更新凭据库并重连”的重试语义，复用 Cancel 按钮/Esc 分支；`MasterPassword` 等 Esc 被忽略的弹窗右键也忽略并保留内容；编辑表单中 Esc 语义为先结束编辑，右键同之。
+  - 模态框外左键仍不穿透；`general.modal_click_outside_closes` 默认 `false`（不关闭也不穿透）。设为 `true` 时，左键点击模态框外且未命中按钮/行按 Esc 取消非破坏性弹窗：`Confirm` 点外等同取消、绝不执行确认；必须保留输入的秘密/密钥弹窗（`MasterPassword`/`Locked`/`PlaintextVerify`/`HostKeyConfirm`、修改主密码、导出/导入、代理认证、各文本编辑器等）忽略点外。设置面板“行为”分类提供“点击弹窗外关闭”开关并即时写回配置。
+  - `TextInput` 与 `MasterPassword` 增加 Unicode 字符光标：Left/Right/Home/End 移动，Backspace 删除光标前字符，Char 插入光标处；MasterPassword 的二阶段 confirm 流程与 Esc 忽略语义保持不变。点击输入文本行按 Unicode 显示宽度/字符数映射光标（掩码每位固定 1 列 `*`），点击提示等其它行不确认、不丢内容；渲染在字符边界显示可见 `▏` 光标标记，掩码模式绝不显示或泄露明文。
+  - 滚轮覆盖全部带列表/字段/可滚动内容的弹窗：列表/选择类移动 `selected`（HostPicker、Credentials、LoginCredentialChooser、AuthRecovery、CredentialManager、CredentialChooser、CredentialEditChooser、CredentialPair、GroupManager、GroupChooser、GroupAssign、ColorPicker、JumpChooser、HostKeyConfirm 0/1、PortForward、ForwardHostChooser、UrlChooser、Snippets、LocalBrowser）；表单字段类移动当前 `field`（HostEditor、CredentialEditor、PortForwardEditor、SnippetEditor、GroupNameEditor、ChangeMasterPassword、ExportConfig、ImportConfig、ProxyAuth、Settings 当前分类且编辑中不移动）；Help/QuickHelp 按行滚动并钳制；无列表/无需滚动的弹窗（MasterPassword、TextInput、Confirm、Message、PlaintextVerify、OverwriteConfirm、Locked）返回不处理但事件被模态吞掉，不穿透终端滚动。上下边界钳制，不修改字段内容。
+- **远端鼠标转发**：v0.6 **不支持**向远端程序转发鼠标事件（不发送 `?1000h`/`?1002h`/`?1003h`/`?1006h` 等）；鼠标始终用于本地选择、滚动和界面操作，PTY 输入路径不新增未验证鼠标序列。`Shift` 临时切换本地区域等仅列为未来可选增强。
 
 ---
 
@@ -183,7 +199,7 @@ enum Container {
   - **外观/主题（即时生效）**：`theme`（内置 `default`/`midnight`/`solarized-dark`/`gruvbox-dark`/`high-contrast`/`light`，色板实现时定稿）；显示快捷键提示栏；显示工作区栏/会话栏；`sidebar_group_mode`；侧栏默认显隐/宽度；SFTP 默认显隐。
   - **终端/显示**：`term`、`color_mode`（**新会话生效**，不影响当前 PTY）；`wheel_scroll_lines`、`bell_enabled`（即时生效）；`persist_scrollback_lines`（保存/下次启动生效）。
   - **工作区/连接**：`restore_workspace`、`restore_auto_connect`（**下次启动生效**）；`window_mod_key`、`window_mod_in_terminal`、`auto_reconnect`、保活/超时等（即时生效或下一次连接生效，界面明确说明）。
-  - **行为**：`host_sort`、`download_dir`（文本编辑）、`show_hidden_files`（即时生效）。
+  - **行为**：`host_sort`、`download_dir`（文本编辑）、`show_hidden_files`（即时生效）、`modal_click_outside_closes`（默认 `false`；即时生效并原子写回，控制弹窗框外左键是否按 Esc 取消非受保护弹窗）。
 - **恢复默认**：只作用于当前分类/当前项并二次确认，绝不触碰 hosts/vault/forwards 或其它分类；Esc 关闭。
 - 分类分页/分组，底部操作提示并显示每项的生效时机；`[theme.colors]` 自定义覆盖可后置。
 
@@ -196,7 +212,9 @@ enum Container {
 
 ## 8. 帮助精简与色彩（保留 v0.1 并确认）
 
-- **帮助**：`?` = 一屏上下文速查（当前模式/焦点/工作区/分屏常用 8–12 键 + 全局键 + 当前 Mod 键窗口管理摘要）；底部提示“按 `H`/`F1` 查看完整手册”；`H`/`F1`/菜单“帮助→完整手册”打开现有长帮助（可滚动、可搜索）；README 加 5 分钟速查表；由 keymap 单一数据源生成。
+- **帮助**：`?` = 一屏上下文 **QuickHelp**（当前模式/焦点/工作区/分屏常用键 + 全局键 + 当前 Mod 窗口管理摘要 + 鼠标操作要点）；当前上下文/全局/窗口三张绑定表任一被 `truncate` 截断时，末尾追加「（仅显示常用项，完整见 H 或 F1）」并测试截断/未截断。`H`/`F1`/菜单“帮助→完整手册”打开完整手册（可滚动、可搜索）；完整手册含《鼠标操作》小节、帮助/冲突诊断、手册说明与只读终端适配诊断；`MANUAL_LINES` 中鼠标条目与最新行为一致。帮助内容继续由 keymap 单一数据源生成；README 加 5 分钟速查表与《鼠标操作》表格。
+- **帮助搜索**：完整手册按 `/` 输入查询；Enter 或导航态 `n` 顺序循环下一匹配（到末尾回绕首个），`N` 反向循环；有匹配时状态栏显示 `匹配 k/n`，无匹配显示 `帮助中未找到 “…”` 且不移动滚动位置；`help_scroll` 始终钳制在 `help_max_scroll` 内；测试覆盖正向/反向循环、无匹配与滚动钳制。
+- **快捷键冲突诊断**：完整手册「按键冲突诊断」小节汇总 `find_binding_conflicts`/`find_window_conflicts`（经统一 `validate_overrides`）当前发现的冲突摘要；无冲突显示「未检测到按键冲突」；不得输出秘密。
 - **色彩**：`TERM` 可配置（默认 `xterm-256color`）+ 默认 PTY env 传 `COLORTERM=truecolor`（`color_mode = auto|truecolor|256|off`）；**`color_mode` 只控制远端 PTY/终端输出的色彩能力，不控制 TUI 自身的主题与主机/组颜色块**（TUI 色块见 §13.2）；渲染器已支持 16/256/24-bit，补测试断言；README 说明彩色提示符等由远端 shell 程序配置决定；主题见 §7。
 
 ---
