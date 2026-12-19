@@ -5,11 +5,11 @@
 | 被测项目 | `windterm-tui`（类 WindTerm 的 TUI SSH 客户端，Rust） |
 | 代码位置 | `/root/windterm-tui`（需求复核批次 A 在隔离 worktree 验收） |
 | 二进制名 | `wtui` |
-| 测试时间 | 2026-12-20（需求复核批次 A/B 合并验收；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
+| 测试时间 | 2026-12-20（需求复核批次 A+B 合并验收；历史 v0.6 最终验收见 §21，历史阶段记录保留于 §9–§20） |
 | 测试机 | Debian 12 (GNU/Linux 6.1.0-44-amd64, x86_64)，4 vCPU / 15 GiB |
 | 工具链 | rustc 1.100.1 / cargo 1.100.1（stable，`edition 2021`，`rust-version = 1.85`） |
 | OpenSSH | OpenSSH_9.2p1 Debian-2, OpenSSL 3.0.22 |
-| 总体结论 | **全部通过（自动化测试与 1 个 PTY 冒烟脚本，0 失败；批次 A 见 §24，批次 B 见 §25）**；macOS 真机 Mod 矩阵与真实终端适配待人工验证，不阻塞 Linux 自动验收 |
+| 总体结论 | **全部通过（671 个自动化测试 + 1 个 PTY 冒烟脚本，0 失败；批次 A 见 §24，批次 B 见 §25，合并验收见 §26）**；macOS 真机 Mod 矩阵与真实终端适配待人工验证，不阻塞 Linux 自动验收 |
 
 ---
 
@@ -33,7 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets
 
 # 4) 测试
-cargo test                        # 651 个测试（需求复核批次 A 后）
+cargo test                        # 671 个测试（需求复核批次 A+B 合并后）
 python3 scripts/pty_smoke.py     # 真实二进制 PTY 冒烟测试
 ```
 
@@ -1633,3 +1633,23 @@ Ctrl+左键替代入口、弹窗可点击控件、resize 后命中测试更新�
 * **Esc 窗口覆盖保守拒绝**：当前实现拒绝任何绑定到 `Esc` 的窗口覆盖（含带修饰），因为终端模式对 `KeyCode::Esc` 无论修饰都会退出；未提供更细粒度的“仅拒裸 Esc”例外，避免产生不可用绑定。
 * 本节记录批次 B 原始验收；合并批次 A 后统一状态见 §24 与 README。未改版本号、Formula；未做批次 C 内容。
 
+---
+
+## 26. 批次 A+B 合并验收（2026-12-20）
+
+分支 `milktjj/wtui-req-audit-integration` 合并 `milktjj/wtui-req-audit-a`（39a94f3）与 `milktjj/wtui-req-audit-b`（e21d0b7）后，冲突仅在 `src/app.rs`、`src/keymap.rs`、`README.md`、`docs/TEST_REPORT.md`、`docs/WORKSPACE_REQUIREMENTS.md` 的文档与协议状态/诊断接口衔接处；已按“协议实际启用状态 + 环境显式覆盖统一为 `super_keyboard_confirmed` 供诊断与 auto 共用、保留 `keyboard_protocol_summary` 与 `TerminalDiagnostics` 双输出、平台标签统一 `label_for(app.platform)`”合并，并补充 `keyboard_protocol_summary` 的平台感知标签。
+
+### 26.1 验证结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全部测试 | `cargo test` | ✅ **671 passed / 0 failed**（456 lib + 27 bin + 8 cli_integration + 6 forward_integration + 8 forward_ui + 3 jump_integration + 4 keepalive_integration + 40 mouse_menu + 6 password_prompt + 6 proxy_integration + 2 r7_integration + 2 sftp_integration + 15 sftp_ui + 7 sftp_workflow + 8 ssh_integration + 5 transfer_integration + 68 ui_tests + 0 doc） |
+| 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过（0 warning） |
+| 格式检查 | `cargo fmt --check` | ✅ 通过 |
+| 发布构建 | `cargo build --release` | ✅ 通过（`target/release/wtui`） |
+| 真实二进制 PTY 冒烟 | `python3 scripts/pty_smoke.py --binary target/release/wtui` | ✅ 全部通过（PASS-0a/0b/1/1b/1c/2/2d/2b/2c/3/3c/3d/3b/4 全部通过） |
+
+### 26.2 合并后已知差异
+
+* 增强键盘协议探测/push 由批次 A 负责（仅 kitty/WezTerm/Ghostty/foot 环境标记或显式 `WTUI_KEYBOARD_PROTOCOL`）；`auto` 判定优先级为 `WTUI_SUPER_KEYS=1/0` > `WTUI_KEYBOARD_PROTOCOL` 显式标记 > 本次实际启用成功，否则回退 Alt。批次 B 的终端诊断/建议保留并在 `?`/`H` 展示；`WTUI_*` 只影响探测/显式覆盖，不代替协议启用。
+* 批次 C（弹窗鼠标/选区增强/zoom 与容器焦点可见性/帮助文档）尚未实施。
